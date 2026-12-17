@@ -25,11 +25,17 @@ python topstep-chart-app/harness/scripts/codex_room_sync.py --role all --verify-
 
 ### 3. Validate Task Packet (`G0.5`) & Static Gates (`arch_check.py`, `build-verifier`)
 ```powershell
+# One-time verifier dependency install (required whenever full harness/tests runs in parallel):
+python -m pip install -r topstep-chart-app/harness/requirements-verifier.txt
+
 python topstep-chart-app/harness/scripts/brief_gate.py --packet <PACKET_PATH> --repo-root topstep-chart-app --out <READINESS_JSON>
 python topstep-chart-app/harness/scripts/arch_check.py --root topstep-chart-app
 python topstep-chart-app/harness/scripts/build_verifier.py --root topstep-chart-app --phase 0 --strict-clean --commit <SHA> --out <VERIFIER_JSON>
+
+# When invoking build_verifier.py manually on commits touching harness/, .agents/, or AGENTS.md (or with --full-harness-tests):
+python topstep-chart-app/harness/scripts/build_verifier.py --root topstep-chart-app --phase 6 --strict-clean --commit <SHA> --step-timeout 600 --total-timeout 900 --out <VERIFIER_JSON>
 ```
-*(Replace `--phase 1` .. `6` for the target phase.)*
+*(Replace `--phase 1` .. `6` for the target phase. Commits touching `harness/`, `.agents/`, `AGENTS.md`, unreadable SHAs, worktree mode without `--commit`, or `--full-harness-tests` run the full `harness/tests` suite in parallel via `pytest-xdist` (`-n 8` with a short `bv-*` `--basetemp` cleaned up in `finally`); missing `pytest-xdist` fails closed with `BLOCKED` (`exit 2`). Product/docs commits run the serial core guard suite without requiring `pytest-xdist`, using product defaults `--step-timeout 360 --total-timeout 600` via `task_runner.py`.)*
 
 ### 4. Run 2-Pass Independent Lead Review (`G4`)
 ```powershell

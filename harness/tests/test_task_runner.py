@@ -6714,6 +6714,121 @@ def test_c2a_fix2_g4_blocked_with_blockers_accepted(tmp_path: Path) -> None:
     assert "res-blocked-1" in led_out["active_reservations"]
 
 
+def test_unified_harness_suite_rule_across_verifier_and_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contract: build_verifier and task_runner share schema_utils.needs_full_harness_suite and unified deadlines.
+
+    Defect caught: Divergent harness-touch detection or outer verifier_total killing long full-harness runs.
+    """
+    from harness.scripts import build_verifier, schema_utils
+
+    # 1. Policy and DEFAULT_DEADLINES_SEC carry updated product defaults (360 / 600 / 5400).
+    assert task_runner.DEFAULT_DEADLINES_SEC["verifier_step"] == 360
+    assert task_runner.DEFAULT_DEADLINES_SEC["verifier_total"] == 600
+    assert task_runner.DEFAULT_DEADLINES_SEC["root_task_wall_clock"] == 5400
+    assert task_runner.FULL_HARNESS_VERIFIER_STEP_TIMEOUT_SEC == 600
+    assert task_runner.FULL_HARNESS_VERIFIER_TOTAL_TIMEOUT_SEC == 900
+
+    live_policy = json.loads(
+        (Path(__file__).resolve().parents[1] / "model-policy.json").read_text(encoding="utf-8")
+    )
+    live_dl = live_policy["circuit_breakers"]["deadlines_sec"]
+    assert live_dl["verifier_step"] == 360
+    assert live_dl["verifier_total"] == 600
+    assert live_dl["root_task_wall_clock"] == 5400
+
+    # 2. Pure rule agreement across path classes & None fail-safe.
+    assert schema_utils.needs_full_harness_suite(None) is True
+    assert schema_utils.needs_full_harness_suite(["harness/scripts/x.py"]) is True
+    assert schema_utils.needs_full_harness_suite([".agents/skills/s/SKILL.md"]) is True
+    assert schema_utils.needs_full_harness_suite(["AGENTS.md"]) is True
+    assert schema_utils.needs_full_harness_suite(["backend/app/config.py"]) is False
+    assert schema_utils.needs_full_harness_suite(["docs/AGENTS.md"]) is False
+
+    # 3. Git-backed agreement between build_verifier._select_harness_pytest_targets and task_runner.run_verifier_gate_step.
+    base_sha, _pkt, _readiness = _setup_repo_with_valid_packet(tmp_path, root_task_id="T-UNIFIED-RULE")
+    for rel in build_verifier.CORE_HARNESS_GUARD_TESTS:
+        guard = tmp_path / rel
+        guard.parent.mkdir(parents=True, exist_ok=True)
+        guard.write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "add guard tests")
+
+    ledger_path = tmp_path / "harness" / "runs" / "T-UNIFIED-RULE" / "ledger.json"
+    ledger = task_runner.init_or_load_ledger(
+        ledger_path,
+        root_task_id="T-UNIFIED-RULE",
+        base_sha=base_sha,
+        budget_usd=6.0,
+        repo_root=tmp_path,
+    )
+    ledger_before = ledger_path.read_text(encoding="utf-8")
+
+    captured: list[tuple[list[str], float]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured.append((list(cmd), float(kwargs.get("timeout_sec", 0.0))))
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(task_runner, "run_managed_cmd", _fake_run)
+
+    cases = [
+        ("harness/scripts/x.py", True, 600, 900),
+        (".agents/skills/s/SKILL.md", True, 600, 900),
+        ("AGENTS.md", True, 600, 900),
+        ("backend/app/config.py", False, 360, 600),
+        ("docs/AGENTS.md", False, 360, 600),
+    ]
+    for rel_path, expect_full, expect_step, expect_total in cases:
+        target = tmp_path / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"# modified {rel_path}\n", encoding="utf-8")
+        _git(tmp_path, "add", rel_path)
+        _git(tmp_path, "commit", "-m", f"modify {rel_path}")
+        sha = _git(tmp_path, "rev-parse", "HEAD")
+
+        changed = schema_utils.changed_files_for_commit(tmp_path, sha)
+        assert changed == [rel_path]
+        assert schema_utils.needs_full_harness_suite(changed) is expect_full
+        expected_targets = ["harness/tests"] if expect_full else list(build_verifier.CORE_HARNESS_GUARD_TESTS)
+        assert build_verifier._select_harness_pytest_targets(tmp_path, changed) == expected_targets
+
+        captured.clear()
+        task_runner.run_verifier_gate_step(
+            phase=1,
+            commit_sha=sha,
+            out_json=tmp_path / "verifier.json",
+            repo_root=tmp_path,
+            ledger=ledger,
+        )
+        assert len(captured) == 1
+        cmd, outer_timeout = captured[0]
+        assert cmd[cmd.index("--step-timeout") + 1] == str(expect_step)
+        assert cmd[cmd.index("--total-timeout") + 1] == str(expect_total)
+        assert outer_timeout == float(expect_total)
+
+    # Unknown/nonexistent commit_sha -> fail-safe full harness limits (600 / 900).
+    assert schema_utils.changed_files_for_commit(tmp_path, "deadbeef" * 5) is None
+    assert schema_utils.changed_files_for_commit(tmp_path, "") is None
+    captured.clear()
+    task_runner.run_verifier_gate_step(
+        phase=1,
+        commit_sha="deadbeef" * 5,
+        out_json=tmp_path / "verifier.json",
+        repo_root=tmp_path,
+        ledger=ledger,
+    )
+    cmd_unknown, outer_unknown = captured[0]
+    assert cmd_unknown[cmd_unknown.index("--step-timeout") + 1] == "600"
+    assert cmd_unknown[cmd_unknown.index("--total-timeout") + 1] == "900"
+    assert outer_unknown == 900.0
+
+    # run_verifier_gate_step does not mutate ledger.json on disk.
+    assert ledger_path.read_text(encoding="utf-8") == ledger_before
+
+
+
 
 
 

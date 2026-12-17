@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -23,22 +24,26 @@ from typing import Any
 
 try:
     from harness.scripts.schema_utils import (
+        changed_files_for_commit,
         cleanup_readonly_tree,
         close_job_handle,
         is_strict_bool,
         is_strict_int,
         materialize_frozen_tree,
+        needs_full_harness_suite,
         run_managed_cmd,
         spawn_managed_process,
         terminate_process_tree,
     )
 except ImportError:
     from schema_utils import (
+        changed_files_for_commit,
         cleanup_readonly_tree,
         close_job_handle,
         is_strict_bool,
         is_strict_int,
         materialize_frozen_tree,
+        needs_full_harness_suite,
         run_managed_cmd,
         spawn_managed_process,
         terminate_process_tree,
@@ -49,6 +54,8 @@ PYTEST_PASSED_RE = re.compile(r"(\d+)\s+passed")
 PYTEST_ZERO_RE = re.compile(r"(?:collected\s+0\s+items|no\s+tests\s+ran)", re.IGNORECASE)
 DEFAULT_STEP_TIMEOUT_SEC = 240.0
 DEFAULT_TOTAL_TIMEOUT_SEC = 600.0
+FULL_HARNESS_SUITE: list[str] = ["harness/tests"]
+FULL_HARNESS_WORKERS = 8
 
 CORE_HARNESS_GUARD_TESTS: tuple[str, ...] = (
     "harness/tests/test_arch_check.py",
@@ -58,43 +65,48 @@ CORE_HARNESS_GUARD_TESTS: tuple[str, ...] = (
 )
 
 
-def _changed_files_for_commit(root: Path, commit_sha: str | None) -> list[str] | None:
-    """Return normalized repo-relative paths modified by commit_sha, or None if unavailable."""
-    if not commit_sha:
-        return None
-    proc = subprocess.run(
-        ["git", "-C", str(root), "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit_sha],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return None
-    return [
-        ln.strip().replace("\\", "/")
-        for ln in proc.stdout.splitlines()
-        if ln.strip()
-    ]
-
-
 def _select_harness_pytest_targets(
     target_root: Path,
     changed_files: list[str] | None,
     *,
     force_full: bool = False,
 ) -> list[str]:
-    """Run full harness/tests when harness/.agents changed, else core guard suite (~41s vs ~13m)."""
-    if force_full or changed_files is None:
-        return ["harness/tests"]
+    """Run full harness/tests when harness/.agents changed, else core guard suite."""
+    if force_full or needs_full_harness_suite(changed_files):
+        return list(FULL_HARNESS_SUITE)
     if not all((target_root / rel).is_file() for rel in CORE_HARNESS_GUARD_TESTS):
-        return ["harness/tests"]
-    touches_harness = any(
-        p.startswith(("harness/", ".agents/")) or p == "AGENTS.md"
-        for p in changed_files
-    )
-    if touches_harness:
-        return ["harness/tests"]
+        return list(FULL_HARNESS_SUITE)
     return list(CORE_HARNESS_GUARD_TESTS)
+
+
+def _xdist_available(
+    pytest_cmd: list[str] | None = None,
+    *,
+    env: dict[str, str] | None = None,
+) -> bool:
+    """Return True when ``pytest-xdist`` is available for the interpreter running ``pytest_cmd``."""
+    if not pytest_cmd:
+        return importlib.util.find_spec("xdist") is not None
+    try:
+        if pytest_cmd[0] == sys.executable or Path(pytest_cmd[0]).resolve() == Path(sys.executable).resolve():
+            return importlib.util.find_spec("xdist") is not None
+    except OSError:
+        pass
+    try:
+        if len(pytest_cmd) >= 3 and pytest_cmd[1] == "-m":
+            probe_cmd = [
+                pytest_cmd[0],
+                "-c",
+                "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('xdist') is not None else 1)",
+            ]
+            proc = run_managed_cmd(probe_cmd, env=env, timeout_sec=15.0)
+            return proc.returncode == 0
+        proc = run_managed_cmd([*pytest_cmd, "--help"], env=env, timeout_sec=15.0)
+        return proc.returncode == 0 and (
+            "--numprocesses" in proc.stdout or "-n numprocesses" in proc.stdout
+        )
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return False
 
 
 def _resolve_research_venv_python(root: Path) -> Path | None:
@@ -732,23 +744,79 @@ def run_verifier(
         )
 
         pytest_cmd = _resolve_tool("pytest", python_module="pytest")
-        changed_files = _changed_files_for_commit(root, resolved_sha) if commit_sha else None
+        changed_files = changed_files_for_commit(root, resolved_sha) if commit_sha else None
         harness_pytest_targets = _select_harness_pytest_targets(
             target_root,
             changed_files,
             force_full=full_harness_tests,
         )
-        steps.append(
-            _run_step(
-                "harness_pytest",
-                [*pytest_cmd, *harness_pytest_targets, "-q"],
-                cwd=target_root,
-                check_pytest=True,
-                step_timeout_sec=step_timeout_sec,
-                deadline=deadline,
-                env=isolated_env,
+        full_suite = harness_pytest_targets == FULL_HARNESS_SUITE
+        if full_suite:
+            if not _xdist_available(pytest_cmd, env=isolated_env):
+                steps.append(
+                    {
+                        "name": "harness_pytest",
+                        "command": [
+                            *pytest_cmd,
+                            *harness_pytest_targets,
+                            "-n",
+                            str(FULL_HARNESS_WORKERS),
+                            "-q",
+                        ],
+                        "cwd": str(target_root),
+                        "status": "BLOCKED",
+                        "exit_code": 2,
+                        "duration_ms": 0,
+                        "stdout_sha256": _sha256_text(""),
+                        "stderr_sha256": _sha256_text(""),
+                        "summary": (
+                            "pytest-xdist is required to run the full harness/tests suite in parallel. "
+                            "Install it with: python -m pip install -r harness/requirements-verifier.txt"
+                        ),
+                    }
+                )
+            else:
+                basetemp = Path(tempfile.mkdtemp(prefix="bv-"))
+                try:
+                    steps.append(
+                        _run_step(
+                            "harness_pytest",
+                            [
+                                *pytest_cmd,
+                                *harness_pytest_targets,
+                                "-n",
+                                str(FULL_HARNESS_WORKERS),
+                                "-q",
+                                "--basetemp",
+                                str(basetemp),
+                            ],
+                            cwd=target_root,
+                            check_pytest=True,
+                            step_timeout_sec=step_timeout_sec,
+                            deadline=deadline,
+                            env=isolated_env,
+                        )
+                    )
+                finally:
+                    try:
+                        cleanup_readonly_tree(basetemp)
+                    except OSError as exc:
+                        print(
+                            f"[build_verifier] WARNING: failed to cleanup basetemp '{basetemp}': {exc}",
+                            file=sys.stderr,
+                        )
+        else:
+            steps.append(
+                _run_step(
+                    "harness_pytest",
+                    [*pytest_cmd, *harness_pytest_targets, "-q"],
+                    cwd=target_root,
+                    check_pytest=True,
+                    step_timeout_sec=step_timeout_sec,
+                    deadline=deadline,
+                    env=isolated_env,
+                )
             )
-        )
 
         if (
             changed_files is not None

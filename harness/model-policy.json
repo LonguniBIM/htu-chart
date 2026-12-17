@@ -142,8 +142,8 @@
     "deadlines_sec": {
       "brief_generation": 300,
       "peer_round": 600,
-      "verifier_step": 180,
-      "verifier_total": 420,
+      "verifier_step": 360,
+      "verifier_total": 600,
       "reviewer_pass_total": 900,
       "reviewer_pass_idle": 270,
       "reviewer_agy_pass_idle": 630,

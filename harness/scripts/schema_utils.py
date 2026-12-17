@@ -254,6 +254,38 @@ def resolve_git_toplevel(repo_root: Path, *, timeout_sec: float = 60.0) -> Path:
     return Path(top.stdout.strip()).resolve()
 
 
+def changed_files_for_commit(root: Path, commit_sha: str | None) -> list[str] | None:
+    """Return normalized repo-relative paths modified by ``commit_sha``, or None if unavailable."""
+    sha = commit_sha.strip() if isinstance(commit_sha, str) else ""
+    if not sha or sha.startswith("-"):
+        return None
+    try:
+        proc = run_managed_cmd(
+            ["git", "-C", str(root), "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha],
+            timeout_sec=60.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return [
+        ln.strip().replace("\\", "/")
+        for ln in proc.stdout.splitlines()
+        if ln.strip()
+    ]
+
+
+def needs_full_harness_suite(changed_files: list[str] | None) -> bool:
+    """Return True when the commit touches harness/, .agents/, AGENTS.md, or changed files are unknown."""
+    if changed_files is None:
+        return True
+    for raw_path in changed_files:
+        norm = str(raw_path).strip().replace("\\", "/")
+        if norm.startswith(("harness/", ".agents/")) or norm == "AGENTS.md":
+            return True
+    return False
+
+
 def materialize_frozen_tree(
     repo_root: Path,
     candidate_sha: str,

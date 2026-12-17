@@ -749,3 +749,221 @@ def test_g3_verified_auto_syncs_ledger_for_g4_and_g4_5_record_decision(
     assert json.loads(ledger_path.read_text(encoding="utf-8"))["state"] == "PAUSED_BUDGET"
 
 
+def _init_mini_git_repo(root: Path) -> str:
+    """Initialize a git repo in ``root`` with an initial clean commit."""
+    subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
+    return subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _create_core_guard_tests(root: Path) -> None:
+    """Create stub files for all CORE_HARNESS_GUARD_TESTS."""
+    for rel in build_verifier.CORE_HARNESS_GUARD_TESTS:
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("def test_guard_ok():\n    assert 2 + 2 == 4\n", encoding="utf-8")
+
+
+def test_full_harness_suite_uses_xdist_and_cleans_basetemp(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Contract: Full harness commit runs -n 8 with short bv-* --basetemp and cleans up in finally.
+
+    Defect caught: Missing -n 8 / long Windows basetemp MAX_PATH / leaked bv-* temp dir on failure.
+    """
+    import tempfile
+
+    _setup_mini_repo(tmp_path)
+    _create_core_guard_tests(tmp_path)
+    _init_mini_git_repo(tmp_path)
+
+    # Commit touching harness/ -> full harness suite
+    helper = tmp_path / "harness" / "scripts" / "extra.py"
+    helper.write_text("X = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "touch harness"], cwd=tmp_path, check=True, capture_output=True)
+    sha = subprocess.run(
+        ["git", "-C", str(tmp_path), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    seen_cmds: list[list[str]] = []
+    created_basetemps: list[Path] = []
+    orig_run_step = build_verifier._run_step
+
+    def _spy_run_step(name: str, cmd: list[str], cwd: Path, **kwargs):
+        if name == "harness_pytest":
+            seen_cmds.append(list(cmd))
+            assert "--basetemp" in cmd
+            bt = Path(cmd[cmd.index("--basetemp") + 1])
+            created_basetemps.append(bt)
+            assert bt.is_dir()
+            assert bt.name.startswith("bv-")
+            assert bt.parent.resolve() == Path(tempfile.gettempdir()).resolve()
+        return orig_run_step(name, cmd, cwd, **kwargs)
+
+    monkeypatch.setattr(build_verifier, "_run_step", _spy_run_step)
+
+    report = run_verifier(tmp_path, phase=0, strict_clean=False, commit_sha=sha)
+    assert report["status"] == "VERIFIED"
+    assert len(seen_cmds) == 1
+    cmd = seen_cmds[0]
+    assert "-n" in cmd and cmd[cmd.index("-n") + 1] == str(build_verifier.FULL_HARNESS_WORKERS)
+    assert build_verifier.FULL_HARNESS_WORKERS == 8
+    assert build_verifier.FULL_HARNESS_SUITE == ["harness/tests"]
+    assert "harness/tests" in cmd
+    assert created_basetemps and not created_basetemps[0].exists()
+
+    # Cleanup must also run in finally when pytest fails AND warn without crashing on OSError.
+    (tmp_path / "harness" / "tests" / "test_sample.py").write_text(
+        "def test_fail():\n    assert 1 == 2\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "failing test"], cwd=tmp_path, check=True, capture_output=True)
+    fail_sha = subprocess.run(
+        ["git", "-C", str(tmp_path), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    fail_report = run_verifier(tmp_path, phase=0, strict_clean=False, commit_sha=fail_sha)
+    assert fail_report["status"] == "FAILED"
+    assert len(created_basetemps) == 2
+    assert not created_basetemps[1].exists()
+
+    orig_cleanup = build_verifier.cleanup_readonly_tree
+
+    def _failing_cleanup(path: Path) -> None:
+        if path.name.startswith("bv-") and not path.name.startswith("bv-frozen-"):
+            orig_cleanup(path)
+            raise OSError("simulated locked basetemp")
+        orig_cleanup(path)
+
+    monkeypatch.setattr(build_verifier, "cleanup_readonly_tree", _failing_cleanup)
+    warn_report = run_verifier(tmp_path, phase=0, strict_clean=False, commit_sha=fail_sha)
+    assert warn_report["status"] == "FAILED"
+    captured_err = capsys.readouterr().err
+    assert "simulated locked basetemp" in captured_err
+
+
+def test_full_harness_suite_blocks_when_xdist_missing(tmp_path: Path, monkeypatch) -> None:
+    """Contract: Missing pytest-xdist on full harness commit returns BLOCKED (exit 2) without invoking pytest.
+
+    Defect caught: Silent fallback to serial pytest or unhandled ImportError when xdist is absent.
+    """
+    import tempfile
+
+    _setup_mini_repo(tmp_path)
+    _create_core_guard_tests(tmp_path)
+    sha = _init_mini_git_repo(tmp_path)
+
+    pytest_invocations: list[list[str]] = []
+    mkdtemp_prefixes: list[str] = []
+    orig_run_step = build_verifier._run_step
+    orig_mkdtemp = tempfile.mkdtemp
+
+    def _spy_run_step(name: str, cmd: list[str], cwd: Path, **kwargs):
+        if name == "harness_pytest":
+            pytest_invocations.append(list(cmd))
+        return orig_run_step(name, cmd, cwd, **kwargs)
+
+    def _spy_mkdtemp(*args, **kwargs):
+        mkdtemp_prefixes.append(str(kwargs.get("prefix", "")))
+        return orig_mkdtemp(*args, **kwargs)
+
+    monkeypatch.setattr(build_verifier, "_xdist_available", lambda *_a, **_kw: False)
+    monkeypatch.setattr(build_verifier, "_run_step", _spy_run_step)
+    monkeypatch.setattr(build_verifier.tempfile, "mkdtemp", _spy_mkdtemp)
+
+    rc = build_verifier.main(["--root", str(tmp_path), "--phase", "0", "--commit", sha, "--out", str(tmp_path / "v.json")])
+    assert rc == 2
+    report = json.loads((tmp_path / "v.json").read_text(encoding="utf-8"))
+    assert report["status"] == "BLOCKED"
+    pytest_step = next(s for s in report["steps"] if s["name"] == "harness_pytest")
+    assert pytest_step["status"] == "BLOCKED"
+    assert pytest_step["exit_code"] == 2
+    assert "pip install -r harness/requirements-verifier.txt" in pytest_step["summary"]
+    assert pytest_invocations == []
+    assert not any(p.startswith("bv-") for p in mkdtemp_prefixes)
+
+
+def test_product_commit_runs_serial_guard_without_xdist(tmp_path: Path, monkeypatch) -> None:
+    """Contract: Product/docs commits run serial core guard suite and never require pytest-xdist.
+
+    Defect caught: Product commits blocked by missing xdist or running full suite unnecessarily.
+    """
+    _setup_mini_repo(tmp_path)
+    _create_core_guard_tests(tmp_path)
+    _init_mini_git_repo(tmp_path)
+
+    seen_cmds: list[list[str]] = []
+    orig_run_step = build_verifier._run_step
+
+    def _spy_run_step(name: str, cmd: list[str], cwd: Path, **kwargs):
+        if name == "harness_pytest":
+            seen_cmds.append(list(cmd))
+        return orig_run_step(name, cmd, cwd, **kwargs)
+
+    monkeypatch.setattr(build_verifier, "_xdist_available", lambda *_a, **_kw: False)
+    monkeypatch.setattr(build_verifier, "_run_step", _spy_run_step)
+
+    for rel_path in ("backend/app/config.py", "docs/AGENTS.md"):
+        target = tmp_path / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# product/docs change\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", f"modify {rel_path}"], cwd=tmp_path, check=True, capture_output=True)
+        sha = subprocess.run(
+            ["git", "-C", str(tmp_path), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+        seen_cmds.clear()
+        report = run_verifier(tmp_path, phase=0, strict_clean=False, commit_sha=sha)
+        assert report["status"] == "VERIFIED"
+        assert len(seen_cmds) == 1
+        cmd = seen_cmds[0]
+        assert "-n" not in cmd
+        assert "--basetemp" not in cmd
+        for guard_file in build_verifier.CORE_HARNESS_GUARD_TESTS:
+            assert guard_file in cmd
+
+
+def test_xdist_available_matches_interpreter_and_probes_external(monkeypatch) -> None:
+    """Contract: _xdist_available checks importlib for sys.executable and probes external pytest commands."""
+    assert build_verifier._xdist_available() is True
+    assert build_verifier._xdist_available([sys.executable, "-m", "pytest"]) is True
+
+    monkeypatch.setattr(build_verifier.importlib.util, "find_spec", lambda _name: None)
+    assert build_verifier._xdist_available([sys.executable, "-m", "pytest"]) is False
+
+    # External python -m pytest probes target interpreter
+    monkeypatch.setattr(
+        build_verifier,
+        "run_managed_cmd",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            args=cmd,
+            returncode=1 if "missing_py" in cmd[0] else 0,
+            stdout="--numprocesses",
+            stderr="",
+        ),
+    )
+    assert build_verifier._xdist_available(["/opt/missing_py", "-m", "pytest"]) is False
+    assert build_verifier._xdist_available(["/opt/good_py", "-m", "pytest"]) is True
+    assert build_verifier._xdist_available(["/opt/good_pytest"]) is True
+
+
+

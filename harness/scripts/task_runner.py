@@ -46,9 +46,11 @@ try:
         resolve_reviewer_route_plan,
     )
     from harness.scripts.schema_utils import (
+        changed_files_for_commit,
         get_process_identity,
         is_hex_sha40,
         is_strict_int,
+        needs_full_harness_suite,
         resolve_git_toplevel,
         run_managed_cmd,
         terminate_matching_process_tree,
@@ -73,9 +75,11 @@ except ImportError:
         resolve_reviewer_route_plan,
     )
     from schema_utils import (
+        changed_files_for_commit,
         get_process_identity,
         is_hex_sha40,
         is_strict_int,
+        needs_full_harness_suite,
         resolve_git_toplevel,
         run_managed_cmd,
         terminate_matching_process_tree,
@@ -87,13 +91,16 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DEADLINES_SEC: dict[str, int | float] = {
     "brief_generation": 300,
     "peer_round": 600,
-    "verifier_step": 180,
-    "verifier_total": 420,
+    "verifier_step": 360,
+    "verifier_total": 600,
     "reviewer_pass_total": 900,
     "reviewer_pass_idle": 270,
     "reviewer_agy_pass_idle": 630,
     "root_task_wall_clock": 5400,
 }
+
+FULL_HARNESS_VERIFIER_STEP_TIMEOUT_SEC = 600
+FULL_HARNESS_VERIFIER_TOTAL_TIMEOUT_SEC = 900
 
 ZERO_OK_DEADLINES_SEC: frozenset[str] = frozenset(
     {
@@ -1500,8 +1507,12 @@ def run_verifier_gate_step(
     root = (repo_root or REPO_ROOT).resolve()
     script = Path(__file__).resolve().parent / "build_verifier.py"
     deadlines = _resolve_effective_deadlines(ledger, repo_root=root)
-    step_timeout = deadlines.get("verifier_step", 180)
-    total_timeout = deadlines.get("verifier_total", 420)
+    step_timeout = deadlines.get("verifier_step", DEFAULT_DEADLINES_SEC["verifier_step"])
+    total_timeout = deadlines.get("verifier_total", DEFAULT_DEADLINES_SEC["verifier_total"])
+    full_harness = needs_full_harness_suite(changed_files_for_commit(root, commit_sha))
+    if full_harness:
+        step_timeout = max(step_timeout, FULL_HARNESS_VERIFIER_STEP_TIMEOUT_SEC)
+        total_timeout = max(total_timeout, FULL_HARNESS_VERIFIER_TOTAL_TIMEOUT_SEC)
     cmd = [
         sys.executable,
         str(script),
@@ -1520,7 +1531,13 @@ def run_verifier_gate_step(
         str(out_json),
         "--json",
     ]
-    return run_managed_stage_cmd("verifier_total", cmd, ledger=ledger, cwd=root)
+    return run_managed_stage_cmd(
+        "verifier_total",
+        cmd,
+        ledger=ledger,
+        cwd=root,
+        timeout_override=total_timeout,
+    )
 
 
 def _count_qualified_reviewer_routes(repo_root: Path) -> int:
