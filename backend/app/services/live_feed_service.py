@@ -9646,6 +9646,19 @@ class LiveFeedService:
 
                 await _run_fenced_parquet_ops(_op)
 
+            if page_res.truncated and tf == "1d":
+                failed_fence = repair_fence
+                _release_once()
+                if failed_fence is not None:
+                    await self._await_shielded(
+                        self._sqlite.abort_abandoned_paired_repair(
+                            key, failed_fence, commit_fence_guard=fence_guard
+                        )
+                    )
+                if issues:
+                    await self._sqlite.record_quality_issues(key, issues)
+                return False
+
             if issues:
                 q_seq = await self._await_shielded(
                     self._sqlite.commit_quarantine_rule_a(
@@ -9665,16 +9678,6 @@ class LiveFeedService:
                 return False
 
             if page_res.truncated:
-                if tf == "1d":
-                    failed_fence = repair_fence
-                    _release_once()
-                    if failed_fence is not None:
-                        await self._await_shielded(
-                            self._sqlite.abort_abandoned_paired_repair(
-                                key, failed_fence, commit_fence_guard=fence_guard
-                            )
-                        )
-                    return False
                 await self._await_shielded(
                     self._sqlite.commit_paired_repair(
                         key,
@@ -10203,7 +10206,12 @@ class LiveFeedService:
                     )
                     if remaining_corrupted:
                         all_repaired = True
-                        for rem_s, rem_e in remaining_corrupted:
+                        for idx, (rem_s, rem_e) in enumerate(remaining_corrupted):
+                            if idx > 0:
+                                if attempts >= _MAX_ABANDONED_REPAIRS_PER_PASS:
+                                    all_repaired = False
+                                    break
+                                attempts += 1
                             self._ensure_generation(
                                 expected_gen,
                                 c_state=c_state,
@@ -10219,7 +10227,12 @@ class LiveFeedService:
                                 expected_gen=expected_gen,
                                 expected_contract_gen=expected_contract_gen,
                             )
-                            if not part_ok:
+                            if part_ok:
+                                c_state.abandoned_repair_cooldowns.pop((tf, rem_s, rem_e), None)
+                            else:
+                                c_state.abandoned_repair_cooldowns[(tf, rem_s, rem_e)] = (
+                                    self._mono_clock() + cooldown_sec
+                                )
                                 all_repaired = False
                         repaired = all_repaired
             if repaired:

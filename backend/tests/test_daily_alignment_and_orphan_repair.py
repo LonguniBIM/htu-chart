@@ -2885,6 +2885,23 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 p_key_1d, start_ts=day1_s, end_ts=day1_e - 1, include_provisional=False
             )
             assert [b.time for b in day1_bars] == [day1_s]
+            assert day1_bars[0].open == 6000.0
+            assert day1_bars[0].high == 6012.0
+            assert day1_bars[0].low == 5995.0
+            assert day1_bars[0].close == 6008.0
+            assert day1_bars[0].volume == pytest.approx(5.0 * len(day1_1m_bars))
+            assert ("1d", day1_e, day2_e) in p_c_state.abandoned_repair_cooldowns
+
+            # Immediate second pass WITHOUT clearing cooldowns makes ZERO REST calls.
+            p_rest_calls.clear()
+            still_corrupted_p1b = await p_svc._run_bounded_abandoned_repairs_for_contract(
+                p_c_state,
+                eff_now=t_now,
+                expected_gen=p_svc._generation,
+                expected_contract_gen=p_c_state.generation,
+            )
+            assert still_corrupted_p1b is True
+            assert p_rest_calls == []
 
             # Sub-case 6: Clear cooldown and return a non-truncated valid 1d bar for Day 2 ->
             # writes normalized OHLCV to Parquet and commits COMPLETE.
@@ -2919,3 +2936,157 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
             assert both_bars[1].volume == 250.0
     finally:
         p_sqlite.close()
+
+    # 7) 1d truncated=True with mixed valid + defective (issues) bars aborts paired repair
+    # BEFORE any Parquet write: CORRUPTED is preserved and 0 bars are written to Parquet.
+    ti_settings = Settings(data_dir=tmp_path / "trunc_issues" / "data", signalr_enabled=True)
+    ti_sqlite = SqliteStore(tmp_path / "trunc_issues" / "meta.db")
+    ti_sqlite.initialize()
+    ti_coord = _StoragePublicationCoordinator()
+    ti_parquet = ParquetStore(
+        ti_settings.data_dir, sqlite_store=ti_sqlite, coordinator=ti_coord
+    )
+    ti_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    ti_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+    try:
+        ti_s = _utc_ts(2026, 12, 8, 23, 0)
+        ti_e = _utc_ts(2026, 12, 9, 22, 0)
+        ti_gap_s = _utc_ts(2026, 12, 9, 14, 30)
+        ti_gap_e = _utc_ts(2026, 12, 9, 14, 35)
+        await ti_sqlite.record_coverage(ti_key_1m, ti_s, ti_gap_s, status="COMPLETE")
+        await ti_sqlite.record_coverage(
+            ti_key_1m, ti_gap_s, ti_gap_e, status="PROVIDER_GAP", provider_gap=True
+        )
+        await ti_sqlite.record_coverage(ti_key_1m, ti_gap_e, ti_e, status="COMPLETE")
+        await ti_sqlite.upsert_watermark(ti_key_1m, ti_e - 60)
+        await ti_sqlite.commit_quarantine_rule_a(
+            ti_key_1d, ti_s, ti_e, quarantined_count=1, repair_reason="quarantine"
+        )
+
+        class _TruncMixedIssuesRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                del kw
+                return PaginatedBarsResult(
+                    raw_bars=[
+                        _wire_bar(_utc_ts(2026, 12, 9, 0, 0), 6010.0, 6020.0, 6005.0, 6015.0, 80.0),
+                        _wire_bar(_utc_ts(2026, 12, 9, 12, 0), 6010.0, 6000.0, 6005.0, 6015.0, 5.0),
+                    ],
+                    pages_fetched=1,
+                    truncated=True,
+                    provider_gap=False,
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        ti_hub = _StubHub([CID_MES], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(ti_settings, client)
+            await auth.login("alice", "key-packet2d-trunc-issues")
+            ti_svc = LiveFeedService(
+                ti_settings,
+                auth,
+                _TruncMixedIssuesRest(),
+                ti_parquet,
+                ti_sqlite,
+                signalr_hub=cast(Any, ti_hub),
+                coordinator=ti_coord,
+                recovery_timeframes=("1m", "1d"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            await ti_svc.set_active_contracts([CID_MES], live_mode=False)
+            ti_c_state = ti_svc._contracts[CID_MES]
+            still_corrupted_ti = await ti_svc._run_bounded_abandoned_repairs_for_contract(
+                ti_c_state,
+                eff_now=t_now,
+                expected_gen=ti_svc._generation,
+                expected_contract_gen=ti_c_state.generation,
+            )
+            assert still_corrupted_ti is True
+            cov_ti = await ti_sqlite.get_coverage_intervals(ti_key_1d)
+            assert any(
+                r.status == "CORRUPTED" and r.start_ts == ti_s and r.end_ts == ti_e
+                for r in cov_ti
+            )
+            assert (
+                await ti_parquet.read_bars(
+                    ti_key_1d, start_ts=ti_s, end_ts=ti_e - 1, include_provisional=False
+                )
+                == []
+            )
+    finally:
+        ti_sqlite.close()
+
+    # 8) When source repair splits a 5-day 1d span into 3 disjoint remaining CORRUPTED
+    # sub-spans (Days 1, 3, 5 after healing Days 2 & 4), a single pass issues at most
+    # _MAX_ABANDONED_REPAIRS_PER_PASS (2) REST repair calls.
+    b_settings = Settings(data_dir=tmp_path / "budget_3split" / "data", signalr_enabled=True)
+    b_sqlite = SqliteStore(tmp_path / "budget_3split" / "meta.db")
+    b_sqlite.initialize()
+    b_coord = _StoragePublicationCoordinator()
+    b_parquet = ParquetStore(
+        b_settings.data_dir, sqlite_store=b_sqlite, coordinator=b_coord
+    )
+    b_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    b_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+    try:
+        span5_s = _utc_ts(2026, 11, 29, 23, 0)  # Sun Nov 29 18:00 ET (Mon session)
+        span5_e = _utc_ts(2026, 12, 4, 22, 0)  # Fri Dec 4 17:00 ET
+        tue_s, tue_e = _utc_ts(2026, 11, 30, 23, 0), _utc_ts(2026, 12, 1, 22, 0)
+        thu_s, thu_e = _utc_ts(2026, 12, 2, 23, 0), _utc_ts(2026, 12, 3, 22, 0)
+
+        bars_1m_partial = [
+            OHLCVBar(ts, 6000.0, 6005.0, 5995.0, 6002.0, 5.0, is_closed=True)
+            for seg_s, seg_e in ((tue_s, tue_e), (thu_s, thu_e))
+            for ts in range(seg_s, seg_e, 60)
+            if has_open_session_in_range(ts, ts + 60, root_symbol="MES")
+        ]
+        await b_parquet.upsert_bars(b_key_1m, bars_1m_partial, root_symbol="MES", now_utc=t_now)
+        await b_sqlite.record_coverage(b_key_1m, span5_s, span5_e, status="COMPLETE")
+        await b_sqlite.upsert_watermark(b_key_1m, span5_e - 60)
+        await b_sqlite.commit_quarantine_rule_a(
+            b_key_1d, span5_s, span5_e, quarantined_count=1, repair_reason="quarantine"
+        )
+
+        b_rest_calls: list[tuple[str, int, int]] = []
+
+        class _BudgetSplitRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                b_rest_calls.append((str(kw["timeframe"]), int(kw["start_ts"]), int(kw["end_ts"])))
+                return PaginatedBarsResult(
+                    raw_bars=[],
+                    pages_fetched=1,
+                    truncated=True,
+                    provider_gap=False,
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        b_hub = _StubHub([CID_MES], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(b_settings, client)
+            await auth.login("alice", "key-packet2d-budget")
+            b_svc = LiveFeedService(
+                b_settings,
+                auth,
+                _BudgetSplitRest(),
+                b_parquet,
+                b_sqlite,
+                signalr_hub=cast(Any, b_hub),
+                coordinator=b_coord,
+                recovery_timeframes=("1m", "1d"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            await b_svc.set_active_contracts([CID_MES], live_mode=False)
+            b_c_state = b_svc._contracts[CID_MES]
+            still_corrupted_b = await b_svc._run_bounded_abandoned_repairs_for_contract(
+                b_c_state,
+                eff_now=t_now,
+                expected_gen=b_svc._generation,
+                expected_contract_gen=b_c_state.generation,
+            )
+            assert still_corrupted_b is True
+            assert len(b_rest_calls) == 2
+    finally:
+        b_sqlite.close()
