@@ -6728,9 +6728,8 @@ class LiveFeedService:
                     interval_end=req_end,
                     normalize_historical_1d_midnight=(tf == "1d"),
                 )
-                valid_window_start = bucket_open_utc(backfill_start, tf)
                 valid_bars = [
-                    b for b in valid_bars if valid_window_start <= b.time < backfill_end
+                    b for b in valid_bars if backfill_start <= b.time < backfill_end
                 ]
             had_gap = False
             gap_from_rest_issues = False
@@ -9862,18 +9861,19 @@ class LiveFeedService:
                 _release_once()
                 return False
 
-            missing_buckets: list[int] = []
             present_closed_times = {b.time for b in closed_bars}
-            for fs, fe in fence_spans:
-                missing_buckets.extend(
-                    self._find_missing_open_buckets(
-                        timeframe=tf,
-                        backfill_start=fs,
-                        closed_end=fe,
-                        present_closed_times=present_closed_times,
-                        root_symbol=c_state.root_symbol,
-                    )
-                )
+            all_missing_buckets = self._find_missing_open_buckets(
+                timeframe=tf,
+                backfill_start=span_s,
+                closed_end=span_e,
+                present_closed_times=present_closed_times,
+                root_symbol=c_state.root_symbol,
+            )
+            missing_buckets = [
+                b_ts
+                for b_ts in all_missing_buckets
+                if any(fs <= b_ts < fe for fs, fe in fence_spans)
+            ]
             missing_spans = (
                 _group_contiguous_bucket_spans(
                     missing_buckets, tf, root_symbol=c_state.root_symbol
@@ -9988,6 +9988,15 @@ class LiveFeedService:
                 if historical_gap_buckets
                 else []
             )
+            if historical_gap_spans:
+                historical_gap_spans = _coalesce_spans(
+                    [
+                        (max(gs, fs), min(ge, fe))
+                        for gs, ge in historical_gap_spans
+                        for fs, fe in fence_spans
+                        if min(ge, fe) > max(gs, fs)
+                    ]
+                )
             blocking_missing_spans = (
                 _group_contiguous_bucket_spans(
                     blocking_missing_buckets, tf, root_symbol=c_state.root_symbol

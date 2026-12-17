@@ -4650,11 +4650,15 @@ async def test_followup_f1_history_and_live_1d_rest_end_pad(tmp_path: Path) -> N
 
         class _LiveMain1dMidnightRest:
             async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
-                return PaginatedBarsResult(
-                    raw_bars=[
+                e_ts = int(kw["end_ts"])
+                bars: list[dict[str, Any]] = []
+                if e_ts >= day2_e + 4 * 3600:
+                    bars = [
                         _wire_bar(day1_mid, 44000.0, 44100.0, 43950.0, 44050.0, 300.0),
                         _wire_bar(day2_mid, 44050.0, 44150.0, 44000.0, 44100.0, 350.0),
-                    ],
+                    ]
+                return PaginatedBarsResult(
+                    raw_bars=bars,
                     pages_fetched=1,
                     truncated=False,
                     provider_gap=False,
@@ -4694,6 +4698,76 @@ async def test_followup_f1_history_and_live_1d_rest_end_pad(tmp_path: Path) -> N
                 key_1d_mym, start_ts=day1_s, end_ts=day2_e, include_provisional=False
             )
             assert [b.time for b in mym_bars] == [day1_s, day2_s]
+
+        # (a2) Main backfill mid-session backfill_start excludes normalized bars < backfill_start.
+        mid_now = _utc_ts(2026, 12, 11, 12, 0)
+        mid_backfill_start = mid_now - 2 * 86400  # Dec 9 12:00Z (mid-session of Dec 8 23:00Z)
+        dec9_globex_open = _utc_ts(2026, 12, 8, 23, 0)
+        dec9_mid = _utc_ts(2026, 12, 9, 0, 0)
+        dec10_globex_open = _utc_ts(2026, 12, 9, 23, 0)
+        dec10_mid = _utc_ts(2026, 12, 10, 0, 0)
+        mid_settings = Settings(data_dir=tmp_path / "f1_midstart" / "data", signalr_enabled=True)
+        mid_sqlite = SqliteStore(tmp_path / "f1_midstart" / "meta.db")
+        mid_sqlite.initialize()
+        mid_parquet = ParquetStore(
+            mid_settings.data_dir, sqlite_store=mid_sqlite, coordinator=coord
+        )
+        key_mid_mym = StorageDatasetKey("topstepx", False, CID_MYM, "1d")
+        try:
+            class _MidStartRest:
+                async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                    return PaginatedBarsResult(
+                        raw_bars=[
+                            # Normalizes to Dec 8 23:00Z (< Dec 9 12:00Z backfill_start)
+                            _wire_bar(dec9_mid, 44000.0, 44100.0, 43950.0, 44050.0, 120.0),
+                            # Normalizes to Dec 9 23:00Z (>= Dec 9 12:00Z backfill_start)
+                            _wire_bar(dec10_mid, 44100.0, 44200.0, 44050.0, 44150.0, 150.0),
+                        ],
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=False,
+                        earliest_bar_time=None,
+                        latest_bar_time=None,
+                    )
+
+            hub_mid = _StubHub([CID_MYM], live_mode=False)
+            async with httpx.AsyncClient(transport=_make_auth_transport()) as client_mid:
+                auth_mid = TopstepAuthService(mid_settings, client_mid)
+                await auth_mid.login("alice", "key-followup-f1-mid")
+                svc_mid = LiveFeedService(
+                    mid_settings,
+                    auth_mid,
+                    _MidStartRest(),
+                    mid_parquet,
+                    mid_sqlite,
+                    signalr_hub=cast(Any, hub_mid),
+                    coordinator=coord,
+                    recovery_timeframes=("1d",),
+                    scanner_enabled=False,
+                    initial_backfill_bars=2,
+                    clock=lambda: mid_now,
+                )
+                await svc_mid.set_active_contracts([CID_MYM], live_mode=False)
+                c_state_mid = svc_mid._contracts[CID_MYM]
+                await svc_mid._recover_single_timeframe_rest(
+                    cid=CID_MYM,
+                    c_state=c_state_mid,
+                    tf="1d",
+                    eff_now=mid_now,
+                    expected_gen=svc_mid._generation,
+                    pending_by_contract={},
+                    expected_contract_gen=c_state_mid.generation,
+                )
+                assert mid_backfill_start > dec9_globex_open
+                mid_bars = await mid_parquet.read_bars(
+                    key_mid_mym,
+                    start_ts=dec9_globex_open,
+                    end_ts=mid_now,
+                    include_provisional=False,
+                )
+                assert [b.time for b in mid_bars] == [dec10_globex_open]
+        finally:
+            mid_sqlite.close()
 
         # (b) Sub-span fallback with UTC-midnight 2026-12-07T00:00Z bar & strict sub_e exclusion
         key_1d_mnq = StorageDatasetKey("topstepx", False, CID_MNQ, "1d")
@@ -5240,5 +5314,79 @@ async def test_followup_f1_abandoned_repair_preserves_complete_subspans_end_to_e
                 key_pg, start_ts=p1_s, end_ts=p3_e, include_provisional=False
             )
             assert [(b.time, b.close) for b in bars_pg] == [(p2_s, 44050.0)]
+
+            # Part 3: Mid-session COMPLETE split [s1_open, s1_mid)=CORRUPTED(missing),
+            # [s1_mid, s1_close)=COMPLETE, [s2_open, s2_close)=CORRUPTED(valid bar).
+            # [s1_open, s1_mid) must NOT be falsely marked COMPLETE when s1 bar is missing.
+            s1_open = _utc_ts(2026, 12, 6, 23, 0)
+            s1_mid = _utc_ts(2026, 12, 7, 12, 0)
+            s1_close = _utc_ts(2026, 12, 7, 22, 0)
+            s2_open = _utc_ts(2026, 12, 7, 23, 0)
+            s2_mid = _utc_ts(2026, 12, 8, 0, 0)
+            s2_close = _utc_ts(2026, 12, 8, 22, 0)
+            eff_now_split = s2_close + 300
+
+            key_split = StorageDatasetKey("topstepx", False, CID_MNQ, "1d")
+            await sqlite.commit_quarantine_rule_a(
+                key_split, s1_open, s1_mid, quarantined_count=1, repair_reason="quarantine"
+            )
+            await sqlite.record_coverage(key_split, s1_mid, s1_close, status="COMPLETE")
+            await sqlite.commit_quarantine_rule_a(
+                key_split, s2_open, s2_close, quarantined_count=1, repair_reason="quarantine"
+            )
+
+            class _SplitSessionRest:
+                async def retrieve_bars_paginated(self, **_kw: Any) -> PaginatedBarsResult:
+                    return PaginatedBarsResult(
+                        raw_bars=[
+                            _wire_bar(s2_mid, 21100.0, 21200.0, 21050.0, 21150.0, 500.0)
+                        ],
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=False,
+                        earliest_bar_time=None,
+                        latest_bar_time=None,
+                    )
+
+            split_hub = _StubHub([CID_MNQ], live_mode=False)
+            async with httpx.AsyncClient(transport=_make_auth_transport()) as client_split:
+                auth_split = TopstepAuthService(settings, client_split)
+                await auth_split.login("alice", "key-f1-split-session")
+                svc_split = LiveFeedService(
+                    settings,
+                    auth_split,
+                    _SplitSessionRest(),
+                    parquet,
+                    sqlite,
+                    signalr_hub=cast(Any, split_hub),
+                    coordinator=coord,
+                    recovery_timeframes=("1d",),
+                    scanner_enabled=False,
+                    clock=lambda: eff_now_split,
+                )
+                await svc_split.set_active_contracts([CID_MNQ], live_mode=False)
+                c_split = svc_split._contracts[CID_MNQ]
+                ok_split = await svc_split._repair_abandoned_span_via_rest(
+                    c_state=c_split,
+                    key=key_split,
+                    tf="1d",
+                    span_s=s1_open,
+                    span_e=s2_close,
+                    eff_now=eff_now_split,
+                    expected_gen=svc_split._generation,
+                    expected_contract_gen=c_split.generation,
+                )
+                assert ok_split is True
+                cov_split = await sqlite.get_coverage_intervals(key_split)
+                # [s1_open, s1_mid) is NOT falsely marked COMPLETE (recorded PROVIDER_GAP),
+                # [s1_mid, s1_close) stays COMPLETE, and [s2_open, s2_close) becomes COMPLETE.
+                assert [(r.start_ts, r.end_ts, r.status) for r in cov_split] == [
+                    (s1_open, s1_mid, "PROVIDER_GAP"),
+                    (s1_mid, s2_close, "COMPLETE"),
+                ]
+                split_bars = await parquet.read_bars(
+                    key_split, start_ts=s1_open, end_ts=s2_close, include_provisional=False
+                )
+                assert [b.time for b in split_bars] == [s2_open]
     finally:
         sqlite.close()
