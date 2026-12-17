@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 import uuid
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -160,6 +160,115 @@ def _spans_cover(spans: Sequence[tuple[int, int]], start_ts: int, end_ts: int) -
     if start_ts >= end_ts:
         return False
     return any(s <= start_ts and end_ts <= e for s, e in spans)
+
+
+def _spans_cover_sorted(
+    coalesced_spans: Sequence[tuple[int, int]],
+    span_starts: Sequence[int],
+    start_ts: int,
+    end_ts: int,
+) -> bool:
+    """O(log N) variant of _spans_cover for coalesced [s, e) spans."""
+    if start_ts >= end_ts or not coalesced_spans:
+        return False
+    idx = bisect_right(span_starts, start_ts) - 1
+    return idx >= 0 and coalesced_spans[idx][1] >= end_ts
+
+
+def _any_span_overlaps_sorted(
+    coalesced_spans: Sequence[tuple[int, int]],
+    span_ends: Sequence[int],
+    start_ts: int,
+    end_ts: int,
+) -> bool:
+    """Return True iff any span in coalesced_spans overlaps [start_ts, end_ts) in O(log N)."""
+    if start_ts >= end_ts or not coalesced_spans:
+        return False
+    idx = bisect_right(span_ends, start_ts)
+    return idx < len(coalesced_spans) and coalesced_spans[idx][0] < end_ts
+
+
+def _subtract_spans_fast(
+    base_spans: Sequence[tuple[int, int]],
+    excluded_spans: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Subtract excluded [s, e) spans from base_spans in O((N + M) log(N + M))."""
+    norm_base = _coalesce_spans(base_spans)
+    if not norm_base:
+        return []
+    norm_excl = _coalesce_spans(excluded_spans)
+    if not norm_excl:
+        return norm_base
+    result: list[tuple[int, int]] = []
+    j = 0
+    n_excl = len(norm_excl)
+    for b_s, b_e in norm_base:
+        cur_s = b_s
+        while j < n_excl and norm_excl[j][1] <= cur_s:
+            j += 1
+        k = j
+        while k < n_excl and norm_excl[k][0] < b_e:
+            ex_s, ex_e = norm_excl[k]
+            if cur_s < ex_s:
+                result.append((cur_s, ex_s))
+            if ex_e > cur_s:
+                cur_s = ex_e
+            if ex_e <= b_e:
+                j = k + 1
+            if cur_s >= b_e:
+                break
+            k += 1
+        if cur_s < b_e:
+            result.append((cur_s, b_e))
+    return result
+
+
+def _subtract_single_span_sorted(
+    start_ts: int,
+    end_ts: int,
+    coalesced_excl: Sequence[tuple[int, int]],
+    excl_ends: Sequence[int],
+) -> list[tuple[int, int]]:
+    """Subtract coalesced_excl from [start_ts, end_ts) in O(log M + K)."""
+    if start_ts >= end_ts:
+        return []
+    if not coalesced_excl:
+        return [(start_ts, end_ts)]
+    idx = bisect_right(excl_ends, start_ts)
+    if idx >= len(coalesced_excl) or coalesced_excl[idx][0] >= end_ts:
+        return [(start_ts, end_ts)]
+    out: list[tuple[int, int]] = []
+    cur_s = start_ts
+    n_excl = len(coalesced_excl)
+    while idx < n_excl and coalesced_excl[idx][0] < end_ts:
+        ex_s, ex_e = coalesced_excl[idx]
+        if cur_s < ex_s:
+            out.append((cur_s, ex_s))
+        if ex_e > cur_s:
+            cur_s = ex_e
+        if cur_s >= end_ts:
+            break
+        idx += 1
+    if cur_s < end_ts:
+        out.append((cur_s, end_ts))
+    return out
+
+
+def _filter_bars_in_spans(
+    bars: Sequence[OHLCVBar],
+    coalesced_spans: Sequence[tuple[int, int]],
+) -> list[OHLCVBar]:
+    """Return bars whose time falls inside any span in coalesced_spans in O(N log M)."""
+    if not bars or not coalesced_spans:
+        return []
+    starts = [s for s, _ in coalesced_spans]
+    n_spans = len(coalesced_spans)
+    out: list[OHLCVBar] = []
+    for bar in bars:
+        idx = bisect_right(starts, bar.time) - 1
+        if 0 <= idx < n_spans and coalesced_spans[idx][1] > bar.time:
+            out.append(bar)
+    return out
 
 
 def _persisted_non_blocking_1m_spans(
@@ -2119,10 +2228,30 @@ class LiveFeedService:
                 c_state.affected_intervals.pop(tf, None)
 
     async def _refresh_dirty_startup_active(self) -> bool:
-        self._dirty_startup_active = bool(
-            self._journal_unreadable
-            or self._journal_entries
-            or await self._sqlite.get_startup_pending_fences()
+        tracked_pairs: set[tuple[str, bool]] = {
+            (c.contract_id.strip().upper(), bool(c.live_mode))
+            for c in self._contracts.values()
+        }
+        with self._journal_io_lock:
+            journal_unreadable = self._journal_unreadable
+            has_tracked_journal = any(
+                (
+                    str(entry.get("contract_id", "")).strip().upper(),
+                    bool(entry.get("live_mode")),
+                )
+                in tracked_pairs
+                for entry in self._journal_entries.values()
+            )
+        if journal_unreadable or has_tracked_journal:
+            self._dirty_startup_active = True
+            return True
+        if not tracked_pairs:
+            self._dirty_startup_active = False
+            return False
+        fences = await self._sqlite.get_startup_pending_fences()
+        self._dirty_startup_active = any(
+            (f.contract_id.strip().upper(), bool(f.live_mode)) in tracked_pairs
+            for f in fences
         )
         return self._dirty_startup_active
 
@@ -2365,6 +2494,8 @@ class LiveFeedService:
             or marker_existed
         )
         if not dirty_state or not has_any_prior_data:
+            if self._contracts:
+                return await self._refresh_dirty_startup_active()
             self._dirty_startup_active = bool(existing_fences)
             return bool(existing_fences)
 
@@ -2608,6 +2739,8 @@ class LiveFeedService:
             new_rows = [row for row in pending_rows if row not in already]
             if new_rows:
                 await self._sqlite.add_startup_pending_fences(key, new_rows)
+        if self._contracts:
+            return await self._refresh_dirty_startup_active()
         remaining_fences = await self._sqlite.get_startup_pending_fences()
         self._dirty_startup_active = bool(journal_unreadable or entries or remaining_fences)
         return self._dirty_startup_active
@@ -2883,6 +3016,7 @@ class LiveFeedService:
                 contracts,
                 eff_live=eff_live,
             )
+            await self._refresh_dirty_startup_active()
 
             await self._hub.update_contracts(list(self._contracts.keys()), live_mode=eff_live)
             if added_cids and (self._hub.is_connected or self._last_connected_utc is not None):
@@ -2999,6 +3133,7 @@ class LiveFeedService:
                         eff_live=eff_live,
                     )
                 )
+                await self._refresh_dirty_startup_active()
 
                 await self._hub.update_contracts(
                     list(self._contracts.keys()), live_mode=eff_live
@@ -3123,6 +3258,7 @@ class LiveFeedService:
                         [(cid, None) for cid in sorted(manual_ids)],
                         eff_live=self._auth.live,
                     )
+                    await self._refresh_dirty_startup_active()
                     await self._hub.update_contracts(
                         list(self._contracts.keys()),
                         live_mode=self._auth.live,
@@ -3202,6 +3338,7 @@ class LiveFeedService:
                 self._ws_contracts.add(cid)
                 newly_added = not had_same_runtime
                 c_state = self.register_contract(cid, live_mode=eff_live)
+                await self._refresh_dirty_startup_active()
                 if newly_added:
                     self._recompute_aggregate_state()
                 await self._hub.update_contracts(list(self._contracts.keys()), live_mode=eff_live)
@@ -3295,6 +3432,8 @@ class LiveFeedService:
                 self._clear_stream_hold_state(old_cid)
                 self._aggregator.reset_contract(old_cid)
                 self.bump_forming_rev(old_cid)
+            if removed:
+                await self._refresh_dirty_startup_active()
             if not self._contracts:
                 self._feed_state = "DISCONNECTED"
             else:
@@ -3492,6 +3631,7 @@ class LiveFeedService:
 
                 if mode_changed:
                     self._reset_contracts_live_mode_locked(new_live)
+                await self._refresh_dirty_startup_active()
 
                 if not self._contracts:
                     hub_task = getattr(self._hub, "_task", None)
@@ -5842,6 +5982,46 @@ class LiveFeedService:
             if increment_heal_seq and c_state is not None:
                 c_state.coverage_heal_seq += 1
 
+    async def _record_provider_gaps_batch_locked(
+        self,
+        key: StorageDatasetKey,
+        spans: Sequence[tuple[int, int]],
+        *,
+        expected_gen: int | None = None,
+        c_state: ContractFeedRuntime | None = None,
+        expected_contract_gen: int | None = None,
+        skip_if_complete: bool = True,
+        skip_if_source_complete_key: StorageDatasetKey | None = None,
+    ) -> list[tuple[int, int]]:
+        if not spans:
+            return []
+        fence_guard = self._make_write_fence_guard(
+            expected_gen=expected_gen,
+            c_state=c_state,
+            expected_contract_gen=expected_contract_gen,
+            allow_overflow_recovery=True,
+        )
+        async with self._coverage_write_lock:
+            self._ensure_generation(
+                expected_gen,
+                c_state=c_state,
+                expected_contract_gen=expected_contract_gen,
+            )
+            try:
+                return await self._await_shielded(
+                    self._sqlite.record_provider_gaps_batch(
+                        key,
+                        spans,
+                        skip_if_complete=skip_if_complete,
+                        skip_if_source_complete_key=skip_if_source_complete_key,
+                        commit_fence_guard=fence_guard,
+                    )
+                )
+            except PairedRepairAbortedError as exc:
+                if not fence_guard():
+                    raise _StaleGenerationAbort from exc
+                raise
+
     async def _clear_provider_gap_intervals_locked(
         self,
         key: StorageDatasetKey,
@@ -7467,6 +7647,20 @@ class LiveFeedService:
                             if iv.status == "COMPLETE" and iv.start_ts < iv.end_ts
                         ]
                     )
+                    corrupted_htf_c = _coalesce_spans(corrupted_htf)
+                    corrupted_htf_ends = [e for _, e in corrupted_htf_c]
+                    truncated_htf_c = _coalesce_spans(truncated_htf)
+                    truncated_htf_ends = [e for _, e in truncated_htf_c]
+                    defective_1m_c = _coalesce_spans(defective_1m)
+                    defective_1m_ends = [e for _, e in defective_1m_c]
+                    blocking_pgap_1m_c = _coalesce_spans(blocking_pgap_1m)
+                    blocking_pgap_1m_ends = [e for _, e in blocking_pgap_1m_c]
+                    verified_ancient_pgap_1m_c = _coalesce_spans(verified_ancient_pgap_1m)
+                    verified_ancient_pgap_1m_ends = [e for _, e in verified_ancient_pgap_1m_c]
+                    unexcused_missing_c = _coalesce_spans(unexcused_missing)
+                    unexcused_missing_ends = [e for _, e in unexcused_missing_c]
+                    protected_htf_c = _coalesce_spans([*defective_htf, *complete_htf])
+                    protected_htf_ends = [e for _, e in protected_htf_c]
                     defective_15m = (
                         [
                             (iv.start_ts, iv.end_ts)
@@ -7487,31 +7681,42 @@ class LiveFeedService:
                         if is_15m_aligned
                         else []
                     )
+                    complete_15m_starts = [s for s, _ in complete_15m_spans_fresh]
                     healed_case_a_spans: list[tuple[int, int]] = []
                     healed_case_a_bars: list[OHLCVBar] = []
+                    pending_pgap_spans_to_record: list[tuple[int, int]] = []
                     for b_ts in sorted(overlapping_htf_buckets):
                         b_s, b_e = bucket_bounds(
                             b_ts, htf, root_symbol=c_state.root_symbol
                         )
-                        overlaps_corrupted = any(
-                            cs < b_e and ce > b_s for cs, ce in corrupted_htf
+                        overlaps_corrupted = _any_span_overlaps_sorted(
+                            corrupted_htf_c, corrupted_htf_ends, b_s, b_e
                         )
-                        overlaps_truncated = any(
-                            ts < b_e and te > b_s for ts, te in truncated_htf
+                        overlaps_truncated = _any_span_overlaps_sorted(
+                            truncated_htf_c, truncated_htf_ends, b_s, b_e
                         )
                         if overlaps_corrupted and not overlaps_truncated:
                             if (
-                                any(s < b_e and e > b_s for s, e in defective_1m)
-                                or any(s < b_e and e > b_s for s, e in blocking_pgap_1m)
-                                or not any(
-                                    s < b_e and e > b_s for s, e in verified_ancient_pgap_1m
+                                _any_span_overlaps_sorted(
+                                    defective_1m_c, defective_1m_ends, b_s, b_e
+                                )
+                                or _any_span_overlaps_sorted(
+                                    blocking_pgap_1m_c, blocking_pgap_1m_ends, b_s, b_e
+                                )
+                                or not _any_span_overlaps_sorted(
+                                    verified_ancient_pgap_1m_c,
+                                    verified_ancient_pgap_1m_ends,
+                                    b_s,
+                                    b_e,
                                 )
                             ):
                                 continue
                             if (
                                 is_15m_aligned
                                 and complete_15m_spans_fresh
-                                and _spans_cover(complete_15m_spans_fresh, b_s, b_e)
+                                and _spans_cover_sorted(
+                                    complete_15m_spans_fresh, complete_15m_starts, b_s, b_e
+                                )
                             ):
                                 source_15m_seq, source_15m_upd = (
                                     await self._sqlite.capture_coverage_snapshot(
@@ -7708,7 +7913,9 @@ class LiveFeedService:
                                     )
                                 if (
                                     has_pre_missing_1m
-                                    or any(s < b_e and e > b_s for s, e in unexcused_missing)
+                                    or _any_span_overlaps_sorted(
+                                        unexcused_missing_c, unexcused_missing_ends, b_s, b_e
+                                    )
                                 ):
                                     continue
                                 _ensure_htf_gen()
@@ -7789,100 +7996,134 @@ class LiveFeedService:
                         if (
                             is_15m_aligned
                             and complete_15m_spans_fresh
-                            and _spans_cover(complete_15m_spans_fresh, b_s, b_e)
+                            and _spans_cover_sorted(
+                                complete_15m_spans_fresh, complete_15m_starts, b_s, b_e
+                            )
                         ):
                             continue
-                        for g_s, g_e in _subtract_spans(
-                            [(b_s, b_e)], defective_htf + complete_htf
-                        ):
-                            await self._record_coverage_locked(
-                                key_htf,
-                                g_s,
-                                g_e,
-                                status="PROVIDER_GAP",
-                                expected_gen=expected_gen,
-                                c_state=c_state,
-                                expected_contract_gen=expected_contract_gen,
-                                provider_gap=True,
-                                skip_if_complete=True,
-                                skip_if_source_complete_key=(
-                                    key_15m if is_15m_aligned else None
-                                ),
+                        pending_pgap_spans_to_record.extend(
+                            _subtract_single_span_sorted(
+                                b_s, b_e, protected_htf_c, protected_htf_ends
                             )
-                    healed_or_nondefective_gaps = _subtract_spans(
+                        )
+                    if pending_pgap_spans_to_record:
+                        await self._record_provider_gaps_batch_locked(
+                            key_htf,
+                            pending_pgap_spans_to_record,
+                            expected_gen=expected_gen,
+                            c_state=c_state,
+                            expected_contract_gen=expected_contract_gen,
+                            skip_if_complete=True,
+                            skip_if_source_complete_key=(
+                                key_15m if is_15m_aligned else None
+                            ),
+                        )
+                    healed_or_nondefective_gaps = _subtract_spans_fast(
                         overlapping_htf_spans,
-                        _subtract_spans(
+                        _subtract_spans_fast(
                             defective_htf,
                             _coalesce_spans([*healed_case_a_spans, *healed_case_b_spans]),
                         ),
                     )
                     for g_s, g_e in healed_or_nondefective_gaps:
                         self._clear_healed_gap_buckets(c_state, htf, g_s, g_e)
-                    clean_htf_spans = _subtract_spans(
+                    clean_htf_spans = _subtract_spans_fast(
                         [(covered_start_utc, htf_closed_end)]
                         if htf_closed_end > covered_start_utc
                         else [],
                         overlapping_htf_spans,
                     )
+                    clean_committed_spans: list[tuple[int, int]] = []
                     if clean_htf_spans:
+                        clean_span_bars = _filter_bars_in_spans(closed_htf, clean_htf_spans)
+                        clean_commit_guard = self._make_write_fence_guard(
+                            expected_gen=expected_gen,
+                            c_state=c_state,
+                            expected_contract_gen=expected_contract_gen,
+                            allow_overflow_recovery=True,
+                        )
                         self._sqlite.claim_active_repair(key_htf)
-                        htf_fences: list[int] = []
+                        htf_fence: int | None = None
                         try:
-                            for c_s, c_e in clean_htf_spans:
-                                f_seq = await self._await_shielded(
-                                    self._sqlite.begin_paired_repair(key_htf, c_s, c_e)
+                            htf_fence = await self._await_shielded(
+                                self._sqlite.begin_paired_repair_spans(
+                                    key_htf,
+                                    clean_htf_spans,
+                                    commit_fence_guard=clean_commit_guard,
                                 )
-                                self._sqlite.register_active_repair_fence(f_seq)
-                                htf_fences.append(f_seq)
-                            for (c_s, c_e), htf_fence in zip(
-                                clean_htf_spans, htf_fences, strict=True
-                            ):
-                                span_bars = [b for b in closed_htf if c_s <= b.time < c_e]
+                            )
+                            self._sqlite.register_active_repair_fence(htf_fence)
+                            _ensure_htf_gen()
+                            if htf_fence > 0:
                                 committed = await self._await_shielded(
                                     self._sqlite.commit_paired_repair(
                                         key_htf,
-                                        c_s,
-                                        c_e,
+                                        clean_htf_spans[0][0],
+                                        clean_htf_spans[0][0],
                                         fence_seq=htf_fence,
                                         parquet_write=(
-                                            (lambda sb=span_bars: _write_htf_closed(_closed_htf=sb))
-                                            if span_bars
+                                            (
+                                                lambda cb=clean_span_bars: _write_htf_closed(
+                                                    _closed_htf=cb
+                                                )
+                                            )
+                                            if clean_span_bars
                                             else None
                                         ),
+                                        extra_complete_spans=clean_htf_spans,
+                                        commit_fence_guard=clean_commit_guard,
                                     )
                                 )
                                 if committed:
                                     c_state.coverage_heal_seq += 1
-                                    self._clear_healed_gap_buckets(c_state, htf, c_s, c_e)
+                                    for c_s, c_e in clean_htf_spans:
+                                        self._clear_healed_gap_buckets(c_state, htf, c_s, c_e)
+                                    clean_committed_spans = list(clean_htf_spans)
+                        except PairedRepairAbortedError as exc:
+                            if not clean_commit_guard():
+                                raise _StaleGenerationAbort from exc
                         finally:
-                            for f_seq in htf_fences:
-                                self._sqlite.release_active_repair(key_htf, f_seq)
-                            if not htf_fences:
-                                self._sqlite.release_active_repair(key_htf, None)
+                            self._sqlite.release_active_repair(key_htf, htf_fence)
+                        _ensure_htf_gen()
+                        if not clean_commit_guard():
+                            raise _StaleGenerationAbort
+                        if htf_fence is not None and htf_fence > 0 and not clean_committed_spans:
+                            await self._await_shielded(
+                                self._sqlite.abort_abandoned_paired_repair(
+                                    key_htf, htf_fence, commit_fence_guard=clean_commit_guard
+                                )
+                            )
                     else:
+                        overlapping_c = _coalesce_spans(overlapping_htf_spans)
+                        overlapping_ends = [e for _, e in overlapping_c]
                         non_overlapping_htf = [
                             b
                             for b in closed_htf
-                            if not any(s <= b.time < e for s, e in overlapping_htf_spans)
+                            if not _any_span_overlaps_sorted(
+                                overlapping_c, overlapping_ends, b.time, b.time + 1
+                            )
                         ]
                         if non_overlapping_htf:
                             await _write_htf_closed(_closed_htf=non_overlapping_htf)
                     _ensure_htf_gen()
                     wm_eligible_spans = _coalesce_spans(
-                        [*clean_htf_spans, *healed_case_a_spans]
+                        [*clean_committed_spans, *healed_case_a_spans]
                     )
-                    clean_closed_htf = [
-                        b.time
-                        for b in closed_htf
-                        if any(
-                            c_s <= b.time
-                            and bucket_bounds(
-                                b.time, htf, root_symbol=c_state.root_symbol
-                            )[1]
-                            <= c_e
-                            for c_s, c_e in clean_htf_spans
-                        )
-                    ]
+                    clean_closed_htf: list[int] = []
+                    if clean_committed_spans:
+                        clean_starts = [c_s for c_s, _ in clean_committed_spans]
+                        n_clean_spans = len(clean_committed_spans)
+                        for b in closed_htf:
+                            c_idx = bisect_right(clean_starts, b.time) - 1
+                            if (
+                                0 <= c_idx < n_clean_spans
+                                and clean_committed_spans[c_idx][1] > b.time
+                            ):
+                                _, b_end_ts = bucket_bounds(
+                                    b.time, htf, root_symbol=c_state.root_symbol
+                                )
+                                if b_end_ts <= clean_committed_spans[c_idx][1]:
+                                    clean_closed_htf.append(b.time)
                     clean_closed_htf.extend(b.time for b in healed_case_a_bars)
                     target_wm_time = (
                         max(clean_closed_htf)
@@ -7971,22 +8212,39 @@ class LiveFeedService:
             pending_fences_htf = await self._sqlite.get_startup_pending_fences(key=key_htf)
             _ensure_htf_gen()
 
+            defective_1m_post_c = _coalesce_spans(defective_1m)
+            defective_1m_post_ends = [e for _, e in defective_1m_post_c]
+            blocking_pgap_1m_post_c = _coalesce_spans(blocking_pgap_1m)
+            blocking_pgap_1m_post_ends = [e for _, e in blocking_pgap_1m_post_c]
+            unexcused_missing_post_c = _coalesce_spans(unexcused_missing)
+            unexcused_missing_post_ends = [e for _, e in unexcused_missing_post_c]
+            verified_ancient_1m_post_c = _coalesce_spans(verified_ancient_pgap_1m)
+            verified_ancient_1m_post_ends = [e for _, e in verified_ancient_1m_post_c]
+
             async def _is_htf_pgap_verified_ancient(
                 r_start: int,
                 r_end: int,
                 _recent_cutoff: int = recent_cutoff_htf,
                 _htf_clean: bool = htf_clean,
                 _htf_closed_end: int = htf_closed_end,
+                _def_1m_c: Sequence[tuple[int, int]] = defective_1m_post_c,
+                _def_1m_e: Sequence[int] = defective_1m_post_ends,
+                _blk_1m_c: Sequence[tuple[int, int]] = blocking_pgap_1m_post_c,
+                _blk_1m_e: Sequence[int] = blocking_pgap_1m_post_ends,
+                _unex_c: Sequence[tuple[int, int]] = unexcused_missing_post_c,
+                _unex_e: Sequence[int] = unexcused_missing_post_ends,
+                _ver_1m_c: Sequence[tuple[int, int]] = verified_ancient_1m_post_c,
+                _ver_1m_e: Sequence[int] = verified_ancient_1m_post_ends,
             ) -> bool:
                 if r_end <= _recent_cutoff:
                     return True
                 if not _htf_clean or r_start >= _htf_closed_end:
                     return False
                 if (
-                    any(s < r_end and e > r_start for s, e in defective_1m)
-                    or any(s < r_end and e > r_start for s, e in blocking_pgap_1m)
-                    or any(s < r_end and e > r_start for s, e in unexcused_missing)
-                    or not any(s < r_end and e > r_start for s, e in verified_ancient_pgap_1m)
+                    _any_span_overlaps_sorted(_def_1m_c, _def_1m_e, r_start, r_end)
+                    or _any_span_overlaps_sorted(_blk_1m_c, _blk_1m_e, r_start, r_end)
+                    or _any_span_overlaps_sorted(_unex_c, _unex_e, r_start, r_end)
+                    or not _any_span_overlaps_sorted(_ver_1m_c, _ver_1m_e, r_start, r_end)
                 ):
                     return False
                 if r_start < min_htf_start:
@@ -7996,7 +8254,7 @@ class LiveFeedService:
                             key_1m, r_start, pre_end
                         )
                         _ensure_htf_gen()
-                        if _subtract_spans(pre_missing, verified_ancient_pgap_1m):
+                        if _subtract_spans_fast(pre_missing, verified_ancient_pgap_1m):
                             return False
                 return True
 
@@ -8019,23 +8277,32 @@ class LiveFeedService:
                     blocking_pgap_htf.append((r.start_ts, r.end_ts))
                 else:
                     raw_qualified_pgap_htf.append((r.start_ts, r.end_ts))
-            qualified_pgap_htf = _subtract_spans(
+            qualified_pgap_htf = _subtract_spans_fast(
                 raw_qualified_pgap_htf,
                 [*defective_htf, *complete_htf_post],
             )
-            remaining_pgap_htf = _subtract_spans(
+            remaining_pgap_htf = _subtract_spans_fast(
                 qualified_pgap_htf,
                 healed_case_b_spans,
             )
             deleted_remaining_pgap_htf: list[tuple[int, int]] = []
-            for g_s, g_e in remaining_pgap_htf:
-                if await _delete_htf_ranges(
-                    [(g_s, g_e)],
-                    extra_guard=lambda gs=g_s, ge=g_e, k=key_htf: (
-                        self._sqlite.is_span_provider_gap_only_sync(k, gs, ge)
-                    ),
-                ):
-                    deleted_remaining_pgap_htf.append((g_s, g_e))
+            if remaining_pgap_htf:
+                for _attempt in range(2):
+                    verified_pgap_spans = await self._sqlite.filter_provider_gap_only_spans(
+                        key_htf, remaining_pgap_htf
+                    )
+                    _ensure_htf_gen()
+                    if not verified_pgap_spans:
+                        break
+                    if await _delete_htf_ranges(
+                        verified_pgap_spans,
+                        extra_guard=lambda vs=verified_pgap_spans, k=key_htf: (
+                            len(self._sqlite.filter_provider_gap_only_spans_sync(k, vs))
+                            == len(vs)
+                        ),
+                    ):
+                        deleted_remaining_pgap_htf = list(verified_pgap_spans)
+                        break
             verified_pgap_for_journal = _coalesce_spans(
                 [*healed_case_b_spans, *deleted_remaining_pgap_htf]
             )
@@ -8156,7 +8423,7 @@ class LiveFeedService:
                 if htf_clean and not defective_htf and not blocking_pgap_htf
                 else []
             )
-            resolved_htf_spans = _subtract_spans(
+            resolved_htf_spans = _subtract_spans_fast(
                 _coalesce_spans(
                     [*in_window_complete_htf, *verified_pgap_for_journal, *closed_break_omitted_htf]
                 ),
@@ -8176,11 +8443,12 @@ class LiveFeedService:
                     resolved_htf_spans,
                     allowed_entry_ids=verified_htf_journal_ids,
                 )
-                await self._sqlite.remove_startup_pending_fence_intervals(
-                    key_htf,
-                    resolved_htf_spans,
-                    clear_unknown_floor=False,
-                )
+                if pending_fences_htf:
+                    await self._sqlite.remove_startup_pending_fence_intervals(
+                        key_htf,
+                        resolved_htf_spans,
+                        clear_unknown_floor=False,
+                    )
                 did_retire_htf = True
             htf_sat_snap = htf_sat_snapshots[htf]
             if clear_floor_htf and (htf_sat_snap.journal_seqs or htf_sat_snap.sqlite_fence_ids):

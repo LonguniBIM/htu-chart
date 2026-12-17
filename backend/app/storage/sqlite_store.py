@@ -2281,6 +2281,72 @@ class SqliteStore:
                 [(start_ts, end_ts)], _coalesce_intervals(pgap_spans)
             )
 
+    def filter_provider_gap_only_spans_sync(
+        self,
+        key: StorageDatasetKey,
+        spans: Sequence[tuple[int, int]],
+    ) -> list[tuple[int, int]]:
+        """Return the subset of spans strictly covered by PROVIDER_GAP with no other status."""
+        clean_spans = [(int(s), int(e)) for s, e in spans if int(s) < int(e)]
+        if not clean_spans:
+            return []
+        min_s = min(s for s, _ in clean_spans)
+        max_e = max(e for _, e in clean_spans)
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            rows = conn.execute(
+                """
+                SELECT start_ts, end_ts, status
+                FROM coverage_intervals
+                WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+                  AND start_ts < ? AND end_ts > ?
+                """,
+                (*self._key_params(key), max_e, min_s),
+            ).fetchall()
+        pgap_raw: list[tuple[int, int]] = []
+        non_pgap_raw: list[tuple[int, int]] = []
+        for row in rows:
+            r_s = int(row["start_ts"])
+            r_e = int(row["end_ts"])
+            if r_s >= r_e:
+                continue
+            if str(row["status"]) == "PROVIDER_GAP":
+                pgap_raw.append((r_s, r_e))
+            else:
+                non_pgap_raw.append((r_s, r_e))
+        coalesced_pgap = _coalesce_intervals(pgap_raw)
+        if not coalesced_pgap:
+            return []
+        coalesced_non_pgap = _coalesce_intervals(non_pgap_raw)
+        pgap_starts = [s for s, _ in coalesced_pgap]
+        non_pgap_ends = [e for _, e in coalesced_non_pgap]
+        n_non_pgap = len(coalesced_non_pgap)
+
+        verified: list[tuple[int, int]] = []
+        for s, e in clean_spans:
+            if n_non_pgap:
+                non_idx = bisect.bisect_right(non_pgap_ends, s)
+                if non_idx < n_non_pgap and coalesced_non_pgap[non_idx][0] < e:
+                    continue
+            pgap_idx = bisect.bisect_right(pgap_starts, s) - 1
+            if pgap_idx >= 0 and coalesced_pgap[pgap_idx][1] >= e:
+                verified.append((s, e))
+        return verified
+
+    async def filter_provider_gap_only_spans(
+        self,
+        key: StorageDatasetKey,
+        spans: Sequence[tuple[int, int]],
+    ) -> list[tuple[int, int]]:
+        """Async wrapper returning strictly PROVIDER_GAP-only spans for key."""
+        return await run_in_arbiter(
+            self.filter_provider_gap_only_spans_sync,
+            key,
+            list(spans),
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
+
     def _verify_repair_guards_locked(
         self,
         conn: sqlite3.Connection,
@@ -2817,6 +2883,270 @@ class SqliteStore:
             require_1m_verified_ancient=require_1m_verified_ancient,
             require_1m_full_cover=require_1m_full_cover,
             forbid_source_complete_key=forbid_source_complete_key,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
+
+    @staticmethod
+    def _replace_complete_rows_locked(
+        conn: sqlite3.Connection,
+        key_params: tuple[str, int, str, str],
+        complete_rows_with_seq: Sequence[tuple[int, int, int, str]],
+        coalesced_complete: Sequence[tuple[int, int]],
+        now_ts: int,
+        *,
+        new_complete_pieces: Sequence[tuple[int, int]] = (),
+        new_fence_seq: int = 0,
+        new_reason: str = "",
+    ) -> None:
+        conn.execute(
+            """
+            DELETE FROM coverage_intervals
+            WHERE provider = ? AND live_mode = ?
+              AND contract_id = ? AND timeframe = ?
+              AND status = 'COMPLETE'
+            """,
+            key_params,
+        )
+        if not coalesced_complete:
+            return
+        n_crows = len(complete_rows_with_seq)
+        n_new = len(new_complete_pieces)
+        ci = 0
+        pi = 0
+        insert_rows: list[tuple[Any, ...]] = []
+        for c_s, c_e in coalesced_complete:
+            while ci < n_crows and complete_rows_with_seq[ci][1] <= c_s:
+                ci += 1
+            c_fence_seq = 0
+            c_existing_reason = ""
+            ck = ci
+            while ck < n_crows and complete_rows_with_seq[ck][0] < c_e:
+                if complete_rows_with_seq[ck][1] > c_s:
+                    r_seq = complete_rows_with_seq[ck][2]
+                    if r_seq > c_fence_seq:
+                        c_fence_seq = r_seq
+                        c_existing_reason = complete_rows_with_seq[ck][3]
+                    elif r_seq == c_fence_seq and not c_existing_reason:
+                        c_existing_reason = complete_rows_with_seq[ck][3]
+                ck += 1
+            while pi < n_new and new_complete_pieces[pi][1] <= c_s:
+                pi += 1
+            overlaps_new = pi < n_new and new_complete_pieces[pi][0] < c_e
+            if overlaps_new and new_fence_seq > c_fence_seq:
+                c_fence_seq = new_fence_seq
+            if overlaps_new and new_fence_seq > 0 and c_fence_seq == new_fence_seq and new_reason:
+                c_reason = new_reason
+            else:
+                c_reason = c_existing_reason
+            insert_rows.append(
+                (*key_params, c_s, c_e, now_ts, c_fence_seq, c_reason)
+            )
+        if insert_rows:
+            conn.executemany(
+                """
+                INSERT INTO coverage_intervals (
+                    provider, live_mode, contract_id, timeframe,
+                    start_ts, end_ts, status, quarantined_count,
+                    truncated, provider_gap, updated_at_utc,
+                    fence_seq, repair_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?, ?, ?)
+                """,
+                insert_rows,
+            )
+
+    def _record_provider_gaps_batch_sync(
+        self,
+        key: StorageDatasetKey,
+        spans: Sequence[tuple[int, int]],
+        *,
+        skip_if_complete: bool = True,
+        skip_if_source_complete_key: StorageDatasetKey | None = None,
+        commit_fence_guard: Callable[[], bool] | None = None,
+    ) -> list[tuple[int, int]]:
+        valid_spans: list[tuple[int, int]] = []
+        for raw_s, raw_e in spans:
+            s_ts = int(raw_s)
+            e_ts = int(raw_e)
+            if s_ts > e_ts:
+                raise ValueError(f"start_ts ({s_ts}) must be <= end_ts ({e_ts})")
+            if s_ts < e_ts:
+                valid_spans.append((s_ts, e_ts))
+        if not valid_spans:
+            if commit_fence_guard is not None and not commit_fence_guard():
+                raise PairedRepairAbortedError(
+                    f"Commit fence guard rejected coverage write for {key}"
+                )
+            return []
+
+        now_ts = self._now_utc()
+        key_params = self._key_params(key)
+        eff_min_ts = min(s for s, _ in valid_spans)
+        quality_thread_lock = (
+            self._coordinator.get_quality_thread_lock(key)
+            if self._coordinator is not None
+            else contextlib.nullcontext()
+        )
+        with quality_thread_lock:
+            coord = self._coordinator
+            commit_ok = False
+            if coord is not None:
+                coord.begin_write(key, min_ts=eff_min_ts)
+            try:
+                with self._lock:
+                    conn = self._ensure_conn_locked()
+                    started_tx = False
+                    try:
+                        if not conn.in_transaction:
+                            conn.execute("BEGIN IMMEDIATE")
+                            started_tx = True
+                        if commit_fence_guard is not None and not commit_fence_guard():
+                            raise PairedRepairAbortedError(
+                                f"Commit fence guard rejected coverage write for {key}"
+                            )
+
+                        surviving_spans = valid_spans
+                        if skip_if_source_complete_key is not None:
+                            src_verified = self._get_verified_complete_spans_locked(
+                                conn, skip_if_source_complete_key
+                            )
+                            if src_verified:
+                                src_starts = [s for s, _ in src_verified]
+                                filtered_spans: list[tuple[int, int]] = []
+                                for g_s, g_e in valid_spans:
+                                    idx = bisect.bisect_right(src_starts, g_s) - 1
+                                    if idx >= 0 and src_verified[idx][1] >= g_e:
+                                        continue
+                                    filtered_spans.append((g_s, g_e))
+                                surviving_spans = filtered_spans
+                        if not surviving_spans:
+                            if started_tx and conn.in_transaction:
+                                conn.rollback()
+                            return []
+
+                        rows = conn.execute(
+                            """
+                            SELECT id, start_ts, end_ts, status, quarantined_count, truncated,
+                                   provider_gap, fence_seq, repair_reason
+                            FROM coverage_intervals
+                            WHERE provider = ? AND live_mode = ?
+                              AND contract_id = ? AND timeframe = ?
+                            ORDER BY start_ts ASC, id ASC
+                            """,
+                            key_params,
+                        ).fetchall()
+
+                        complete_ranges: list[tuple[int, int]] = []
+                        complete_rows_with_seq: list[tuple[int, int, int, str]] = []
+                        protected_spans: list[tuple[int, int]] = []
+                        clearable_rows: list[sqlite3.Row] = []
+                        for row in rows:
+                            r_s = int(row["start_ts"])
+                            r_e = int(row["end_ts"])
+                            st = str(row["status"])
+                            if st == "COMPLETE":
+                                complete_ranges.append((r_s, r_e))
+                                complete_rows_with_seq.append(
+                                    (
+                                        r_s,
+                                        r_e,
+                                        int(row["fence_seq"]),
+                                        str(row["repair_reason"] or ""),
+                                    )
+                                )
+                                if skip_if_complete and r_s < r_e:
+                                    protected_spans.append((r_s, r_e))
+                            else:
+                                if st in ("CORRUPTED", "TRUNCATED") and r_s < r_e:
+                                    protected_spans.append((r_s, r_e))
+                                if not (
+                                    st == "CORRUPTED"
+                                    and int(row["fence_seq"]) > 0
+                                    and str(row["repair_reason"] or "") != ""
+                                ):
+                                    clearable_rows.append(row)
+
+                        coalesced_candidates = _coalesce_intervals(surviving_spans)
+                        pending_pieces = _subtract_intervals_fast(
+                            coalesced_candidates, protected_spans
+                        )
+                        if not pending_pieces:
+                            if started_tx and conn.in_transaction:
+                                conn.rollback()
+                            return []
+
+                        self._trim_non_complete_rows_locked(
+                            conn, key_params, clearable_rows, pending_pieces, now_ts
+                        )
+                        if not skip_if_complete and complete_ranges:
+                            surviving_complete = _subtract_intervals_fast(
+                                complete_ranges, pending_pieces
+                            )
+                            if surviving_complete != _coalesce_intervals(complete_ranges):
+                                self._replace_complete_rows_locked(
+                                    conn,
+                                    key_params,
+                                    complete_rows_with_seq,
+                                    surviving_complete,
+                                    now_ts,
+                                )
+
+                        conn.executemany(
+                            """
+                            INSERT INTO coverage_intervals (
+                                provider, live_mode, contract_id, timeframe,
+                                start_ts, end_ts, status, quarantined_count,
+                                truncated, provider_gap, updated_at_utc,
+                                fence_seq, repair_reason
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'PROVIDER_GAP', 0, 0, 1, ?, 0, '')
+                            """,
+                            [(*key_params, p_s, p_e, now_ts) for p_s, p_e in pending_pieces],
+                        )
+
+                        if commit_fence_guard is not None and not commit_fence_guard():
+                            raise PairedRepairAbortedError(
+                                f"Commit fence guard rejected coverage write for {key}"
+                            )
+                        conn.commit()
+                        commit_ok = True
+                        return pending_pieces
+                    except BaseException:
+                        if conn.in_transaction:
+                            conn.rollback()
+                        raise
+            finally:
+                if coord is not None:
+                    coord.end_write(
+                        key,
+                        committed=commit_ok,
+                        min_ts=eff_min_ts,
+                    )
+
+    async def record_provider_gaps_batch(
+        self,
+        key: StorageDatasetKey,
+        spans: Sequence[tuple[int, int]],
+        *,
+        skip_if_complete: bool = True,
+        skip_if_source_complete_key: StorageDatasetKey | None = None,
+        commit_fence_guard: Callable[[], bool] | None = None,
+        _quality_lock_held: bool = False,
+    ) -> list[tuple[int, int]]:
+        """Record disjoint PROVIDER_GAP spans in one BEGIN IMMEDIATE tx, returning written spans."""
+        if (
+            not _quality_lock_held
+            and self._coordinator is not None
+            and self._coordinator.get_quality_lock(key).locked()
+        ):
+            async with self._coordinator.dataset_quality_lock(key):
+                pass
+        return await run_in_arbiter(
+            self._record_provider_gaps_batch_sync,
+            key,
+            list(spans),
+            skip_if_complete=skip_if_complete,
+            skip_if_source_complete_key=skip_if_source_complete_key,
+            commit_fence_guard=commit_fence_guard,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
         )
@@ -3783,6 +4113,172 @@ class SqliteStore:
             op_default_class=PriorityClass.P0,
         )
 
+    def _begin_paired_repair_spans_sync(
+        self,
+        key: StorageDatasetKey,
+        spans: Sequence[tuple[int, int]],
+        *,
+        repair_reason: str = "repair_in_progress",
+        commit_fence_guard: Callable[[], bool] | None = None,
+    ) -> int:
+        raw_valid: list[tuple[int, int]] = []
+        for raw_s, raw_e in spans:
+            s_ts = int(raw_s)
+            e_ts = int(raw_e)
+            if s_ts > e_ts:
+                raise ValueError(f"start_ts ({s_ts}) must be <= end_ts ({e_ts})")
+            if s_ts < e_ts:
+                raw_valid.append((s_ts, e_ts))
+        valid_spans = _coalesce_intervals(raw_valid)
+        if not valid_spans:
+            if commit_fence_guard is not None and not commit_fence_guard():
+                raise PairedRepairAbortedError(
+                    f"Commit fence guard rejected paired repair begin for {key}"
+                )
+            return 0
+
+        now_ts = self._now_utc()
+        key_params = self._key_params(key)
+        eff_min_ts = valid_spans[0][0]
+        quality_thread_lock = (
+            self._coordinator.get_quality_thread_lock(key)
+            if self._coordinator is not None
+            else contextlib.nullcontext()
+        )
+        with quality_thread_lock:
+            coord = self._coordinator
+            commit_ok = False
+            if coord is not None:
+                coord.begin_write(key, min_ts=eff_min_ts)
+            try:
+                with self._lock:
+                    conn = self._ensure_conn_locked()
+                    try:
+                        if not conn.in_transaction:
+                            conn.execute("BEGIN IMMEDIATE")
+                        if commit_fence_guard is not None and not commit_fence_guard():
+                            raise PairedRepairAbortedError(
+                                f"Commit fence guard rejected paired repair begin for {key}"
+                            )
+                        fence_seq = self._allocate_fence_seq()
+                        rows = conn.execute(
+                            """
+                            SELECT id, start_ts, end_ts, status, quarantined_count, truncated,
+                                   provider_gap, fence_seq, repair_reason
+                            FROM coverage_intervals
+                            WHERE provider = ? AND live_mode = ?
+                              AND contract_id = ? AND timeframe = ?
+                            ORDER BY start_ts ASC, id ASC
+                            """,
+                            key_params,
+                        ).fetchall()
+
+                        complete_ranges: list[tuple[int, int]] = []
+                        complete_rows_with_seq: list[tuple[int, int, int, str]] = []
+                        non_complete_rows: list[sqlite3.Row] = []
+                        for row in rows:
+                            r_s = int(row["start_ts"])
+                            r_e = int(row["end_ts"])
+                            if row["status"] == "COMPLETE":
+                                complete_ranges.append((r_s, r_e))
+                                complete_rows_with_seq.append(
+                                    (
+                                        r_s,
+                                        r_e,
+                                        int(row["fence_seq"]),
+                                        str(row["repair_reason"] or ""),
+                                    )
+                                )
+                            else:
+                                non_complete_rows.append(row)
+
+                        self._trim_non_complete_rows_locked(
+                            conn, key_params, non_complete_rows, valid_spans, now_ts
+                        )
+                        if complete_ranges:
+                            surviving_complete = _subtract_intervals_fast(
+                                complete_ranges, valid_spans
+                            )
+                            if surviving_complete != _coalesce_intervals(complete_ranges):
+                                self._replace_complete_rows_locked(
+                                    conn,
+                                    key_params,
+                                    complete_rows_with_seq,
+                                    surviving_complete,
+                                    now_ts,
+                                )
+
+                        conn.executemany(
+                            """
+                            INSERT INTO coverage_intervals (
+                                provider, live_mode, contract_id, timeframe,
+                                start_ts, end_ts, status, quarantined_count,
+                                truncated, provider_gap, updated_at_utc,
+                                fence_seq, repair_reason
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'CORRUPTED', 0, 0, 0, ?, ?, ?)
+                            """,
+                            [
+                                (*key_params, p_s, p_e, now_ts, int(fence_seq), repair_reason)
+                                for p_s, p_e in valid_spans
+                            ],
+                        )
+                        log_status = (
+                            "REPAIR_IN_PROGRESS"
+                            if repair_reason == "repair_in_progress"
+                            else "CORRUPTED"
+                        )
+                        conn.executemany(
+                            """
+                            INSERT INTO coverage_fence_log (
+                                provider, live_mode, contract_id, timeframe,
+                                start_ts, end_ts, fence_seq, status, created_at_utc
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            [
+                                (*key_params, p_s, p_e, int(fence_seq), log_status, now_ts)
+                                for p_s, p_e in valid_spans
+                            ],
+                        )
+
+                        if commit_fence_guard is not None and not commit_fence_guard():
+                            raise PairedRepairAbortedError(
+                                f"Commit fence guard rejected paired repair begin for {key}"
+                            )
+                        conn.commit()
+                        commit_ok = True
+                        return fence_seq
+                    except BaseException:
+                        if conn.in_transaction:
+                            conn.rollback()
+                        raise
+            finally:
+                if coord is not None:
+                    coord.end_write(
+                        key,
+                        committed=commit_ok,
+                        min_ts=eff_min_ts,
+                        is_quality_mutation=True,
+                    )
+
+    async def begin_paired_repair_spans(
+        self,
+        key: StorageDatasetKey,
+        spans: Sequence[tuple[int, int]],
+        *,
+        repair_reason: str = "repair_in_progress",
+        commit_fence_guard: Callable[[], bool] | None = None,
+    ) -> int:
+        """Rule B Step 0 (disjoint batch): fence exact spans in one BEGIN IMMEDIATE tx."""
+        return await run_in_arbiter(
+            self._begin_paired_repair_spans_sync,
+            key,
+            list(spans),
+            repair_reason=repair_reason,
+            commit_fence_guard=commit_fence_guard,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
+
     def _highest_overlapping_fence_for_spans_locked(
         self,
         conn: sqlite3.Connection,
@@ -3947,10 +4443,11 @@ class SqliteStore:
         key_params = self._key_params(key)
         eff_min_ts = min(
             [
-                start_ts,
+                *([start_ts] if start_ts < end_ts else []),
                 *(s for s, _ in valid_gap_spans),
                 *(s for s, _ in valid_complete_spans),
             ]
+            or [start_ts]
         )
         quality_thread_lock = (
             self._coordinator.get_quality_thread_lock(key)
@@ -5368,6 +5865,14 @@ class SqliteStore:
                             """,
                             (provider, live_int, cid, tf),
                         ).fetchall()
+                        if not rows:
+                            if commit_fence_guard is not None and not commit_fence_guard():
+                                raise PairedRepairAbortedError(
+                                    "remove_startup_pending_fence_intervals aborted by stale guard"
+                                )
+                            if started_tx and conn.in_transaction:
+                                conn.rollback()
+                            return 0
                         corrupted_spans: list[tuple[int, int]] = []
                         if forbid_corrupted_overlap:
                             cov_c = conn.execute(
