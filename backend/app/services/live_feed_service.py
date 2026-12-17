@@ -560,6 +560,7 @@ class LiveFeedService:
         )
         self._parquet_mutations_blocked = False
         self._dirty_startup_active = False
+        self._dirty_refresh_seq = 0
         self._global_recovery_active = False
         self._global_recovery_exec = False
         self._forming_lock = threading.Lock()
@@ -2228,6 +2229,11 @@ class LiveFeedService:
                 c_state.affected_intervals.pop(tf, None)
 
     async def _refresh_dirty_startup_active(self) -> bool:
+        self._dirty_refresh_seq += 1
+        refresh_seq = self._dirty_refresh_seq
+        fences = await self._sqlite.get_startup_pending_fences()
+        if refresh_seq != self._dirty_refresh_seq:
+            return self._dirty_startup_active
         tracked_pairs: set[tuple[str, bool]] = {
             (c.contract_id.strip().upper(), bool(c.live_mode))
             for c in self._contracts.values()
@@ -2248,7 +2254,6 @@ class LiveFeedService:
         if not tracked_pairs:
             self._dirty_startup_active = False
             return False
-        fences = await self._sqlite.get_startup_pending_fences()
         self._dirty_startup_active = any(
             (f.contract_id.strip().upper(), bool(f.live_mode)) in tracked_pairs
             for f in fences
@@ -2465,6 +2470,7 @@ class LiveFeedService:
                 self._clean_marker_path.unlink()
             except OSError as exc:
                 self._latch_non_overflow_storage_unhealthy()
+                self._dirty_refresh_seq += 1
                 self._dirty_startup_active = True
                 self._last_error = (
                     f"Failed to invalidate clean_shutdown.marker: {self._redact(str(exc))}"
@@ -2479,6 +2485,7 @@ class LiveFeedService:
 
         if journal_unreadable:
             self._latch_non_overflow_storage_unhealthy()
+            self._dirty_refresh_seq += 1
             self._dirty_startup_active = True
             self._last_error = "close_intent_journal.json is unreadable or corrupt"
 
@@ -2496,9 +2503,11 @@ class LiveFeedService:
         if not dirty_state or not has_any_prior_data:
             if self._contracts:
                 return await self._refresh_dirty_startup_active()
+            self._dirty_refresh_seq += 1
             self._dirty_startup_active = bool(existing_fences)
             return bool(existing_fences)
 
+        self._dirty_refresh_seq += 1
         self._dirty_startup_active = True
         startup_now = int(now_utc) if now_utc is not None else self._clock()
 
@@ -2742,6 +2751,7 @@ class LiveFeedService:
         if self._contracts:
             return await self._refresh_dirty_startup_active()
         remaining_fences = await self._sqlite.get_startup_pending_fences()
+        self._dirty_refresh_seq += 1
         self._dirty_startup_active = bool(journal_unreadable or entries or remaining_fences)
         return self._dirty_startup_active
 
@@ -2836,6 +2846,7 @@ class LiveFeedService:
                 with contextlib.suppress(OSError):
                     tmp_path.unlink()
             return False
+        self._dirty_refresh_seq += 1
         self._dirty_startup_active = False
         return True
 
@@ -6022,7 +6033,31 @@ class LiveFeedService:
                             commit_fence_guard=fence_guard,
                         )
                     )
-                    return await self._sqlite.filter_provider_gap_only_spans(key, [(g_s, g_e)])
+                    if g_s >= g_e:
+                        return []
+                    if skip_if_source_complete_key is not None and (
+                        await self._sqlite.is_interval_complete(
+                            skip_if_source_complete_key, g_s, g_e
+                        )
+                    ):
+                        return []
+                    exact = await self._sqlite.filter_provider_gap_only_spans(key, [(g_s, g_e)])
+                    if exact:
+                        return exact
+                    cov_rows = await self._sqlite.get_coverage_intervals(key)
+                    pgap_pieces = [
+                        (max(g_s, r.start_ts), min(g_e, r.end_ts))
+                        for r in cov_rows
+                        if r.status == "PROVIDER_GAP" and r.start_ts < g_e and r.end_ts > g_s
+                    ]
+                    if not pgap_pieces:
+                        return []
+                    non_pgap_pieces = [
+                        (r.start_ts, r.end_ts)
+                        for r in cov_rows
+                        if r.status != "PROVIDER_GAP" and r.start_ts < g_e and r.end_ts > g_s
+                    ]
+                    return _subtract_spans_fast(pgap_pieces, non_pgap_pieces)
                 return await self._await_shielded(
                     self._sqlite.record_provider_gaps_batch(
                         key,
@@ -7618,10 +7653,10 @@ class LiveFeedService:
                 _ensure_htf_gen()
                 return True
 
-            if closed_htf:
-                recovered_any_closed = True
-
             healed_case_b_spans: list[tuple[int, int]] = []
+            mutated_gap_spans: list[tuple[int, int]] = []
+            skipped_or_unproven_pgap_spans: list[tuple[int, int]] = []
+            signal_blocked_spans: list[tuple[int, int]] = []
             htf_gap_start = c_state.unhealed_gap_starts.get(htf)
             htf_clean = (
                 not had_1m_gap
@@ -8022,7 +8057,7 @@ class LiveFeedService:
                             )
                         )
                     if pending_pgap_spans_to_record:
-                        await self._record_provider_gaps_batch_locked(
+                        mutated_gap_spans = await self._record_provider_gaps_batch_locked(
                             key_htf,
                             pending_pgap_spans_to_record,
                             expected_gen=expected_gen,
@@ -8033,6 +8068,10 @@ class LiveFeedService:
                                 key_15m if is_15m_aligned else None
                             ),
                         )
+                    skipped_or_unproven_pgap_spans = _subtract_spans_fast(
+                        overlapping_htf_spans,
+                        [*healed_case_b_spans, *mutated_gap_spans],
+                    )
                     healed_or_nondefective_gaps = _subtract_spans_fast(
                         overlapping_htf_spans,
                         _subtract_spans_fast(
@@ -8051,6 +8090,41 @@ class LiveFeedService:
                     clean_committed_spans: list[tuple[int, int]] = []
                     if clean_htf_spans:
                         clean_span_bars = _filter_bars_in_spans(closed_htf, clean_htf_spans)
+                        clean_closed_htf: list[int] = []
+                        clean_starts = [c_s for c_s, _ in clean_htf_spans]
+                        n_clean_spans = len(clean_htf_spans)
+                        for b in closed_htf:
+                            c_idx = bisect_right(clean_starts, b.time) - 1
+                            if (
+                                0 <= c_idx < n_clean_spans
+                                and clean_htf_spans[c_idx][1] > b.time
+                            ):
+                                _, b_end_ts = bucket_bounds(
+                                    b.time, htf, root_symbol=c_state.root_symbol
+                                )
+                                if b_end_ts <= clean_htf_spans[c_idx][1]:
+                                    clean_closed_htf.append(b.time)
+                        clean_closed_htf.extend(b.time for b in healed_case_a_bars)
+                        target_wm_time = (
+                            max(clean_closed_htf)
+                            if clean_closed_htf
+                            else recon_htf.last_closed_bar_time
+                        )
+                        wm_eligible_spans = _coalesce_spans(
+                            [*clean_htf_spans, *healed_case_a_spans]
+                        )
+                        wm_to_commit: int | None = None
+                        if target_wm_time is not None:
+                            _, wm_htf_end = bucket_bounds(
+                                target_wm_time,
+                                htf,
+                                root_symbol=c_state.root_symbol,
+                            )
+                            if any(
+                                c_s <= target_wm_time and wm_htf_end <= c_e
+                                for c_s, c_e in wm_eligible_spans
+                            ):
+                                wm_to_commit = target_wm_time
                         clean_commit_guard = self._make_write_fence_guard(
                             expected_gen=expected_gen,
                             c_state=c_state,
@@ -8087,6 +8161,7 @@ class LiveFeedService:
                                         ),
                                         extra_complete_spans=clean_htf_spans,
                                         commit_fence_guard=clean_commit_guard,
+                                        watermark_bar_time=wm_to_commit,
                                     )
                                 )
                                 if committed:
@@ -8094,6 +8169,8 @@ class LiveFeedService:
                                     for c_s, c_e in clean_htf_spans:
                                         self._clear_healed_gap_buckets(c_state, htf, c_s, c_e)
                                     clean_committed_spans = list(clean_htf_spans)
+                                    if clean_span_bars:
+                                        recovered_any_closed = True
                         except PairedRepairAbortedError as exc:
                             if not clean_commit_guard():
                                 raise _StaleGenerationAbort from exc
@@ -8102,12 +8179,33 @@ class LiveFeedService:
                         _ensure_htf_gen()
                         if not clean_commit_guard():
                             raise _StaleGenerationAbort
-                        if htf_fence is not None and htf_fence > 0 and not clean_committed_spans:
-                            await self._await_shielded(
-                                self._sqlite.abort_abandoned_paired_repair(
-                                    key_htf, htf_fence, commit_fence_guard=clean_commit_guard
+                        if clean_committed_spans:
+                            if wm_to_commit is not None:
+                                wm_after = await self._sqlite.get_watermark(key_htf)
+                                _ensure_htf_gen()
+                                eff_wm_time = (
+                                    wm_after.last_closed_bar_time
+                                    if wm_after is not None
+                                    else wm_to_commit
                                 )
-                            )
+                                c_state.watermarks[htf] = eff_wm_time
+                                self._aggregator.set_last_closed_time(
+                                    cid,
+                                    c_state.live_mode,
+                                    htf,
+                                    eff_wm_time,
+                                    authoritative=True,
+                                )
+                        else:
+                            if htf_fence is not None and htf_fence > 0:
+                                await self._await_shielded(
+                                    self._sqlite.abort_abandoned_paired_repair(
+                                        key_htf, htf_fence, commit_fence_guard=clean_commit_guard
+                                    )
+                                )
+                            htf_clean = False
+                            c_state.unresolved_gaps += 1
+                            signal_blocked_spans.extend(clean_htf_spans)
                     else:
                         overlapping_c = _coalesce_spans(overlapping_htf_spans)
                         overlapping_ends = [e for _, e in overlapping_c]
@@ -8120,57 +8218,42 @@ class LiveFeedService:
                         ]
                         if non_overlapping_htf:
                             await _write_htf_closed(_closed_htf=non_overlapping_htf)
-                    _ensure_htf_gen()
-                    wm_eligible_spans = _coalesce_spans(
-                        [*clean_committed_spans, *healed_case_a_spans]
-                    )
-                    clean_closed_htf: list[int] = []
-                    if clean_committed_spans:
-                        clean_starts = [c_s for c_s, _ in clean_committed_spans]
-                        n_clean_spans = len(clean_committed_spans)
-                        for b in closed_htf:
-                            c_idx = bisect_right(clean_starts, b.time) - 1
-                            if (
-                                0 <= c_idx < n_clean_spans
-                                and clean_committed_spans[c_idx][1] > b.time
-                            ):
-                                _, b_end_ts = bucket_bounds(
-                                    b.time, htf, root_symbol=c_state.root_symbol
-                                )
-                                if b_end_ts <= clean_committed_spans[c_idx][1]:
-                                    clean_closed_htf.append(b.time)
-                    clean_closed_htf.extend(b.time for b in healed_case_a_bars)
-                    target_wm_time = (
-                        max(clean_closed_htf)
-                        if clean_closed_htf
-                        else recon_htf.last_closed_bar_time
-                    )
-                    if target_wm_time is not None:
-                        _, wm_htf_end = bucket_bounds(
-                            target_wm_time,
-                            htf,
-                            root_symbol=c_state.root_symbol,
+                            recovered_any_closed = True
+                        _ensure_htf_gen()
+                        fallback_wm_times = [b.time for b in healed_case_a_bars]
+                        target_wm_time = (
+                            max(fallback_wm_times)
+                            if fallback_wm_times
+                            else recon_htf.last_closed_bar_time
                         )
-                        if any(
-                            c_s <= target_wm_time and wm_htf_end <= c_e
-                            for c_s, c_e in wm_eligible_spans
-                        ):
-                            updated_wm = await self._sqlite.upsert_watermark(
-                                key_htf, target_wm_time
-                            )
-                            _ensure_htf_gen()
-                            c_state.watermarks[htf] = updated_wm.last_closed_bar_time
-                            self._aggregator.set_last_closed_time(
-                                cid,
-                                c_state.live_mode,
+                        if target_wm_time is not None and healed_case_a_spans:
+                            _, wm_htf_end = bucket_bounds(
+                                target_wm_time,
                                 htf,
-                                updated_wm.last_closed_bar_time,
-                                authoritative=True,
+                                root_symbol=c_state.root_symbol,
                             )
+                            if any(
+                                c_s <= target_wm_time and wm_htf_end <= c_e
+                                for c_s, c_e in _coalesce_spans(healed_case_a_spans)
+                            ):
+                                updated_wm = await self._sqlite.upsert_watermark(
+                                    key_htf, target_wm_time
+                                )
+                                _ensure_htf_gen()
+                                c_state.watermarks[htf] = updated_wm.last_closed_bar_time
+                                self._aggregator.set_last_closed_time(
+                                    cid,
+                                    c_state.live_mode,
+                                    htf,
+                                    updated_wm.last_closed_bar_time,
+                                    authoritative=True,
+                                )
+                    _ensure_htf_gen()
                 else:
                     if htf_closed_end > covered_start_utc:
                         self._sqlite.claim_active_repair(key_htf)
                         htf_fence_c: int | None = None
+                        committed_plain = False
                         try:
                             htf_fence_c = await self._await_shielded(
                                 self._sqlite.begin_paired_repair(
@@ -8178,7 +8261,7 @@ class LiveFeedService:
                                 )
                             )
                             self._sqlite.register_active_repair_fence(htf_fence_c)
-                            committed = await self._await_shielded(
+                            committed_plain = await self._await_shielded(
                                 self._sqlite.commit_paired_repair(
                                     key_htf,
                                     covered_start_utc,
@@ -8189,21 +8272,44 @@ class LiveFeedService:
                             )
                         finally:
                             self._sqlite.release_active_repair(key_htf, htf_fence_c)
-                        if committed:
+                        _ensure_htf_gen()
+                        if committed_plain:
                             c_state.coverage_heal_seq += 1
+                            if closed_htf:
+                                recovered_any_closed = True
+                            self._clear_healed_gap_buckets(
+                                c_state, htf, covered_start_utc, htf_closed_end
+                            )
+                            if recon_htf.last_closed_bar_time is not None:
+                                _ensure_htf_gen()
+                                updated_wm = await self._sqlite.upsert_watermark(
+                                    key_htf, recon_htf.last_closed_bar_time
+                                )
+                                _ensure_htf_gen()
+                                c_state.watermarks[htf] = updated_wm.last_closed_bar_time
+                        else:
+                            htf_clean = False
+                            c_state.unresolved_gaps += 1
+                            signal_blocked_spans.append((covered_start_utc, htf_closed_end))
                     else:
                         await _write_htf_closed()
-                    _ensure_htf_gen()
-                    self._clear_healed_gap_buckets(c_state, htf, covered_start_utc, htf_closed_end)
-                    if recon_htf.last_closed_bar_time is not None:
                         _ensure_htf_gen()
-                        updated_wm = await self._sqlite.upsert_watermark(
-                            key_htf, recon_htf.last_closed_bar_time
+                        if closed_htf:
+                            recovered_any_closed = True
+                        self._clear_healed_gap_buckets(
+                            c_state, htf, covered_start_utc, htf_closed_end
                         )
-                        _ensure_htf_gen()
-                        c_state.watermarks[htf] = updated_wm.last_closed_bar_time
+                        if recon_htf.last_closed_bar_time is not None:
+                            _ensure_htf_gen()
+                            updated_wm = await self._sqlite.upsert_watermark(
+                                key_htf, recon_htf.last_closed_bar_time
+                            )
+                            _ensure_htf_gen()
+                            c_state.watermarks[htf] = updated_wm.last_closed_bar_time
             else:
                 await _write_htf_closed()
+                if closed_htf:
+                    recovered_any_closed = True
 
             _ensure_htf_gen()
             post_cov_rows_htf = await self._sqlite.get_coverage_intervals(key_htf)
@@ -8298,7 +8404,7 @@ class LiveFeedService:
             )
             remaining_pgap_htf = _subtract_spans_fast(
                 qualified_pgap_htf,
-                healed_case_b_spans,
+                [*healed_case_b_spans, *skipped_or_unproven_pgap_spans],
             )
             deleted_remaining_pgap_htf: list[tuple[int, int]] = []
             if remaining_pgap_htf:
@@ -8478,10 +8584,23 @@ class LiveFeedService:
             if did_retire_htf or retired_htf_open_spans:
                 await self._refresh_dirty_startup_active()
 
+            blocked_sig_c = (
+                _coalesce_spans(signal_blocked_spans) if signal_blocked_spans else []
+            )
+            blocked_sig_ends = [e for _, e in blocked_sig_c]
             for closed_evt in recon_htf.closed_bars:
+                if blocked_sig_c:
+                    _, evt_end = bucket_bounds(
+                        closed_evt.bar.time, htf, root_symbol=c_state.root_symbol
+                    )
+                    if _any_span_overlaps_sorted(
+                        blocked_sig_c, blocked_sig_ends, closed_evt.bar.time, evt_end
+                    ):
+                        continue
                 _ensure_htf_gen()
                 self._recovered_historical_count += 1
                 await self._emit_signal(closed_evt, "RECOVERED_HISTORICAL")
+                recovered_any_closed = True
 
             if htf_flushed_grace:
                 self._ensure_generation(expected_gen)

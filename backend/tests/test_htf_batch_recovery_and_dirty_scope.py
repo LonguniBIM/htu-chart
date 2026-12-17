@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 import time
@@ -138,6 +139,7 @@ async def test_dr005_disjoint_spans_preserve_middle_and_concurrent_complete(
     s1, e1 = t0, t0 + 300
     m_s, m_e = t0 + 300, t0 + 600
     s3, e3 = t0 + 600, t0 + 900
+    ind_s, ind_e = t0 + 1800, t0 + 2100
     disjoint = [(s1, e1), (s3, e3)]
 
     settings = Settings(data_dir=tmp_path / "data", signalr_enabled=False)
@@ -147,11 +149,28 @@ async def test_dr005_disjoint_spans_preserve_middle_and_concurrent_complete(
     parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
     key_5m = StorageDatasetKey("topstepx", False, CID_MYM_H27, "5m")
 
+    def _raw_complete_meta(target_s: int, target_e: int) -> tuple[int, int, str]:
+        row = sqlite._ensure_conn_locked().execute(
+            """
+            SELECT id, updated_at_utc, repair_reason
+            FROM coverage_intervals
+            WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+              AND status = 'COMPLETE' AND start_ts = ? AND end_ts = ?
+            """,
+            (*sqlite._key_params(key_5m), target_s, target_e),
+        ).fetchone()
+        assert row is not None
+        return (int(row["id"]), int(row["updated_at_utc"]), str(row["repair_reason"] or ""))
+
     try:
-        # Seed unrelated COMPLETE middle span [m_s, m_e) + bar in Parquet.
+        # Seed unrelated COMPLETE middle span [m_s, m_e) + independent [ind_s, ind_e) in Parquet.
         mid_bar = OHLCVBar(m_s, 44100.0, 44110.0, 44095.0, 44105.0, 50.0, is_closed=True)
-        await parquet.upsert_bars(key_5m, [mid_bar], root_symbol="MYM", now_utc=m_e)
+        ind_bar = OHLCVBar(ind_s, 44150.0, 44160.0, 44145.0, 44155.0, 45.0, is_closed=True)
+        await parquet.upsert_bars(key_5m, [mid_bar, ind_bar], root_symbol="MYM", now_utc=ind_e)
         await sqlite.record_coverage(key_5m, m_s, m_e, status="COMPLETE")
+        await sqlite.record_coverage(key_5m, ind_s, ind_e, status="COMPLETE")
+        orig_mid_meta = _raw_complete_meta(m_s, m_e)
+        orig_ind_meta = _raw_complete_meta(ind_s, ind_e)
 
         # 1) commit_fence_guard failure on begin_paired_repair_spans rolls back cleanly.
         with pytest.raises(PairedRepairAbortedError):
@@ -164,7 +183,8 @@ async def test_dr005_disjoint_spans_preserve_middle_and_concurrent_complete(
         assert conn.in_transaction is False
         cov_after_guard_abort = await sqlite.get_coverage_intervals(key_5m)
         assert [(c.start_ts, c.end_ts, c.status) for c in cov_after_guard_abort] == [
-            (m_s, m_e, "COMPLETE")
+            (m_s, m_e, "COMPLETE"),
+            (ind_s, ind_e, "COMPLETE"),
         ]
 
         # 2) SQL error mid-transaction rolls back cleanly with in_transaction=False.
@@ -179,7 +199,8 @@ async def test_dr005_disjoint_spans_preserve_middle_and_concurrent_complete(
         assert conn.in_transaction is False
         monkeypatch.setattr(sqlite, "_trim_non_complete_rows_locked", orig_trim)
 
-        # 3) Atomic disjoint begin_paired_repair_spans fences ONLY [s1, e1) and [s3, e3).
+        # 3) Atomic disjoint begin_paired_repair_spans fences ONLY [s1, e1) and [s3, e3),
+        #    leaving both middle [m_s, m_e) and independent [ind_s, ind_e) row ids untouched.
         sqlite.claim_active_repair(key_5m)
         fence_seq: int | None = None
         try:
@@ -195,7 +216,10 @@ async def test_dr005_disjoint_spans_preserve_middle_and_concurrent_complete(
                 (s1, e1, "CORRUPTED", fence_seq, "repair_in_progress"),
                 (m_s, m_e, "COMPLETE", 0, ""),
                 (s3, e3, "CORRUPTED", fence_seq, "repair_in_progress"),
+                (ind_s, ind_e, "COMPLETE", 0, ""),
             ]
+            assert _raw_complete_meta(m_s, m_e) == orig_mid_meta
+            assert _raw_complete_meta(ind_s, ind_e) == orig_ind_meta
 
             # 4) Concurrent higher fence on [s3, e3) causes commit_paired_repair to reject cleanly.
             conc_fence = await sqlite.begin_paired_repair(key_5m, s3, e3)
@@ -226,7 +250,7 @@ async def test_dr005_disjoint_spans_preserve_middle_and_concurrent_complete(
             assert key_5m not in sqlite._active_repair_keys
             assert fence_seq not in sqlite._active_repair_fences
 
-        # 5) Clean disjoint commit succeeds for un-superseded disjoint spans & keeps middle intact.
+        # 5) Attempting to commit an unfenced span in extra_complete_spans fails before Parquet.
         disjoint2 = [(s1, e1), (s3 + 300, e3 + 300)]
         bars2 = [
             OHLCVBar(s1, 44090.0, 44095.0, 44085.0, 44092.0, 20.0, is_closed=True),
@@ -237,6 +261,23 @@ async def test_dr005_disjoint_spans_preserve_middle_and_concurrent_complete(
         try:
             fence2 = await sqlite.begin_paired_repair_spans(key_5m, disjoint2)
             sqlite.register_active_repair_fence(fence2)
+            unfenced_writes = 0
+
+            async def _unfenced_should_not_write() -> None:
+                nonlocal unfenced_writes
+                unfenced_writes += 1
+
+            unfenced_rejected = await sqlite.commit_paired_repair(
+                key_5m,
+                s1,
+                s1,
+                fence_seq=fence2,
+                parquet_write=_unfenced_should_not_write,
+                extra_complete_spans=[*disjoint2, (s3 + 600, e3 + 600)],
+            )
+            assert unfenced_rejected is False
+            assert unfenced_writes == 0
+
             committed = await sqlite.commit_paired_repair(
                 key_5m,
                 s1,
@@ -251,12 +292,24 @@ async def test_dr005_disjoint_spans_preserve_middle_and_concurrent_complete(
         finally:
             sqlite.release_active_repair(key_5m, fence2)
 
+        # Independent non-overlapping COMPLETE row [ind_s, ind_e) keeps exact id & updated_at_utc.
+        assert _raw_complete_meta(ind_s, ind_e) == orig_ind_meta
+
+        # Batch PROVIDER_GAP outside [ind_s, ind_e) also preserves [ind_s, ind_e) metadata.
+        await sqlite.record_provider_gaps_batch(
+            key_5m, [(ind_e + 300, ind_e + 600), (ind_e + 600, ind_e + 900)]
+        )
+        assert _raw_complete_meta(ind_s, ind_e) == orig_ind_meta
+
         final_cov = await sqlite.get_coverage_intervals(key_5m)
         assert [(c.start_ts, c.end_ts, c.status) for c in final_cov] == [
-            (s1, e3 + 300, "COMPLETE")
+            (s1, e3 + 300, "COMPLETE"),
+            (ind_s, ind_e, "COMPLETE"),
+            (ind_e + 300, ind_e + 600, "PROVIDER_GAP"),
+            (ind_e + 600, ind_e + 900, "PROVIDER_GAP"),
         ]
         final_bars = await parquet.read_bars(key_5m)
-        assert [b.time for b in final_bars] == [s1, m_s, s3 + 300]
+        assert [b.time for b in final_bars] == [s1, m_s, s3 + 300, ind_s]
     finally:
         sqlite.close()
 
@@ -405,15 +458,16 @@ async def test_dr005_gap_batch_exact_serial_predicates_and_crash_convergence(
         )
         disjoint_5m = [(buckets[0], buckets[1] + 300), (buckets[4], buckets[6] + 300)]
 
-        # Simulate crash right after batched Parquet upsert before commit_paired_repair finishes.
-        bars_5m_clean = [
+        # Simulate crash right after batched Parquet upsert (writing wrong/corrupt OHLCV values)
+        # before commit_paired_repair finishes, so replay MUST overwrite them with true 1m OHLCV.
+        bars_5m_corrupt = [
             OHLCVBar(
                 b_s,
-                44000.0,
-                44005.0,
-                43998.0,
-                44003.0,
-                60.0,
+                11111.0,
+                11112.0,
+                11110.0,
+                11111.5,
+                999.0,
                 is_closed=True,
             )
             for b_s in clean_buckets
@@ -434,7 +488,7 @@ async def test_dr005_gap_batch_exact_serial_predicates_and_crash_convergence(
                     disjoint_5m[0][0],
                     fence_seq=crash_fence,
                     parquet_write=lambda: parquet_c.upsert_bars(
-                        key_5m, bars_5m_clean, root_symbol="MYM", now_utc=buckets[-1] + 1800
+                        key_5m, bars_5m_corrupt, root_symbol="MYM", now_utc=buckets[-1] + 1800
                     ),
                     post_parquet_hook=_crash_after_parquet,
                     extra_complete_spans=disjoint_5m,
@@ -492,9 +546,29 @@ async def test_dr005_gap_batch_exact_serial_predicates_and_crash_convergence(
         ]
         assert converged_cov == [
             (disjoint_5m[0][0], disjoint_5m[0][1], "COMPLETE", False),
-            (mid_gap_span[0], mid_gap_span[1], "PROVIDER_GAP", True),
+            (gap_buckets[0], gap_buckets[0] + 300, "PROVIDER_GAP", True),
+            (gap_buckets[1], gap_buckets[1] + 300, "PROVIDER_GAP", True),
             (disjoint_5m[1][0], disjoint_5m[1][1], "COMPLETE", False),
         ]
+        from app.engine.bt7h_signals import resample_complete_buckets
+
+        expected_5m_bars = resample_complete_buckets(
+            bars_1m,
+            source_tf="1m",
+            target_tf="5m",
+            root_symbol="MYM",
+            horizon_close_utc=buckets[-1] + 300,
+        )
+        converged_bars = [
+            (b.time, b.open, b.high, b.low, b.close, b.volume, b.is_closed)
+            for b in await parquet_c.read_bars(key_5m, include_provisional=False)
+        ]
+        assert converged_bars == [
+            (b.time, b.open, b.high, b.low, b.close, b.volume, b.is_closed)
+            for b in expected_5m_bars
+        ]
+        wm_converged = await sqlite_b.get_watermark(key_5m)
+        assert wm_converged is not None and wm_converged.last_closed_bar_time == clean_buckets[-1]
     finally:
         sqlite_s.close()
         sqlite_b.close()
@@ -702,28 +776,12 @@ async def test_v2_benchmark_1410_gaps_and_semantic_oracle(
     s_bat, db_bat, pq_bat, crd_bat = await _seed_fixture(tmp_path / "batch")
     try:
         tx_counts = {"sqlite_tx": 0, "parquet_rewrites": 0}
+        bat_conn = db_bat._ensure_conn_locked()
 
-        for method_name in (
-            "_record_coverage_sync_body",
-            "_record_provider_gaps_batch_sync",
-            "_begin_paired_repair_sync",
-            "_begin_paired_repair_spans_sync",
-            "_commit_paired_repair_spans_sync",
-            "_upsert_watermark_sync",
-            "_remove_startup_pending_fence_intervals_sync",
-        ):
-            orig_fn = getattr(db_bat, method_name, None)
-            if orig_fn is None:
-                continue
-
-            def _make_tx_spy(fn: Any) -> Any:
-                def _wrapped(*args: Any, **kwargs: Any) -> Any:
-                    tx_counts["sqlite_tx"] += 1
-                    return fn(*args, **kwargs)
-
-                return _wrapped
-
-            monkeypatch.setattr(db_bat, method_name, _make_tx_spy(orig_fn))
+        def _trace_sqlite_commit(sql_stmt: str) -> None:
+            normalized = sql_stmt.strip().upper()
+            if normalized.startswith("COMMIT") or normalized == "END TRANSACTION":
+                tx_counts["sqlite_tx"] += 1
 
         import app.storage.parquet_store as pq_mod
 
@@ -753,6 +811,7 @@ async def test_v2_benchmark_1410_gaps_and_semantic_oracle(
             c_bat = svc_bat.register_contract(CID_MYM_H27, live_mode=False)
             recon_1m = type("Recon", (), {"closed_bars": [], "open_bar": None})()
 
+            bat_conn.set_trace_callback(_trace_sqlite_commit)
             t_bat_0 = time.perf_counter()
             ok = await svc_bat._recover_higher_timeframes_from_1m(
                 cid=CID_MYM_H27,
@@ -767,6 +826,7 @@ async def test_v2_benchmark_1410_gaps_and_semantic_oracle(
                 non_blocking_1m_gap_spans=_coalesce_spans(gap_1m_spans),
             )
             batch_elapsed = time.perf_counter() - t_bat_0
+            bat_conn.set_trace_callback(None)
             observed_sqlite_tx = tx_counts["sqlite_tx"]
             observed_parquet_rewrites = tx_counts["parquet_rewrites"]
             monkeypatch.setattr(pq_mod, "_atomic_replace_with_retry", orig_replace)
@@ -821,20 +881,8 @@ async def test_v2_benchmark_1410_gaps_and_semantic_oracle(
             ]
             batch_wm = await db_bat.get_watermark(key_5m)
 
-            # Semantic equivalence oracle (coalesce adjacent PROVIDER_GAP spans for set parity).
-            def _normalize_intervals(
-                rows: list[tuple[int, int, str, int, bool, bool]],
-            ) -> list[tuple[int, int, str, int, bool, bool]]:
-                out: list[tuple[int, int, str, int, bool, bool]] = []
-                for s_ts, e_ts, st, q_c, tr, pg in sorted(rows):
-                    if out and out[-1][2:] == (st, q_c, tr, pg) and out[-1][1] == s_ts:
-                        prev = out[-1]
-                        out[-1] = (prev[0], e_ts, st, q_c, tr, pg)
-                    else:
-                        out.append((s_ts, e_ts, st, q_c, tr, pg))
-                return out
-
-            assert _normalize_intervals(batch_intervals) == _normalize_intervals(serial_intervals)
+            # Exact semantic equivalence oracle (no post-hoc interval coalescing).
+            assert batch_intervals == serial_intervals
             assert batch_bars == serial_bars
             assert batch_wm is not None and serial_wm is not None
             assert batch_wm.last_closed_bar_time == serial_wm.last_closed_bar_time
@@ -866,6 +914,7 @@ async def test_v2_benchmark_1410_gaps_and_semantic_oracle(
 @pytest.mark.asyncio
 async def test_dr007_dirty_startup_scoping_rollover_mode_toggle_and_unreadable_journal(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Contract: _refresh_dirty_startup_active scopes dirty-startup enforcement to tracked
     (contract_id, live_mode) pairs in _contracts while keeping _journal_unreadable globally
@@ -954,6 +1003,51 @@ async def test_dr007_dirty_startup_scoping_rollover_mode_toggle_and_unreadable_j
                 clock=lambda: eff_now,
             )
 
+            # Capture exact .Z26 SQLite row IDs, bounds, and reasons before scoping transitions.
+            def _z26_sqlite_snapshot() -> tuple[
+                list[tuple[int, int, int, str]],
+                list[tuple[int, int, int, str, str]],
+            ]:
+                conn = sqlite._ensure_conn_locked()
+                f_rows = conn.execute(
+                    """
+                    SELECT id, start_ts, end_ts, reason
+                    FROM startup_pending_fences
+                    WHERE contract_id = ? AND live_mode = 0
+                    ORDER BY id ASC
+                    """,
+                    (CID_MES_Z26,),
+                ).fetchall()
+                c_rows = conn.execute(
+                    """
+                    SELECT id, start_ts, end_ts, status, repair_reason
+                    FROM coverage_intervals
+                    WHERE contract_id = ? AND live_mode = 0 AND timeframe = '1m'
+                    ORDER BY id ASC
+                    """,
+                    (CID_MES_Z26,),
+                ).fetchall()
+                return (
+                    [
+                        (int(r["id"]), int(r["start_ts"]), int(r["end_ts"]), str(r["reason"]))
+                        for r in f_rows
+                    ],
+                    [
+                        (
+                            int(r["id"]),
+                            int(r["start_ts"]),
+                            int(r["end_ts"]),
+                            str(r["status"]),
+                            str(r["repair_reason"] or ""),
+                        )
+                        for r in c_rows
+                    ],
+                )
+
+            initial_z26_fences, initial_z26_cov = _z26_sqlite_snapshot()
+            assert len(initial_z26_fences) >= 1
+            assert any(st == "CORRUPTED" for _, _, _, st, _ in initial_z26_cov)
+
             # 1) Active .H27 (live_mode=False) must NOT have _dirty_startup_active poisoned by .Z26.
             await svc.set_active_contracts([CID_MES_H27], live_mode=False)
             dirty = await svc.run_startup_integrity_barrier(now_utc=eff_now)
@@ -961,6 +1055,9 @@ async def test_dr007_dirty_startup_scoping_rollover_mode_toggle_and_unreadable_j
             assert svc._dirty_startup_active is False
             assert await svc._refresh_dirty_startup_active() is False
             assert await sqlite.get_startup_pending_fences(key=key_h27_sim) == []
+            post_barrier_z26_fences, post_barrier_z26_cov = _z26_sqlite_snapshot()
+            assert post_barrier_z26_fences[0] == initial_z26_fences[0]
+            assert post_barrier_z26_cov == initial_z26_cov
 
             # Historical .Z26 rows in SQLite remain completely untouched!
             z26_fences = await sqlite.get_startup_pending_fences(key=key_z26_sim)
@@ -1029,7 +1126,38 @@ async def test_dr007_dirty_startup_scoping_rollover_mode_toggle_and_unreadable_j
             # Switching back to clean .H27 clears _dirty_startup_active while keeping .Z26 rows.
             await svc.set_active_contracts([CID_MES_H27], live_mode=False)
             assert svc._dirty_startup_active is False
-            assert len(await sqlite.get_startup_pending_fences(key=key_z26_sim)) >= 1
+            assert _z26_sqlite_snapshot() == (post_barrier_z26_fences, initial_z26_cov)
+
+            # Concurrent out-of-order refresh + mid-await _journal_unreadable mutation must never
+            # overwrite _dirty_startup_active with stale False.
+            orig_get_fences = sqlite.get_startup_pending_fences
+            gate_reached = asyncio.Event()
+            release_stale_call = asyncio.Event()
+            stale_call_done = False
+
+            async def _stalled_get_fences(*args: Any, **kwargs: Any) -> Any:
+                nonlocal stale_call_done
+                if not stale_call_done and not kwargs:
+                    stale_call_done = True
+                    gate_reached.set()
+                    await release_stale_call.wait()
+                    return []
+                return await orig_get_fences(*args, **kwargs)
+
+            monkeypatch.setattr(sqlite, "get_startup_pending_fences", _stalled_get_fences)
+            try:
+                stale_task = asyncio.create_task(svc._refresh_dirty_startup_active())
+                await gate_reached.wait()
+                with svc._journal_io_lock:
+                    svc._journal_unreadable = True
+                assert await svc._refresh_dirty_startup_active() is True
+                release_stale_call.set()
+                await stale_task
+                assert svc._dirty_startup_active is True
+            finally:
+                monkeypatch.setattr(sqlite, "get_startup_pending_fences", orig_get_fences)
+                with svc._journal_io_lock:
+                    svc._journal_unreadable = False
 
             # 4) Unreadable journal always latches _dirty_startup_active=True globally!
             j_path.write_text("{corrupt-json", encoding="utf-8")
@@ -1043,3 +1171,195 @@ async def test_dr007_dirty_startup_scoping_rollover_mode_toggle_and_unreadable_j
                 await ctx_svc.list_indicators(workspace_id="ws-h27", pane_id="pane-h27")
     finally:
         sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_dr005_skipped_single_gap_and_superseded_batch_abort_safely(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: (1) Single-span _record_provider_gaps_batch_locked skipped by concurrent
+    15m COMPLETE returns [] and never deletes HTF Parquet bars or retires fences;
+    (2) Superseded clean_htf_spans batch returns False, increments c_state.unresolved_gaps,
+    skips watermark update, and emits zero RECOVERED_HISTORICAL signals for uncommitted bars.
+
+    Defect caught: False PROVIDER_GAP deletion/fence retirement after concurrent 15m COMPLETE,
+    or emitting/watermarking uncommitted bars when commit_paired_repair returns False.
+    """
+    t0 = _et_ts(2026, 11, 9, 18, 0, 0)
+    buckets_5m = _collect_open_5m_buckets(t0, 6, root_symbol="MYM")
+    # 45m bucket [b45_s, b45_e) = first 9 * 5m = 2700s; put gap in [t0, t0 + 2700) and
+    # complete 1m tail in [t0 + 2700, t0 + 3600) so recent_cutoff_1m is past t0 + 2700.
+    b45_s = t0
+    b45_e = t0 + 2700
+    eff_now_45 = t0 + 3660
+
+    s_a = Settings(data_dir=tmp_path / "data_a", signalr_enabled=False)
+    db_a = SqliteStore(tmp_path / "meta_a.db")
+    db_a.initialize()
+    crd_a = _StoragePublicationCoordinator()
+    pq_a = ParquetStore(s_a.data_dir, sqlite_store=db_a, coordinator=crd_a)
+
+    key_1m = StorageDatasetKey("topstepx", False, CID_MYM_H27, "1m")
+    key_15m = StorageDatasetKey("topstepx", False, CID_MYM_H27, "15m")
+    key_45m = StorageDatasetKey("topstepx", False, CID_MYM_H27, "45m")
+
+    try:
+        tail_1m_bars = [
+            OHLCVBar(ts, 44000.0, 44002.0, 43998.0, 44001.0, 5.0, is_closed=True)
+            for ts in range(b45_e, t0 + 3600, 60)
+        ]
+        await pq_a.upsert_bars(key_1m, tail_1m_bars, root_symbol="MYM", now_utc=eff_now_45)
+        await db_a.record_coverage(
+            key_1m, b45_s, b45_e, status="PROVIDER_GAP", provider_gap=True
+        )
+        await db_a.record_coverage(key_1m, b45_e, t0 + 3600, status="COMPLETE")
+        # Seed existing 45m bar, stale PROVIDER_GAP row, and pending fence.
+        existing_45m_bar = OHLCVBar(
+            b45_s, 44010.0, 44020.0, 44000.0, 44015.0, 100.0, is_closed=True
+        )
+        await pq_a.upsert_bars(key_45m, [existing_45m_bar], root_symbol="MYM", now_utc=eff_now_45)
+        await db_a.record_coverage(
+            key_45m, b45_s, b45_e, status="PROVIDER_GAP", provider_gap=True
+        )
+        await db_a.add_startup_pending_fences(key_45m, [(b45_s, b45_e, "omitted_tail")])
+
+        orig_record_cov = db_a.record_coverage
+
+        async def _racing_record_cov(
+            key: StorageDatasetKey,
+            start_ts: int,
+            end_ts: int,
+            **kwargs: Any,
+        ) -> None:
+            if key == key_45m and kwargs.get("status") == "PROVIDER_GAP":
+                await orig_record_cov(key_15m, b45_s, b45_e, status="COMPLETE", heal_existing=True)
+            await orig_record_cov(key, start_ts, end_ts, **kwargs)
+
+        monkeypatch.setattr(db_a, "record_coverage", _racing_record_cov)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client_a:
+            auth_a = TopstepAuthService(s_a, client_a)
+            await auth_a.login("alice", "key-skip-45m")
+            svc_a = LiveFeedService(
+                s_a,
+                auth_a,
+                object(),
+                pq_a,
+                db_a,
+                signalr_hub=cast(Any, _ConnectedStubHub([CID_MYM_H27])),
+                coordinator=crd_a,
+                recovery_timeframes=("1m", "45m"),
+                scanner_enabled=False,
+                clock=lambda: eff_now_45,
+            )
+            c_a = svc_a.register_contract(CID_MYM_H27, live_mode=False)
+            recon_1m = type("Recon", (), {"closed_bars": [], "open_bar": None})()
+            await svc_a._recover_higher_timeframes_from_1m(
+                cid=CID_MYM_H27,
+                c_state=c_a,
+                higher_tfs=("45m",),
+                backfill_start_1m=b45_s,
+                recon_1m=recon_1m,
+                eff_now=eff_now_45,
+                had_1m_gap=False,
+                expected_gen=svc_a._generation,
+                expected_contract_gen=c_a.generation,
+                non_blocking_1m_gap_spans=[(b45_s, b45_e)],
+            )
+
+        bars_45_after = await pq_a.read_bars(key_45m, include_provisional=False)
+        assert [b.time for b in bars_45_after] == [b45_s]
+        assert len(await db_a.get_startup_pending_fences(key=key_45m)) == 1
+    finally:
+        db_a.close()
+
+    # Part B: Superseded clean_htf_spans commit returns False -> no watermark, no historical emit.
+    s_b = Settings(data_dir=tmp_path / "data_b", signalr_enabled=False)
+    db_b = SqliteStore(tmp_path / "meta_b.db")
+    db_b.initialize()
+    crd_b = _StoragePublicationCoordinator()
+    pq_b = ParquetStore(s_b.data_dir, sqlite_store=db_b, coordinator=crd_b)
+    key_5m = StorageDatasetKey("topstepx", False, CID_MYM_H27, "5m")
+
+    try:
+        clean_b = [buckets_5m[0], buckets_5m[1], buckets_5m[3], buckets_5m[4], buckets_5m[5]]
+        gap_b = [buckets_5m[2]]
+        bars_1m_b: list[OHLCVBar] = []
+        for idx, bs in enumerate(clean_b):
+            bars_1m_b.extend(_make_1m_bars_for_5m_bucket(bs, idx))
+        eff_now_b = buckets_5m[-1] + 305
+        await pq_b.upsert_bars(key_1m, bars_1m_b, root_symbol="MYM", now_utc=eff_now_b)
+        for bs in clean_b:
+            await db_b.record_coverage(key_1m, bs, bs + 300, status="COMPLETE")
+        for gs in gap_b:
+            await db_b.record_coverage(
+                key_1m, gs, gs + 300, status="PROVIDER_GAP", provider_gap=True
+            )
+
+        orig_commit = db_b.commit_paired_repair
+        superseded_once = False
+
+        async def _superseding_commit(
+            key: StorageDatasetKey,
+            start_ts: int,
+            end_ts: int,
+            *,
+            fence_seq: int,
+            **kwargs: Any,
+        ) -> bool:
+            nonlocal superseded_once
+            if key == key_5m and not superseded_once and kwargs.get("extra_complete_spans"):
+                superseded_once = True
+                # Force fence supersession right before commit_paired_repair runs.
+                conc_f = await db_b.begin_paired_repair(key_5m, clean_b[0], clean_b[0] + 300)
+                await orig_commit(
+                    key_5m, clean_b[0], clean_b[0] + 300, fence_seq=conc_f, parquet_write=None
+                )
+            return await orig_commit(key, start_ts, end_ts, fence_seq=fence_seq, **kwargs)
+
+        monkeypatch.setattr(db_b, "commit_paired_repair", _superseding_commit)
+
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client_b:
+            auth_b = TopstepAuthService(s_b, client_b)
+            await auth_b.login("alice", "key-supersede-5m")
+            svc_b = LiveFeedService(
+                s_b,
+                auth_b,
+                object(),
+                pq_b,
+                db_b,
+                signalr_hub=cast(Any, _ConnectedStubHub([CID_MYM_H27])),
+                coordinator=crd_b,
+                recovery_timeframes=("1m", "5m"),
+                scanner_enabled=False,
+                clock=lambda: eff_now_b,
+            )
+            emitted: list[int] = []
+
+            async def _capture_signal(evt: Any, source: str) -> None:
+                if source == "RECOVERED_HISTORICAL" and evt.timeframe == "5m":
+                    emitted.append(evt.bar.time)
+
+            monkeypatch.setattr(svc_b, "_emit_signal", _capture_signal)
+            c_b = svc_b.register_contract(CID_MYM_H27, live_mode=False)
+            recon_1m_b = type("Recon", (), {"closed_bars": [], "open_bar": None})()
+            res = await svc_b._recover_higher_timeframes_from_1m(
+                cid=CID_MYM_H27,
+                c_state=c_b,
+                higher_tfs=("5m",),
+                backfill_start_1m=buckets_5m[0],
+                recon_1m=recon_1m_b,
+                eff_now=eff_now_b,
+                had_1m_gap=False,
+                expected_gen=svc_b._generation,
+                expected_contract_gen=c_b.generation,
+                non_blocking_1m_gap_spans=[(gs, gs + 300) for gs in gap_b],
+            )
+            assert res is False
+            assert superseded_once is True
+            assert c_b.unresolved_gaps >= 1
+            assert emitted == []
+            assert "5m" not in c_b.watermarks
+            assert await db_b.get_watermark(key_5m) is None
+    finally:
+        db_b.close()

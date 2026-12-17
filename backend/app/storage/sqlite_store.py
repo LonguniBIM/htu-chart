@@ -2513,15 +2513,16 @@ class SqliteStore:
                     ).fetchall()
 
                     complete_ranges: list[tuple[int, int]] = []
-                    complete_rows_with_seq: list[tuple[int, int, int, str]] = []
+                    complete_rows_with_id: list[tuple[int, int, int, int, str]] = []
                     non_complete_rows: list[sqlite3.Row] = []
                     for row in rows:
                         if row["status"] == "COMPLETE":
                             c_s = int(row["start_ts"])
                             c_e = int(row["end_ts"])
                             complete_ranges.append((c_s, c_e))
-                            complete_rows_with_seq.append(
+                            complete_rows_with_id.append(
                                 (
+                                    int(row["id"]),
                                     c_s,
                                     c_e,
                                     int(row["fence_seq"]),
@@ -2595,53 +2596,15 @@ class SqliteStore:
                             if repair_fence_seq is not None
                             else int(fence_seq)
                         )
-                        coalesced = _coalesce_intervals(complete_ranges + candidate_pieces)
-                        conn.execute(
-                            """
-                            DELETE FROM coverage_intervals
-                            WHERE provider = ? AND live_mode = ?
-                              AND contract_id = ? AND timeframe = ?
-                              AND status = 'COMPLETE'
-                            """,
-                            key_params,
-                        )
-                        for c_s, c_e in coalesced:
-                            c_fence_seq = max(
-                                [
-                                    r_seq
-                                    for r_s, r_e, r_seq, _ in complete_rows_with_seq
-                                    if r_s < c_e and r_e > c_s
-                                ]
-                                + (
-                                    [eff_written_seq]
-                                    if eff_written_seq > 0
-                                    and any(
-                                        p_s < c_e and p_e > c_s
-                                        for p_s, p_e in candidate_pieces
-                                    )
-                                    else []
-                                ),
-                                default=0,
-                            )
-                            c_reason = (
-                                repair_reason
-                                if (
-                                    eff_written_seq > 0
-                                    and c_fence_seq == eff_written_seq
-                                    and repair_reason
-                                )
-                                else ""
-                            )
-                            conn.execute(
-                                """
-                                INSERT INTO coverage_intervals (
-                                    provider, live_mode, contract_id, timeframe,
-                                    start_ts, end_ts, status, quarantined_count,
-                                    truncated, provider_gap, updated_at_utc,
-                                    fence_seq, repair_reason
-                                ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?, ?, ?)
-                                """,
-                                (*key_params, c_s, c_e, now_ts, c_fence_seq, c_reason),
+                        if complete_rows_with_id or candidate_pieces:
+                            self._apply_complete_mutations_locked(
+                                conn,
+                                key_params,
+                                complete_rows_with_id,
+                                now_ts,
+                                new_complete_pieces=candidate_pieces,
+                                new_fence_seq=eff_written_seq,
+                                new_reason=repair_reason,
                             )
                         if fence_seq > 0 and start_ts < end_ts:
                             conn.execute(
@@ -2706,38 +2669,13 @@ class SqliteStore:
                             conn, key_params, trim_targets, pending_pieces, now_ts
                         )
                         if complete_ranges and not (use_immediate and skip_if_complete):
-                            coalesced_complete = _subtract_intervals_many(
-                                complete_ranges, pending_pieces
-                            )
-                            conn.execute(
-                                """
-                                DELETE FROM coverage_intervals
-                                WHERE provider = ? AND live_mode = ?
-                                  AND contract_id = ? AND timeframe = ?
-                                  AND status = 'COMPLETE'
-                                """,
+                            self._apply_complete_mutations_locked(
+                                conn,
                                 key_params,
+                                complete_rows_with_id,
+                                now_ts,
+                                cut_spans=pending_pieces,
                             )
-                            for c_s, c_e in coalesced_complete:
-                                c_fence_seq = max(
-                                    (
-                                        r_seq
-                                        for r_s, r_e, r_seq, _ in complete_rows_with_seq
-                                        if r_s < c_e and r_e > c_s
-                                    ),
-                                    default=0,
-                                )
-                                conn.execute(
-                                    """
-                                    INSERT INTO coverage_intervals (
-                                        provider, live_mode, contract_id, timeframe,
-                                        start_ts, end_ts, status, quarantined_count,
-                                        truncated, provider_gap, updated_at_utc,
-                                        fence_seq, repair_reason
-                                    ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?, ?, '')
-                                    """,
-                                    (*key_params, c_s, c_e, now_ts, c_fence_seq),
-                                )
                         eff_piece_seq = (
                             int(repair_fence_seq)
                             if repair_fence_seq is not None
@@ -2888,60 +2826,88 @@ class SqliteStore:
         )
 
     @staticmethod
-    def _replace_complete_rows_locked(
+    def _apply_complete_mutations_locked(
         conn: sqlite3.Connection,
         key_params: tuple[str, int, str, str],
-        complete_rows_with_seq: Sequence[tuple[int, int, int, str]],
-        coalesced_complete: Sequence[tuple[int, int]],
+        complete_rows_with_id: Sequence[tuple[int, int, int, int, str]],
         now_ts: int,
         *,
+        cut_spans: Sequence[tuple[int, int]] = (),
         new_complete_pieces: Sequence[tuple[int, int]] = (),
         new_fence_seq: int = 0,
         new_reason: str = "",
     ) -> None:
-        conn.execute(
-            """
-            DELETE FROM coverage_intervals
-            WHERE provider = ? AND live_mode = ?
-              AND contract_id = ? AND timeframe = ?
-              AND status = 'COMPLETE'
-            """,
-            key_params,
-        )
-        if not coalesced_complete:
+        """Mutate only COMPLETE rows overlapping cut_spans or touching new_complete_pieces."""
+        cut_c = _coalesce_intervals([(s, e) for s, e in cut_spans if s < e])
+        cut_ends = [e for _, e in cut_c]
+        new_c = _coalesce_intervals([(s, e) for s, e in new_complete_pieces if s < e])
+        new_ends = [e for _, e in new_c]
+
+        affected_rows: list[tuple[int, int, int, int, str]] = []
+        for row_id, r_s, r_e, r_seq, r_reason in complete_rows_with_id:
+            overlaps_cut = False
+            if cut_c:
+                idx = bisect.bisect_right(cut_ends, r_s)
+                if idx < len(cut_c) and cut_c[idx][0] < r_e:
+                    overlaps_cut = True
+            touches_or_overlaps_new = False
+            if not overlaps_cut and new_c:
+                # bisect_left locates first interval with new_e >= r_s (includes touching).
+                idx = bisect.bisect_left(new_ends, r_s)
+                if idx < len(new_c) and new_c[idx][0] <= r_e:
+                    touches_or_overlaps_new = True
+            if overlaps_cut or touches_or_overlaps_new:
+                affected_rows.append((row_id, r_s, r_e, r_seq, r_reason))
+
+        if not affected_rows and not new_c:
             return
-        n_crows = len(complete_rows_with_seq)
-        n_new = len(new_complete_pieces)
+
+        if affected_rows:
+            conn.executemany(
+                "DELETE FROM coverage_intervals WHERE id = ?",
+                [(r[0],) for r in affected_rows],
+            )
+
+        affected_ranges = [(r_s, r_e) for _, r_s, r_e, _, _ in affected_rows]
+        surviving = (
+            _subtract_intervals_fast(affected_ranges, cut_c) if cut_c else affected_ranges
+        )
+        coalesced_out = _coalesce_intervals(list(surviving) + list(new_c))
+        if not coalesced_out:
+            return
+
+        sorted_affected = sorted(affected_rows, key=lambda item: (item[1], item[2]))
+        n_crows = len(sorted_affected)
+        n_new = len(new_c)
         ci = 0
         pi = 0
         insert_rows: list[tuple[Any, ...]] = []
-        for c_s, c_e in coalesced_complete:
-            while ci < n_crows and complete_rows_with_seq[ci][1] <= c_s:
+        for c_s, c_e in coalesced_out:
+            while ci < n_crows and sorted_affected[ci][2] <= c_s:
                 ci += 1
             c_fence_seq = 0
             c_existing_reason = ""
             ck = ci
-            while ck < n_crows and complete_rows_with_seq[ck][0] < c_e:
-                if complete_rows_with_seq[ck][1] > c_s:
-                    r_seq = complete_rows_with_seq[ck][2]
+            while ck < n_crows and sorted_affected[ck][1] < c_e:
+                if sorted_affected[ck][2] > c_s:
+                    r_seq = sorted_affected[ck][3]
                     if r_seq > c_fence_seq:
                         c_fence_seq = r_seq
-                        c_existing_reason = complete_rows_with_seq[ck][3]
+                        c_existing_reason = sorted_affected[ck][4]
                     elif r_seq == c_fence_seq and not c_existing_reason:
-                        c_existing_reason = complete_rows_with_seq[ck][3]
+                        c_existing_reason = sorted_affected[ck][4]
                 ck += 1
-            while pi < n_new and new_complete_pieces[pi][1] <= c_s:
+            while pi < n_new and new_c[pi][1] <= c_s:
                 pi += 1
-            overlaps_new = pi < n_new and new_complete_pieces[pi][0] < c_e
+            overlaps_new = pi < n_new and new_c[pi][0] < c_e
             if overlaps_new and new_fence_seq > c_fence_seq:
                 c_fence_seq = new_fence_seq
             if overlaps_new and new_fence_seq > 0 and c_fence_seq == new_fence_seq and new_reason:
                 c_reason = new_reason
             else:
                 c_reason = c_existing_reason
-            insert_rows.append(
-                (*key_params, c_s, c_e, now_ts, c_fence_seq, c_reason)
-            )
+            insert_rows.append((*key_params, c_s, c_e, now_ts, c_fence_seq, c_reason))
+
         if insert_rows:
             conn.executemany(
                 """
@@ -3036,18 +3002,18 @@ class SqliteStore:
                             key_params,
                         ).fetchall()
 
-                        complete_ranges: list[tuple[int, int]] = []
-                        complete_rows_with_seq: list[tuple[int, int, int, str]] = []
+                        complete_rows_with_id: list[tuple[int, int, int, int, str]] = []
                         protected_spans: list[tuple[int, int]] = []
                         clearable_rows: list[sqlite3.Row] = []
                         for row in rows:
+                            r_id = int(row["id"])
                             r_s = int(row["start_ts"])
                             r_e = int(row["end_ts"])
                             st = str(row["status"])
                             if st == "COMPLETE":
-                                complete_ranges.append((r_s, r_e))
-                                complete_rows_with_seq.append(
+                                complete_rows_with_id.append(
                                     (
+                                        r_id,
                                         r_s,
                                         r_e,
                                         int(row["fence_seq"]),
@@ -3066,30 +3032,78 @@ class SqliteStore:
                                 ):
                                     clearable_rows.append(row)
 
-                        coalesced_candidates = _coalesce_intervals(surviving_spans)
-                        pending_pieces = _subtract_intervals_fast(
-                            coalesced_candidates, protected_spans
-                        )
-                        if not pending_pieces:
+                        # Preserve exact per-span boundaries (never coalesce adjacent input spans).
+                        protected_c = _coalesce_intervals(protected_spans)
+                        protected_ends = [e for _, e in protected_c]
+                        n_prot = len(protected_c)
+                        raw_pieces: list[tuple[int, int]] = []
+                        for g_s, g_e in surviving_spans:
+                            if not protected_c:
+                                raw_pieces.append((g_s, g_e))
+                                continue
+                            p_idx = bisect.bisect_right(protected_ends, g_s)
+                            if p_idx >= n_prot or protected_c[p_idx][0] >= g_e:
+                                raw_pieces.append((g_s, g_e))
+                                continue
+                            cur_s = g_s
+                            while p_idx < n_prot and protected_c[p_idx][0] < g_e:
+                                pr_s, pr_e = protected_c[p_idx]
+                                if cur_s < pr_s:
+                                    raw_pieces.append((cur_s, pr_s))
+                                if pr_e > cur_s:
+                                    cur_s = pr_e
+                                if cur_s >= g_e:
+                                    break
+                                p_idx += 1
+                            if cur_s < g_e:
+                                raw_pieces.append((cur_s, g_e))
+
+                        if not raw_pieces:
                             if started_tx and conn.in_transaction:
                                 conn.rollback()
                             return []
 
-                        self._trim_non_complete_rows_locked(
-                            conn, key_params, clearable_rows, pending_pieces, now_ts
-                        )
-                        if not skip_if_complete and complete_ranges:
-                            surviving_complete = _subtract_intervals_fast(
-                                complete_ranges, pending_pieces
+                        # Trim earlier pieces only on strict overlap; preserve touching boundaries.
+                        pending_pieces: list[tuple[int, int]] = []
+                        if len(raw_pieces) <= 1:
+                            pending_pieces = raw_pieces
+                        else:
+                            # Fast check: strictly increasing non-overlapping avoids O(N^2) scan.
+                            is_non_overlapping = all(
+                                raw_pieces[i][1] <= raw_pieces[i + 1][0]
+                                for i in range(len(raw_pieces) - 1)
                             )
-                            if surviving_complete != _coalesce_intervals(complete_ranges):
-                                self._replace_complete_rows_locked(
-                                    conn,
-                                    key_params,
-                                    complete_rows_with_seq,
-                                    surviving_complete,
-                                    now_ts,
-                                )
+                            if is_non_overlapping:
+                                pending_pieces = raw_pieces
+                            else:
+                                for p_s, p_e in raw_pieces:
+                                    next_pending: list[tuple[int, int]] = []
+                                    for ep_s, ep_e in pending_pieces:
+                                        if p_e <= ep_s or p_s >= ep_e:
+                                            next_pending.append((ep_s, ep_e))
+                                        else:
+                                            if ep_s < p_s:
+                                                next_pending.append((ep_s, p_s))
+                                            if p_e < ep_e:
+                                                next_pending.append((p_e, ep_e))
+                                    next_pending.append((p_s, p_e))
+                                    pending_pieces = next_pending
+
+                        self._trim_non_complete_rows_locked(
+                            conn,
+                            key_params,
+                            clearable_rows,
+                            _coalesce_intervals(pending_pieces),
+                            now_ts,
+                        )
+                        if not skip_if_complete and complete_rows_with_id:
+                            self._apply_complete_mutations_locked(
+                                conn,
+                                key_params,
+                                complete_rows_with_id,
+                                now_ts,
+                                cut_spans=pending_pieces,
+                            )
 
                         conn.executemany(
                             """
@@ -4173,16 +4187,15 @@ class SqliteStore:
                             key_params,
                         ).fetchall()
 
-                        complete_ranges: list[tuple[int, int]] = []
-                        complete_rows_with_seq: list[tuple[int, int, int, str]] = []
+                        complete_rows_with_id: list[tuple[int, int, int, int, str]] = []
                         non_complete_rows: list[sqlite3.Row] = []
                         for row in rows:
                             r_s = int(row["start_ts"])
                             r_e = int(row["end_ts"])
                             if row["status"] == "COMPLETE":
-                                complete_ranges.append((r_s, r_e))
-                                complete_rows_with_seq.append(
+                                complete_rows_with_id.append(
                                     (
+                                        int(row["id"]),
                                         r_s,
                                         r_e,
                                         int(row["fence_seq"]),
@@ -4195,18 +4208,14 @@ class SqliteStore:
                         self._trim_non_complete_rows_locked(
                             conn, key_params, non_complete_rows, valid_spans, now_ts
                         )
-                        if complete_ranges:
-                            surviving_complete = _subtract_intervals_fast(
-                                complete_ranges, valid_spans
+                        if complete_rows_with_id:
+                            self._apply_complete_mutations_locked(
+                                conn,
+                                key_params,
+                                complete_rows_with_id,
+                                now_ts,
+                                cut_spans=valid_spans,
                             )
-                            if surviving_complete != _coalesce_intervals(complete_ranges):
-                                self._replace_complete_rows_locked(
-                                    conn,
-                                    key_params,
-                                    complete_rows_with_seq,
-                                    surviving_complete,
-                                    now_ts,
-                                )
 
                         conn.executemany(
                             """
@@ -4324,6 +4333,48 @@ class SqliteStore:
                     max_superseded = r_seq
         return max_superseded
 
+    def _spans_owned_by_repair_fence_locked(
+        self,
+        conn: sqlite3.Connection,
+        key: StorageDatasetKey,
+        spans: Sequence[tuple[int, int]],
+        fence_seq: int,
+    ) -> bool:
+        """Return True iff every span is covered by active repair_in_progress rows of fence_seq."""
+        target_spans = _coalesce_intervals([(int(s), int(e)) for s, e in spans if s < e])
+        if not target_spans:
+            return True
+        if fence_seq <= 0:
+            return False
+        rows = conn.execute(
+            """
+            SELECT start_ts, end_ts
+            FROM coverage_intervals
+            WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+              AND status = 'CORRUPTED' AND repair_reason = 'repair_in_progress'
+              AND fence_seq = ?
+            """,
+            (*self._key_params(key), int(fence_seq)),
+        ).fetchall()
+        owned = _coalesce_intervals(
+            [
+                (int(r["start_ts"]), int(r["end_ts"]))
+                for r in rows
+                if int(r["start_ts"]) < int(r["end_ts"])
+            ]
+        )
+        return bool(owned) and not _subtract_intervals_fast(target_spans, owned)
+
+    def _spans_owned_by_repair_fence_sync(
+        self,
+        key: StorageDatasetKey,
+        spans: Sequence[tuple[int, int]],
+        fence_seq: int,
+    ) -> bool:
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            return self._spans_owned_by_repair_fence_locked(conn, key, spans, fence_seq)
+
     def _highest_overlapping_fence_for_spans_sync(
         self,
         key: StorageDatasetKey,
@@ -4422,10 +4473,15 @@ class SqliteStore:
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
         require_1m_full_cover: bool = True,
         forbid_source_complete_key: StorageDatasetKey | None = None,
+        watermark_bar_time: int | None = None,
     ) -> None:
         """Atomically commit extra_gap_spans and extra_complete_spans in one transaction."""
         if start_ts > end_ts:
             raise ValueError(f"start_ts ({start_ts}) must be <= end_ts ({end_ts})")
+        if watermark_bar_time is not None:
+            watermark_bar_time = _validate_sqlite_int64(
+                watermark_bar_time, "watermark_bar_time"
+            )
         valid_gap_spans: list[tuple[int, int]] = []
         for g_s, g_e in extra_gap_spans:
             if g_s > g_e:
@@ -4493,6 +4549,13 @@ class SqliteStore:
                             require_1m_full_cover=require_1m_full_cover,
                             forbid_source_complete_key=forbid_source_complete_key,
                         )
+                        if valid_complete_spans and not self._spans_owned_by_repair_fence_locked(
+                            conn, key, valid_complete_spans, fence_seq
+                        ):
+                            raise PairedRepairAbortedError(
+                                f"Repair fence {fence_seq} does not own all "
+                                f"extra_complete_spans for {key}"
+                            )
 
                         if not valid_gap_spans and not valid_complete_spans:
                             if started_tx and conn.in_transaction:
@@ -4512,18 +4575,15 @@ class SqliteStore:
                             key_params,
                         ).fetchall()
 
-                        complete_ranges: list[tuple[int, int]] = []
-                        complete_rows_with_seq: list[tuple[int, int, int, str]] = []
+                        complete_rows_with_id: list[tuple[int, int, int, int, str]] = []
                         non_complete_rows: list[sqlite3.Row] = []
                         for row in rows:
                             if row["status"] == "COMPLETE":
-                                c_s = int(row["start_ts"])
-                                c_e = int(row["end_ts"])
-                                complete_ranges.append((c_s, c_e))
-                                complete_rows_with_seq.append(
+                                complete_rows_with_id.append(
                                     (
-                                        c_s,
-                                        c_e,
+                                        int(row["id"]),
+                                        int(row["start_ts"]),
+                                        int(row["end_ts"]),
                                         int(row["fence_seq"]),
                                         str(row["repair_reason"] or ""),
                                     )
@@ -4574,77 +4634,17 @@ class SqliteStore:
                             now_ts,
                         )
 
-                        if complete_ranges or pending_complete_pieces:
-                            surviving_complete = _subtract_intervals_fast(
-                                complete_ranges, pending_gap_pieces
-                            )
-                            coalesced_complete = _coalesce_intervals(
-                                surviving_complete + pending_complete_pieces
-                            )
-                            conn.execute(
-                                """
-                                DELETE FROM coverage_intervals
-                                WHERE provider = ? AND live_mode = ?
-                                  AND contract_id = ? AND timeframe = ?
-                                  AND status = 'COMPLETE'
-                                """,
+                        if complete_rows_with_id or pending_complete_pieces:
+                            self._apply_complete_mutations_locked(
+                                conn,
                                 key_params,
+                                complete_rows_with_id,
+                                now_ts,
+                                cut_spans=pending_gap_pieces,
+                                new_complete_pieces=pending_complete_pieces,
+                                new_fence_seq=int(fence_seq),
+                                new_reason="paired_repair_complete",
                             )
-                            eff_written_seq = int(fence_seq)
-                            n_crows = len(complete_rows_with_seq)
-                            n_pcomp = len(pending_complete_pieces)
-                            ci = 0
-                            pi = 0
-                            complete_insert_rows: list[tuple[Any, ...]] = []
-                            for c_s, c_e in coalesced_complete:
-                                while ci < n_crows and complete_rows_with_seq[ci][1] <= c_s:
-                                    ci += 1
-                                c_fence_seq = 0
-                                ck = ci
-                                while ck < n_crows and complete_rows_with_seq[ck][0] < c_e:
-                                    if complete_rows_with_seq[ck][1] > c_s:
-                                        r_seq = complete_rows_with_seq[ck][2]
-                                        if r_seq > c_fence_seq:
-                                            c_fence_seq = r_seq
-                                    ck += 1
-                                while pi < n_pcomp and pending_complete_pieces[pi][1] <= c_s:
-                                    pi += 1
-                                overlaps_new_complete = (
-                                    pi < n_pcomp and pending_complete_pieces[pi][0] < c_e
-                                )
-                                if overlaps_new_complete and eff_written_seq > c_fence_seq:
-                                    c_fence_seq = eff_written_seq
-                                c_reason = (
-                                    "paired_repair_complete"
-                                    if (
-                                        overlaps_new_complete
-                                        and eff_written_seq > 0
-                                        and c_fence_seq == eff_written_seq
-                                    )
-                                    else ""
-                                )
-                                complete_insert_rows.append(
-                                    (
-                                        *key_params,
-                                        c_s,
-                                        c_e,
-                                        now_ts,
-                                        c_fence_seq,
-                                        c_reason,
-                                    )
-                                )
-                            if complete_insert_rows:
-                                conn.executemany(
-                                    """
-                                    INSERT INTO coverage_intervals (
-                                        provider, live_mode, contract_id, timeframe,
-                                        start_ts, end_ts, status, quarantined_count,
-                                        truncated, provider_gap, updated_at_utc,
-                                        fence_seq, repair_reason
-                                    ) VALUES (?, ?, ?, ?, ?, ?, 'COMPLETE', 0, 0, 0, ?, ?, ?)
-                                    """,
-                                    complete_insert_rows,
-                                )
 
                         if final_gap_pieces:
                             eff_gap_seq = int(fence_seq)
@@ -4717,6 +4717,23 @@ class SqliteStore:
                             require_1m_full_cover=require_1m_full_cover,
                             forbid_source_complete_key=forbid_source_complete_key,
                         )
+                        if watermark_bar_time is not None:
+                            conn.execute(
+                                """
+                                INSERT INTO feed_watermarks (
+                                    provider, live_mode, contract_id, timeframe,
+                                    last_closed_bar_time, updated_at_utc
+                                ) VALUES (?, ?, ?, ?, ?, ?)
+                                ON CONFLICT (provider, live_mode, contract_id, timeframe)
+                                DO UPDATE SET
+                                    last_closed_bar_time = MAX(
+                                        feed_watermarks.last_closed_bar_time,
+                                        excluded.last_closed_bar_time
+                                    ),
+                                    updated_at_utc = excluded.updated_at_utc
+                                """,
+                                (*key_params, watermark_bar_time, now_ts),
+                            )
 
                         conn.commit()
                         commit_ok = True
@@ -4762,9 +4779,13 @@ class SqliteStore:
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
         require_1m_full_cover: bool = True,
         forbid_source_complete_key: StorageDatasetKey | None = None,
+        watermark_bar_time: int | None = None,
     ) -> bool:
         """Rule B Step 1+2: Hold quality lock across ownership check, Parquet, and SQLite commit."""
         has_extra_spans = extra_complete_spans is not None or extra_gap_spans is not None
+        extra_complete_list = [
+            (int(s), int(e)) for s, e in (extra_complete_spans or ()) if s < e
+        ]
         guard_spans: list[tuple[int, int]] = (
             [(start_ts, end_ts)] if start_ts < end_ts else []
         )
@@ -4772,9 +4793,7 @@ class SqliteStore:
             guard_spans.extend(
                 (int(s), int(e)) for s, e in (extra_gap_spans or ()) if s < e
             )
-            guard_spans.extend(
-                (int(s), int(e)) for s, e in (extra_complete_spans or ()) if s < e
-            )
+            guard_spans.extend(extra_complete_list)
 
         quality_lock = (
             self._coordinator.dataset_quality_lock(key)
@@ -4793,6 +4812,17 @@ class SqliteStore:
                 )
                 if superseded is not None:
                     return False
+                if extra_complete_list:
+                    owned = await run_in_arbiter(
+                        self._spans_owned_by_repair_fence_sync,
+                        key,
+                        extra_complete_list,
+                        fence_seq,
+                        arbiter=self._arbiter,
+                        op_default_class=PriorityClass.P0,
+                    )
+                    if not owned:
+                        return False
             else:
                 max_seq = await run_in_arbiter(
                     self._max_overlapping_fence_seq_sync,
@@ -4811,12 +4841,18 @@ class SqliteStore:
                     with self._lock:
                         conn = self._ensure_conn_locked()
                         if has_extra_spans:
-                            return (
+                            if (
                                 self._highest_overlapping_fence_for_spans_locked(
                                     conn, key, guard_spans, fence_seq
                                 )
-                                is None
-                            )
+                                is not None
+                            ):
+                                return False
+                            if extra_complete_list and not self._spans_owned_by_repair_fence_locked(
+                                conn, key, extra_complete_list, fence_seq
+                            ):
+                                return False
+                            return True
                         return (
                             self._max_overlapping_fence_seq_locked(conn, key, start_ts, end_ts)
                             <= fence_seq
@@ -4854,6 +4890,7 @@ class SqliteStore:
                         require_1m_verified_ancient=require_1m_verified_ancient,
                         require_1m_full_cover=require_1m_full_cover,
                         forbid_source_complete_key=forbid_source_complete_key,
+                        watermark_bar_time=watermark_bar_time,
                         arbiter=self._arbiter,
                         op_default_class=PriorityClass.P0,
                     )
