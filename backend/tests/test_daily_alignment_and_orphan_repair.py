@@ -22,7 +22,6 @@ from app.engine.session_calendar import (
     bucket_open_utc,
     first_bucket_open_at_or_after,
     has_open_session_in_range,
-    pad_open_1d_rest_end_ts,
     timeframe_seconds,
 )
 from app.services.command_service import CommandService
@@ -4490,6 +4489,8 @@ def test_followup_f1_pad_helper_boundaries() -> None:
     Defect caught: Missing or overly broad 1d REST end_ts padding that either leaves open 1d
     sessions unpadded or wrongly pads closed/non-1d spans or shrinks below span_e.
     """
+    from app.engine.session_calendar import pad_open_1d_rest_end_ts
+
     # 1) Open EST 1d session (23:00Z..22:00Z) with eff_now >= span_e + 4h -> +4h pad
     est_s = _utc_ts(2026, 12, 6, 23, 0)
     est_e = _utc_ts(2026, 12, 7, 22, 0)
