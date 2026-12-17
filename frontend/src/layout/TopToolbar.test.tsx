@@ -356,6 +356,138 @@ describe("TopToolbar Scanner & Telegram controls", () => {
   });
 });
 
+describe("TopToolbar per-contract feed recovery tooltip", () => {
+  beforeEach(() => {
+    useLayoutStore.getState().reset();
+  });
+
+  afterEach(() => {
+    cleanup();
+    useLayoutStore.getState().reset();
+  });
+
+  it("renders deterministic sorted per-contract LIVE/RECOVERING tooltip with unresolved_gaps", () => {
+    /**
+     * Contract: When statusData.contracts has MES (LIVE, unresolved_gaps: 0) and MNQ
+     * (RECOVERING, unresolved_gaps: 2), feed-status-label title lists them sorted
+     * deterministically with gap counts only when > 0.
+     * Defect caught: Unsorted contract lines, omitted states, or missing/incorrect gap counts.
+     */
+    render(
+      <TopToolbar
+        wsState="connected"
+        statusData={makeBaseStatus({
+          feed_state: "RECOVERING",
+          contracts: {
+            "CON.F.US.MNQ.Z26": {
+              contract_id: "CON.F.US.MNQ.Z26",
+              live_mode: false,
+              root_symbol: "MNQ",
+              state: "RECOVERING",
+              unresolved_gaps: 2,
+            },
+            "CON.F.US.MES.Z26": {
+              contract_id: "CON.F.US.MES.Z26",
+              live_mode: false,
+              root_symbol: "MES",
+              state: "LIVE",
+              unresolved_gaps: 0,
+            },
+          },
+        })}
+        contractsPendingRetry={false}
+        loadError={null}
+        onSelectLayout={vi.fn()}
+        onRetryContracts={vi.fn()}
+        onLogout={vi.fn()}
+      />,
+    );
+
+    const feedLabel = screen.getByTestId("feed-status-label");
+    expect(feedLabel.textContent).toBe("Feed: RECOVERING");
+    expect(feedLabel.getAttribute("title")).toBe("MES: LIVE\nMNQ: RECOVERING (gaps: 2)");
+  });
+
+  it("includes pause reason alongside per-contract lines when feed is paused", () => {
+    /**
+     * Contract: When hub_paused is true with pause_reason="rate_limited" and contract snapshots,
+     * feed-status-label title includes both the pause reason header and per-contract lines.
+     * Defect caught: Pause reason dropped or overwritten by per-contract recovery lines.
+     */
+    render(
+      <TopToolbar
+        wsState="connected"
+        statusData={makeBaseStatus({
+          hub_paused: true,
+          pause_reason: "rate_limited",
+          contracts: {
+            "CON.F.US.MES.Z26": {
+              contract_id: "CON.F.US.MES.Z26",
+              live_mode: false,
+              root_symbol: "MES",
+              state: "LIVE",
+              unresolved_gaps: 0,
+            },
+            "CON.F.US.MNQ.Z26": {
+              contract_id: "CON.F.US.MNQ.Z26",
+              live_mode: false,
+              root_symbol: "MNQ",
+              state: "RECOVERING",
+              unresolved_gaps: 2,
+            },
+          },
+        })}
+        contractsPendingRetry={false}
+        loadError={null}
+        onSelectLayout={vi.fn()}
+        onRetryContracts={vi.fn()}
+        onLogout={vi.fn()}
+      />,
+    );
+
+    const feedLabel = screen.getByTestId("feed-status-label");
+    expect(feedLabel.textContent).toBe("Feed: PAUSED");
+    expect(feedLabel.getAttribute("title")).toBe(
+      "rate_limited\nMES: LIVE\nMNQ: RECOVERING (gaps: 2)",
+    );
+  });
+
+  it("omits title attribute when not paused and contracts are absent or empty", () => {
+    /**
+     * Contract: When not paused and statusData.contracts is absent or empty, feed-status-label
+     * omits the title attribute so badge behavior stays unchanged before telemetry arrives.
+     * Defect caught: Rendering an empty or placeholder title attribute when no telemetry exists.
+     */
+    const { rerender } = render(
+      <TopToolbar
+        wsState="connected"
+        statusData={makeBaseStatus()}
+        contractsPendingRetry={false}
+        loadError={null}
+        onSelectLayout={vi.fn()}
+        onRetryContracts={vi.fn()}
+        onLogout={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("feed-status-label").getAttribute("title")).toBeNull();
+
+    rerender(
+      <TopToolbar
+        wsState="connected"
+        statusData={makeBaseStatus({ contracts: {} })}
+        contractsPendingRetry={false}
+        loadError={null}
+        onSelectLayout={vi.fn()}
+        onRetryContracts={vi.fn()}
+        onLogout={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("feed-status-label").getAttribute("title")).toBeNull();
+  });
+});
+
 describe("api/client real HTTP + CSRF verification for alert scanner and test endpoints", () => {
   beforeEach(() => {
     clearCsrfToken();

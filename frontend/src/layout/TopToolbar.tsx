@@ -35,6 +35,49 @@ export interface TopToolbarProps {
   testTelegramFeedback?: TestTelegramFeedback | null | undefined;
 }
 
+function formatFeedStatusTooltip(
+  statusData: StatusResponse | null,
+  isFeedPaused: boolean,
+  pauseReason: string | null,
+): string | undefined {
+  const lines: string[] = [];
+  if (isFeedPaused) {
+    lines.push(pauseReason ?? "Feed paused");
+  }
+
+  const contracts = Object.values(statusData?.contracts ?? {}).sort((a, b) => {
+    const labelA = (a.root_symbol ?? a.contract_id).toUpperCase();
+    const labelB = (b.root_symbol ?? b.contract_id).toUpperCase();
+    if (labelA < labelB) {
+      return -1;
+    }
+    if (labelA > labelB) {
+      return 1;
+    }
+    if (a.contract_id < b.contract_id) {
+      return -1;
+    }
+    if (a.contract_id > b.contract_id) {
+      return 1;
+    }
+    return 0;
+  });
+
+  for (const c of contracts) {
+    const label = c.root_symbol ?? c.contract_id;
+    const gapSuffix =
+      typeof c.unresolved_gaps === "number" && c.unresolved_gaps > 0
+        ? ` (gaps: ${c.unresolved_gaps})`
+        : "";
+    lines.push(`${label}: ${c.state}${gapSuffix}`);
+  }
+
+  if (lines.length === 0) {
+    return undefined;
+  }
+  return lines.join("\n");
+}
+
 function formatScannerStatusSummary(statusData: StatusResponse | null): {
   enabled: boolean;
   label: string;
@@ -136,6 +179,7 @@ export function TopToolbar({
   const pauseReason =
     statusData?.pause_reason ??
     (statusData?.provider_restriction_uncertain ? "provider_restriction_uncertain" : null);
+  const feedTooltip = formatFeedStatusTooltip(statusData, isFeedPaused, pauseReason);
 
   return (
     <header className="terminal-topbar">
@@ -210,10 +254,7 @@ export function TopToolbar({
           </button>
         )}
         <span>WS: {wsState}</span>
-        <span
-          data-testid="feed-status-label"
-          title={isFeedPaused ? (pauseReason ?? "Feed paused") : undefined}
-        >
+        <span data-testid="feed-status-label" title={feedTooltip}>
           {isFeedPaused
             ? "Feed: PAUSED"
             : `Feed: ${String(statusData?.feed_state ?? "DISCONNECTED")}`}
