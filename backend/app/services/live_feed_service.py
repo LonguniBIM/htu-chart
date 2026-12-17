@@ -9649,6 +9649,36 @@ class LiveFeedService:
             clean_closed_bars = [
                 b for b in closed_bars if any(cs <= b.time < ce for cs, ce in clean_spans)
             ]
+            recent_cutoff = eff_now - _RECENT_1M_GAP_BLOCK_WINDOW_SEC
+            authoritative_zero_trade_ok = (
+                tf in {"1m", "1d"}
+                and not page_res.truncated
+                and not page_res.provider_gap
+                and not issues
+                and len(clean_closed_bars) > 0
+            )
+            historical_gap_buckets: list[int] = []
+            blocking_missing_buckets: list[int] = []
+            for b in missing_buckets:
+                _, b_end = bucket_bounds(b, tf, root_symbol=c_state.root_symbol)
+                if authoritative_zero_trade_ok and b_end <= recent_cutoff:
+                    historical_gap_buckets.append(b)
+                else:
+                    blocking_missing_buckets.append(b)
+            historical_gap_spans = (
+                _group_contiguous_bucket_spans(
+                    historical_gap_buckets, tf, root_symbol=c_state.root_symbol
+                )
+                if historical_gap_buckets
+                else []
+            )
+            blocking_missing_spans = (
+                _group_contiguous_bucket_spans(
+                    blocking_missing_buckets, tf, root_symbol=c_state.root_symbol
+                )
+                if blocking_missing_buckets
+                else []
+            )
 
             async def _write_clean_span() -> None:
                 if not clean_closed_bars:
@@ -9688,14 +9718,14 @@ class LiveFeedService:
                     terminal_status="COMPLETE",
                     provider_gap=False,
                     extra_complete_spans=clean_spans if missing_spans else None,
-                    extra_gap_spans=() if missing_spans else None,
+                    extra_gap_spans=historical_gap_spans if missing_spans else None,
                     commit_fence_guard=fence_guard,
                 )
             )
             active_fence = repair_fence
             _release_once()
             if committed:
-                if missing_spans and active_fence is not None:
+                if blocking_missing_spans and active_fence is not None:
                     await self._await_shielded(
                         self._sqlite.abort_abandoned_paired_repair(
                             key, active_fence, commit_fence_guard=fence_guard
@@ -9704,7 +9734,9 @@ class LiveFeedService:
                 c_state.coverage_heal_seq += 1
                 for cs, ce in clean_spans:
                     self._clear_healed_gap_buckets(c_state, tf, cs, ce)
-                return bool(not missing_spans and not page_res.provider_gap)
+                for gs, ge in historical_gap_spans:
+                    self._clear_healed_gap_buckets(c_state, tf, gs, ge)
+                return bool(not blocking_missing_spans and not page_res.provider_gap)
             if active_fence is not None:
                 await self._await_shielded(
                     self._sqlite.abort_abandoned_paired_repair(key, active_fence)
@@ -9959,7 +9991,11 @@ class LiveFeedService:
                 if iv.status != "CORRUPTED" or iv.start_ts >= iv.end_ts:
                     continue
                 any_corrupted = True
-                if getattr(iv, "repair_reason", "") != "abandoned_repair_reclaimed":
+                repair_reason = getattr(iv, "repair_reason", "")
+                if not (
+                    repair_reason == "abandoned_repair_reclaimed"
+                    or (tf == "1d" and repair_reason == "quarantine")
+                ):
                     continue
                 span_s = max(iv.start_ts, min_allowed_ts)
                 span_e = min(iv.end_ts, closed_end_tf)
