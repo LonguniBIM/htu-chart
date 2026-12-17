@@ -170,17 +170,26 @@ def _split_1d_atomic_spans(
         ):
             full_days.append((b_s, b_e))
         cursor = first_bucket_open_at_or_after(b_e, "1d") if b_e > cursor else cursor + 86400
-    if not full_days:
-        return [(span_s, span_e)]
     atomic: list[tuple[int, int]] = []
+
+    def _append_split_boundary(seg_s: int, seg_e: int) -> None:
+        if seg_s >= seg_e:
+            return
+        _, cur_e = bucket_bounds(seg_s, "1d", root_symbol=root_symbol)
+        if seg_s < cur_e < seg_e:
+            atomic.append((seg_s, cur_e))
+            atomic.append((cur_e, seg_e))
+        else:
+            atomic.append((seg_s, seg_e))
+
     prev_end = span_s
     for b_s, b_e in full_days:
         if prev_end < b_s:
-            atomic.append((prev_end, b_s))
+            _append_split_boundary(prev_end, b_s)
         atomic.append((b_s, b_e))
         prev_end = b_e
     if prev_end < span_e:
-        atomic.append((prev_end, span_e))
+        _append_split_boundary(prev_end, span_e)
     return atomic
 
 

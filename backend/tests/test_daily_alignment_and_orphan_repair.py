@@ -3616,3 +3616,136 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
             )
     finally:
         f03_sqlite.close()
+
+    # 13) P1-R05-001 & P2-R04-001: Mid-session CORRUPTED span [2026-12-09T14:00Z,
+    # 2026-12-10T22:00Z) splits (14:00Z, 23:00Z) cleanly at 22:00Z into (14:00Z, 22:00Z)
+    # + (22:00Z, 23:00Z); if Day 1 [2026-12-08T23:00Z, 2026-12-09T22:00Z) is concurrently
+    # committed COMPLETE right before begin_paired_repair, Day 1 remains 100% COMPLETE
+    # (never cut at 14:00Z) and 0 REST calls occur for (14:00Z, 22:00Z).
+    ms_settings = Settings(data_dir=tmp_path / "ms_split" / "data", signalr_enabled=True)
+    ms_sqlite = SqliteStore(tmp_path / "ms_split" / "meta.db")
+    ms_sqlite.initialize()
+    ms_coord = _StoragePublicationCoordinator()
+    ms_parquet = ParquetStore(
+        ms_settings.data_dir, sqlite_store=ms_sqlite, coordinator=ms_coord
+    )
+    ms_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    ms_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+    try:
+        ms_d1_s = _utc_ts(2026, 12, 8, 23, 0)
+        ms_d1_e = _utc_ts(2026, 12, 9, 22, 0)
+        ms_mid_s = _utc_ts(2026, 12, 9, 14, 0)
+        ms_d2_s = _utc_ts(2026, 12, 9, 23, 0)
+        ms_d2_e = _utc_ts(2026, 12, 10, 22, 0)
+        ms_d2_mid = _utc_ts(2026, 12, 10, 0, 0)
+
+        await ms_sqlite.record_coverage(ms_key_1m, ms_d1_s, ms_mid_s, status="COMPLETE")
+        await ms_sqlite.record_coverage(
+            ms_key_1m, ms_mid_s, ms_d2_e, status="PROVIDER_GAP", provider_gap=True
+        )
+        await ms_sqlite.upsert_watermark(ms_key_1m, ms_d2_e - 60)
+        await ms_sqlite.commit_quarantine_rule_a(
+            ms_key_1d, ms_mid_s, ms_d2_e, quarantined_count=1, repair_reason="quarantine"
+        )
+
+        ms_rest_calls: list[tuple[int, int]] = []
+
+        class _MsSplitRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                ms_rest_calls.append((s_ts, e_ts))
+                if not has_open_session_in_range(s_ts, e_ts, root_symbol="MES"):
+                    return PaginatedBarsResult(
+                        raw_bars=[],
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=False,
+                        earliest_bar_time=None,
+                        latest_bar_time=None,
+                    )
+                return PaginatedBarsResult(
+                    raw_bars=[_wire_bar(ms_d2_mid, 6010.0, 6025.0, 6005.0, 6020.0, 250.0)],
+                    pages_fetched=1,
+                    truncated=False,
+                    provider_gap=False,
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        ms_hub = _StubHub([CID_MES], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(ms_settings, client)
+            await auth.login("alice", "key-packet2d-ms-split")
+            ms_svc = LiveFeedService(
+                ms_settings,
+                auth,
+                _MsSplitRest(),
+                ms_parquet,
+                ms_sqlite,
+                signalr_hub=cast(Any, ms_hub),
+                coordinator=ms_coord,
+                recovery_timeframes=("1m", "1d"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            await ms_svc.set_active_contracts([CID_MES], live_mode=False)
+            ms_c_state = ms_svc._contracts[CID_MES]
+            orig_ms_begin = ms_sqlite.begin_paired_repair
+            injected_ms_d1 = False
+
+            async def _noop_ms_pw() -> None:
+                return None
+
+            async def _concurrent_ms_d1_on_begin(
+                b_key: StorageDatasetKey,
+                b_s: int,
+                b_e: int,
+                *,
+                require_existing_corrupted: bool = False,
+            ) -> int | None:
+                nonlocal injected_ms_d1
+                if b_s == ms_mid_s and not injected_ms_d1:
+                    injected_ms_d1 = True
+                    f_conc_d1 = await orig_ms_begin(
+                        b_key, ms_d1_s, ms_d1_e, require_existing_corrupted=True
+                    )
+                    assert f_conc_d1 is not None
+                    assert (
+                        await ms_sqlite.commit_paired_repair(
+                            b_key,
+                            ms_d1_s,
+                            ms_d1_e,
+                            fence_seq=f_conc_d1,
+                            parquet_write=_noop_ms_pw,
+                            terminal_status="COMPLETE",
+                        )
+                        is True
+                    )
+                return await orig_ms_begin(
+                    b_key, b_s, b_e, require_existing_corrupted=require_existing_corrupted
+                )
+
+            monkeypatch.setattr(ms_sqlite, "begin_paired_repair", _concurrent_ms_d1_on_begin)
+            await ms_svc._run_bounded_abandoned_repairs_for_contract(
+                ms_c_state,
+                eff_now=t_now,
+                expected_gen=ms_svc._generation,
+                expected_contract_gen=ms_c_state.generation,
+            )
+            assert injected_ms_d1 is True
+            # (14:00Z, 22:00Z) had 0 REST calls; only (22:00Z, 23:00Z) ran (attempts hit 2
+            # after skipping (14:00Z, 22:00Z) as attempt 1, then (22:00Z, 23:00Z) attempt 2).
+            assert all(s_ts != ms_mid_s for s_ts, _ in ms_rest_calls)
+            assert ms_rest_calls == [(ms_d1_e, ms_d2_s)]
+            cov_ms = await ms_sqlite.get_coverage_intervals(ms_key_1d)
+            assert any(
+                r.status == "COMPLETE" and r.start_ts <= ms_d1_s and r.end_ts >= ms_d2_s
+                for r in cov_ms
+            )
+            assert not any(
+                r.status == "CORRUPTED" and r.start_ts < ms_d1_e and r.end_ts > ms_d1_s
+                for r in cov_ms
+            )
+    finally:
+        ms_sqlite.close()
