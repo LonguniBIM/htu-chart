@@ -2102,8 +2102,16 @@ async def test_packet2c_historical_1d_empty_span_fail_closed_controls(
             await svc.set_active_contracts([CID_MYM], live_mode=False)
             c_state = svc._contracts[CID_MYM]
 
-            neighbor_mid = _utc_ts(2026, 12, 2, 0, 0)
-            valid_neighbor = _wire_bar(neighbor_mid, 44100.0, 44150.0, 44050.0, 44120.0, 120.0)
+            def _neighbor_bar_for(d_s: int) -> dict[str, Any]:
+                cand_open = d_s - 3 * 86400
+                while not has_open_session_in_range(
+                    cand_open, cand_open + 3600, root_symbol="MYM"
+                ):
+                    cand_open -= 86400
+                next_day = datetime.fromtimestamp(cand_open + 86400, tz=UTC)
+                cand_mid = _utc_ts(next_day.year, next_day.month, next_day.day, 0, 0)
+                return _wire_bar(cand_mid, 44100.0, 44150.0, 44050.0, 44120.0, 120.0)
+
             bad_ohlc = _wire_bar(
                 _utc_ts(2026, 12, 3, 0, 0), 44100.0, 44000.0, 44050.0, 44120.0, 5.0
             )
@@ -2118,12 +2126,24 @@ async def test_packet2c_historical_1d_empty_span_fail_closed_controls(
             ]
             case_configs = [
                 {"raw_bars": [], "truncated": False, "provider_gap": False},
-                {"raw_bars": [valid_neighbor], "truncated": True, "provider_gap": False},
-                {"raw_bars": [valid_neighbor], "truncated": False, "provider_gap": True},
-                {"raw_bars": [valid_neighbor, bad_ohlc], "truncated": False, "provider_gap": False},
+                {
+                    "raw_bars": [_neighbor_bar_for(case_days[1])],
+                    "truncated": True,
+                    "provider_gap": False,
+                },
+                {
+                    "raw_bars": [_neighbor_bar_for(case_days[2])],
+                    "truncated": False,
+                    "provider_gap": True,
+                },
+                {
+                    "raw_bars": [_neighbor_bar_for(case_days[3]), bad_ohlc],
+                    "truncated": False,
+                    "provider_gap": False,
+                },
                 {
                     "raw_bars": [
-                        valid_neighbor,
+                        _neighbor_bar_for(case_days[4]),
                         _wire_bar(case_days[4], 44200.0, 44250.0, 44180.0, 44210.0, 50.0),
                     ],
                     "truncated": False,
@@ -2185,7 +2205,10 @@ async def test_packet2c_historical_1d_empty_span_fail_closed_controls(
                 )
                 calls.clear()
                 probe_cfg.update(
-                    raw_bars=[valid_neighbor], truncated=False, provider_gap=False, on_probe=None
+                    raw_bars=[_neighbor_bar_for(ex_s)],
+                    truncated=False,
+                    provider_gap=False,
+                    on_probe=None,
                 )
                 ok_ex = await svc._repair_abandoned_span_via_rest(
                     c_state=ex_state,
@@ -2218,7 +2241,10 @@ async def test_packet2c_historical_1d_empty_span_fail_closed_controls(
             )
             calls.clear()
             probe_cfg.update(
-                raw_bars=[valid_neighbor], truncated=False, provider_gap=False, on_probe=None
+                raw_bars=[_neighbor_bar_for(rec_s)],
+                truncated=False,
+                provider_gap=False,
+                on_probe=None,
             )
             ok_rec = await svc._repair_abandoned_span_via_rest(
                 c_state=c_state,
@@ -2290,8 +2316,52 @@ async def test_packet2c_historical_1d_empty_span_fail_closed_controls(
                 for r in await sqlite.get_coverage_intervals(key_mym_1m)
             )
 
-            # Case 9: Contract generation bump during probe await aborts via _StaleGenerationAbort
-            # and leaves active repair keys clean and CORRUPTED/Parquet untouched.
+            # Case 9: Parquet delete failure inside commit_paired_repair keeps CORRUPTED.
+            err_s = _et_ts(2026, 12, 14, 18, 0, 0)
+            _, err_e = bucket_bounds(err_s, "1d", root_symbol="MYM")
+            await sqlite.commit_quarantine_rule_a(
+                key_mym_1d, err_s, err_e, quarantined_count=1, repair_reason="quarantine"
+            )
+            orig_del = parquet.delete_bars_in_ranges
+            fail_del_calls = 0
+
+            async def _fail_del(*_args: Any, **_kwargs: Any) -> int:
+                nonlocal fail_del_calls
+                fail_del_calls += 1
+                raise RuntimeError("disk io failure during parquet purge")
+
+            monkeypatch.setattr(parquet, "delete_bars_in_ranges", _fail_del)
+            try:
+                calls.clear()
+                probe_cfg.update(
+                    raw_bars=[_neighbor_bar_for(err_s)],
+                    truncated=False,
+                    provider_gap=False,
+                    on_probe=None,
+                )
+                ok_err = await svc._repair_abandoned_span_via_rest(
+                    c_state=c_state,
+                    key=key_mym_1d,
+                    tf="1d",
+                    span_s=err_s,
+                    span_e=err_e,
+                    eff_now=t_now,
+                    expected_gen=svc._generation,
+                    expected_contract_gen=c_state.generation,
+                )
+            finally:
+                monkeypatch.setattr(parquet, "delete_bars_in_ranges", orig_del)
+            assert ok_err is False
+            assert len(calls) == 2
+            assert fail_del_calls >= 1
+            assert sqlite._active_repair_keys.get(key_mym_1d, 0) == 0
+            assert any(
+                r.status == "CORRUPTED" and r.start_ts == err_s and r.end_ts == err_e
+                for r in await sqlite.get_coverage_intervals(key_mym_1d)
+            )
+
+            # Case 10: Contract generation bump during probe await aborts via
+            # _StaleGenerationAbort, leaving active repair keys clean & CORRUPTED untouched.
             stale_s = _et_ts(2026, 12, 13, 18, 0, 0)
             _, stale_e = bucket_bounds(stale_s, "1d", root_symbol="MYM")
             await parquet.upsert_bars(
@@ -2309,7 +2379,7 @@ async def test_packet2c_historical_1d_empty_span_fail_closed_controls(
 
             calls.clear()
             probe_cfg.update(
-                raw_bars=[valid_neighbor],
+                raw_bars=[_neighbor_bar_for(stale_s)],
                 truncated=False,
                 provider_gap=False,
                 on_probe=_bump_gen,
@@ -2337,44 +2407,5 @@ async def test_packet2c_historical_1d_empty_span_fail_closed_controls(
                     key_mym_1d, start_ts=stale_s, end_ts=stale_e - 1, include_provisional=False
                 )
             ] == [stale_s]
-
-            # Case 10: Parquet delete failure inside commit_paired_repair keeps CORRUPTED.
-            err_s = _et_ts(2026, 12, 14, 18, 0, 0)
-            _, err_e = bucket_bounds(err_s, "1d", root_symbol="MYM")
-            await sqlite.commit_quarantine_rule_a(
-                key_mym_1d, err_s, err_e, quarantined_count=1, repair_reason="quarantine"
-            )
-            orig_del = parquet.delete_bars_in_ranges
-
-            async def _fail_del(*_args: Any, **_kwargs: Any) -> int:
-                raise RuntimeError("disk io failure during parquet purge")
-
-            monkeypatch.setattr(parquet, "delete_bars_in_ranges", _fail_del)
-            try:
-                calls.clear()
-                probe_cfg.update(
-                    raw_bars=[valid_neighbor],
-                    truncated=False,
-                    provider_gap=False,
-                    on_probe=None,
-                )
-                ok_err = await svc._repair_abandoned_span_via_rest(
-                    c_state=c_state,
-                    key=key_mym_1d,
-                    tf="1d",
-                    span_s=err_s,
-                    span_e=err_e,
-                    eff_now=t_now,
-                    expected_gen=svc._generation,
-                    expected_contract_gen=c_state.generation,
-                )
-            finally:
-                monkeypatch.setattr(parquet, "delete_bars_in_ranges", orig_del)
-            assert ok_err is False
-            assert sqlite._active_repair_keys.get(key_mym_1d, 0) == 0
-            assert any(
-                r.status == "CORRUPTED" and r.start_ts == err_s and r.end_ts == err_e
-                for r in await sqlite.get_coverage_intervals(key_mym_1d)
-            )
     finally:
         sqlite.close()
