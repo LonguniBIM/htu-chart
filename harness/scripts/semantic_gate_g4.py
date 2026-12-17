@@ -1571,8 +1571,8 @@ def bootstrap_missing_g4_ledger_if_applicable(
     ):
         return False
     try:
-        task_runner._validate_safe_task_id(root_task_id, "root_task_id")
-        task_runner._validate_safe_task_id(task_id, "task_id")
+        safe_root_id = task_runner._validate_safe_task_id(root_task_id, "root_task_id")
+        safe_task_id = task_runner._validate_safe_task_id(task_id, "task_id")
     except ValueError:
         return False
 
@@ -1608,34 +1608,57 @@ def bootstrap_missing_g4_ledger_if_applicable(
     rounds_from_tracker = max(rounds_candidates) if rounds_candidates else 0
     seeded_rounds = max(1, rounds_from_tracker)
 
-    task_runner.init_or_load_ledger(
-        resolved_ledger,
-        root_task_id=root_task_id,
-        task_id=task_id,
-        packet_version=pver,
-        base_sha=base_sha,
-        budget_usd=float(budget_usd),
-        repo_root=resolved_root,
-    )
     with task_runner._ledger_lock(resolved_ledger):
-        ledger = task_runner.load_ledger(
-            resolved_ledger,
-            expected_root_task_id=root_task_id,
-            repo_root=resolved_root,
+        if resolved_ledger.exists() or resolved_ledger.is_symlink():
+            return False
+        now_iso = task_runner._now_utc().isoformat()
+        merged_deadlines = task_runner.load_deadlines_sec(repo_root=resolved_root)
+        merged_breakers = task_runner.load_circuit_breakers(repo_root=resolved_root)
+        ledger: dict[str, Any] = {
+            "schema_version": 2,
+            "root_task_id": safe_root_id,
+            "task_id": safe_task_id,
+            "packet_version": int(pver),
+            "base_sha": base_sha,
+            "candidate_sha": revision_sha,
+            "state": "ACTIVE_PEER_G1",
+            "created_at_utc": now_iso,
+            "updated_at_utc": now_iso,
+            "deadlines_sec": merged_deadlines,
+            "circuit_breakers": merged_breakers,
+            "total_candidates": 0,
+            "candidates_in_packet": 0,
+            "failed_candidates_in_packet": 0,
+            "consecutive_failed_candidates": 0,
+            "g4_rounds_total": seeded_rounds,
+            "g4_rounds_in_packet": seeded_rounds,
+            "g4_invocations_by_sha": {},
+            "active_g4_reservations": {},
+            "last_g4_candidate_sha": revision_sha,
+            "last_g4_status": "CHANGES_REQUESTED",
+            "auto_replans_used": 0,
+            "human_cap_increases_used": 0,
+            "split_replan_history": [],
+            "transient_retries_in_stage": 0,
+            "budget_limit_usd": float(budget_usd),
+            "spent_api_equiv_usd": 0.0,
+            "active_reservations": {},
+            "budget_warning": False,
+            "usage_by_conversation": {},
+            "events": [],
+        }
+        task_runner._ensure_ledger_defaults(
+            ledger,
+            policy_breakers=merged_breakers,
+            policy_deadlines=merged_deadlines,
         )
-        ledger["state"] = "ACTIVE_PEER_G1"
-        ledger["candidate_sha"] = revision_sha
-        ledger["last_g4_candidate_sha"] = revision_sha
-        ledger["last_g4_status"] = "CHANGES_REQUESTED"
-        ledger["g4_rounds_in_packet"] = seeded_rounds
-        ledger["g4_rounds_total"] = seeded_rounds
         task_runner._append_event(
             ledger,
             "G4_CHANGES_REQUESTED_BOOTSTRAP",
             {
                 "revision_sha": revision_sha,
-                "task_id": task_id,
-                "packet_version": pver,
+                "task_id": safe_task_id,
+                "packet_version": int(pver),
                 "review_path": review_path.resolve().as_posix(),
             },
         )

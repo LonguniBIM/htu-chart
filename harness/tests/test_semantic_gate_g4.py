@@ -2434,4 +2434,48 @@ def test_g4_record_decision_no_bootstrap_fails_closed(tmp_path: Path) -> None:
     assert not fx_passed["ledger_path"].exists()
 
 
+def test_g4_bootstrap_concurrent_ledger_creation_race_leaves_existing_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contract (P1-F1): concurrent ledger creation before lock entry must abort bootstrap without overwriting."""
+    import contextlib
+
+    fx = _build_retry_bootstrap_fixture(tmp_path)
+    ledger_path: Path = fx["ledger_path"]
+    assert not ledger_path.exists()
+
+    concurrent_payload = {
+        "schema_version": 2,
+        "root_task_id": "followup-f1",
+        "task_id": "followup-f1-r2",
+        "packet_version": 1,
+        "budget_limit_usd": 6.0,
+        "spent_api_equiv_usd": 0.0,
+        "state": "PAUSED_BUDGET",
+        "events": [],
+        "sentinel": "concurrent_winner",
+    }
+    orig_lock = task_runner._ledger_lock
+
+    @contextlib.contextmanager
+    def _racing_lock(path: Path):
+        if path.resolve() == ledger_path.resolve() and not ledger_path.exists():
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            ledger_path.write_text(json.dumps(concurrent_payload), encoding="utf-8")
+        with orig_lock(path):
+            yield
+
+    monkeypatch.setattr(task_runner, "_ledger_lock", _racing_lock)
+    bootstrapped = sg4.bootstrap_missing_g4_ledger_if_applicable(
+        review_path=fx["review_path"],
+        ledger_path=ledger_path,
+        tracker_path=fx["tracker_path"],
+        readiness_path=fx["readiness_path"],
+        repo_root=fx["repo_root"],
+    )
+    assert bootstrapped is False
+    assert json.loads(ledger_path.read_text(encoding="utf-8")) == concurrent_payload
+
+
+
 
