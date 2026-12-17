@@ -5388,5 +5388,65 @@ async def test_followup_f1_abandoned_repair_preserves_complete_subspans_end_to_e
                     key_split, start_ts=s1_open, end_ts=s2_close, include_provisional=False
                 )
                 assert [b.time for b in split_bars] == [s2_open]
+
+            # Part 4: Symmetric mid-session head-COMPLETE split:
+            # [s1_open, s1_mid)=COMPLETE, [s1_mid, s1_close)=CORRUPTED(missing bar),
+            # [s2_open, s2_close)=CORRUPTED(valid bar).
+            # [s1_mid, s1_close) must NOT be falsely marked COMPLETE when s1 bar is missing.
+            cid_tail = "CON.F.US.MES.M27"
+            key_split_tail = StorageDatasetKey("topstepx", False, cid_tail, "1d")
+            s1_orig_bar = OHLCVBar(
+                s1_open, 6000.0, 6010.0, 5995.0, 6005.0, 100.0, is_closed=True
+            )
+            await parquet.upsert_bars(
+                key_split_tail, [s1_orig_bar], root_symbol="MES", now_utc=eff_now_split
+            )
+            await sqlite.record_coverage(key_split_tail, s1_open, s1_mid, status="COMPLETE")
+            await sqlite.commit_quarantine_rule_a(
+                key_split_tail, s1_mid, s1_close, quarantined_count=1, repair_reason="quarantine"
+            )
+            await sqlite.commit_quarantine_rule_a(
+                key_split_tail, s2_open, s2_close, quarantined_count=1, repair_reason="quarantine"
+            )
+
+            split_tail_hub = _StubHub([cid_tail], live_mode=False)
+            async with httpx.AsyncClient(transport=_make_auth_transport()) as client_tail:
+                auth_tail = TopstepAuthService(settings, client_tail)
+                await auth_tail.login("alice", "key-f1-split-tail")
+                svc_tail = LiveFeedService(
+                    settings,
+                    auth_tail,
+                    _SplitSessionRest(),
+                    parquet,
+                    sqlite,
+                    signalr_hub=cast(Any, split_tail_hub),
+                    coordinator=coord,
+                    recovery_timeframes=("1d",),
+                    scanner_enabled=False,
+                    clock=lambda: eff_now_split,
+                )
+                await svc_tail.set_active_contracts([cid_tail], live_mode=False)
+                c_tail = svc_tail._contracts[cid_tail]
+                ok_tail = await svc_tail._repair_abandoned_span_via_rest(
+                    c_state=c_tail,
+                    key=key_split_tail,
+                    tf="1d",
+                    span_s=s1_open,
+                    span_e=s2_close,
+                    eff_now=eff_now_split,
+                    expected_gen=svc_tail._generation,
+                    expected_contract_gen=c_tail.generation,
+                )
+                assert ok_tail is True
+                cov_tail = await sqlite.get_coverage_intervals(key_split_tail)
+                assert [(r.start_ts, r.end_ts, r.status) for r in cov_tail] == [
+                    (s1_open, s1_mid, "COMPLETE"),
+                    (s1_mid, s1_close, "PROVIDER_GAP"),
+                    (s1_close, s2_close, "COMPLETE"),
+                ]
+                tail_bars = await parquet.read_bars(
+                    key_split_tail, start_ts=s1_open, end_ts=s2_close, include_provisional=False
+                )
+                assert [b.time for b in tail_bars] == [s1_open, s2_open]
     finally:
         sqlite.close()

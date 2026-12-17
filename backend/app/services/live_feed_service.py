@@ -9872,14 +9872,26 @@ class LiveFeedService:
             missing_buckets = [
                 b_ts
                 for b_ts in all_missing_buckets
-                if any(fs <= b_ts < fe for fs, fe in fence_spans)
+                if any(
+                    b_ts < fe
+                    and bucket_bounds(b_ts, tf, root_symbol=c_state.root_symbol)[1] > fs
+                    for fs, fe in fence_spans
+                )
             ]
-            missing_spans = (
+            raw_missing_spans = (
                 _group_contiguous_bucket_spans(
                     missing_buckets, tf, root_symbol=c_state.root_symbol
                 )
                 if missing_buckets
                 else []
+            )
+            missing_spans = _coalesce_spans(
+                [
+                    (max(ms, fs), min(me, fe))
+                    for ms, me in raw_missing_spans
+                    for fs, fe in fence_spans
+                    if min(me, fe) > max(ms, fs)
+                ]
             )
             clean_spans = _subtract_spans(fence_spans, missing_spans)
             clean_closed_bars = [
