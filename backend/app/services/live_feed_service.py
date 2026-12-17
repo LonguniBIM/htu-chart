@@ -9649,13 +9649,17 @@ class LiveFeedService:
             if page_res.truncated and tf == "1d":
                 failed_fence = repair_fence
                 _release_once()
+                aborted = False
                 if failed_fence is not None:
-                    await self._await_shielded(
+                    aborted = await self._await_shielded(
                         self._sqlite.abort_abandoned_paired_repair(
                             key, failed_fence, commit_fence_guard=fence_guard
                         )
                     )
-                if issues:
+                self._ensure_generation(
+                    expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+                )
+                if issues and aborted and fence_guard():
                     await self._sqlite.record_quality_issues(key, issues)
                 return False
 
@@ -9709,8 +9713,16 @@ class LiveFeedService:
                 else []
             )
             clean_spans = _subtract_spans([(span_s, span_e)], missing_spans)
+            clean_closed_bars = [
+                b for b in closed_bars if any(cs <= b.time < ce for cs, ce in clean_spans)
+            ]
+            no_verified_1d_bars_in_open_span = (
+                tf == "1d"
+                and not clean_closed_bars
+                and has_open_session_in_range(span_s, span_e, root_symbol=c_state.root_symbol)
+            )
             recent_cutoff = eff_now - _RECENT_1M_GAP_BLOCK_WINDOW_SEC
-            if not clean_spans:
+            if not clean_spans or no_verified_1d_bars_in_open_span:
                 eligible_neighbor_probe = (
                     tf == "1d"
                     and not page_res.truncated
@@ -9777,9 +9789,6 @@ class LiveFeedService:
                     )
                 return False
 
-            clean_closed_bars = [
-                b for b in closed_bars if any(cs <= b.time < ce for cs, ce in clean_spans)
-            ]
             authoritative_zero_trade_ok = (
                 tf in {"1m", "1d"}
                 and not page_res.truncated
