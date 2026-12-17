@@ -6008,6 +6008,21 @@ class LiveFeedService:
                 expected_contract_gen=expected_contract_gen,
             )
             try:
+                if len(spans) == 1:
+                    g_s, g_e = spans[0]
+                    await self._await_shielded(
+                        self._sqlite.record_coverage(
+                            key,
+                            g_s,
+                            g_e,
+                            status="PROVIDER_GAP",
+                            provider_gap=True,
+                            skip_if_complete=skip_if_complete,
+                            skip_if_source_complete_key=skip_if_source_complete_key,
+                            commit_fence_guard=fence_guard,
+                        )
+                    )
+                    return await self._sqlite.filter_provider_gap_only_spans(key, [(g_s, g_e)])
                 return await self._await_shielded(
                     self._sqlite.record_provider_gaps_batch(
                         key,
