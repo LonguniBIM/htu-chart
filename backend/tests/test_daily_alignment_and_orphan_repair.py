@@ -3142,6 +3142,8 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
             assert len(b_rest_calls) == 2
             assert ("1d", mon_s, mon_e) not in b_rest_calls
             assert ("1d", wed_s, wed_e) not in b_rest_calls
+            assert ("1d", fri_s, fri_e) in b_rest_calls
+            assert ("1d", fri_s, fri_e) in b_c_state.abandoned_repair_cooldowns
 
             b_rest_calls.clear()
             await b_svc._run_bounded_abandoned_repairs_for_contract(
@@ -3150,8 +3152,8 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 expected_gen=b_svc._generation,
                 expected_contract_gen=b_c_state.generation,
             )
-            assert b_rest_calls == [("1d", fri_s, fri_e)]
-            assert ("1d", fri_s, fri_e) in b_c_state.abandoned_repair_cooldowns
+            thu_s_brk = _utc_ts(2026, 12, 2, 23, 0)
+            assert b_rest_calls == [("1d", wed_e, thu_s_brk)]
     finally:
         b_sqlite.close()
 
@@ -4073,3 +4075,139 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
             assert ab_c_state.abandoned_repair_cooldowns[("1d", ab_b_s, ab_b_e)] == 1120.0
     finally:
         ab_sqlite.close()
+
+    # 16) P1-F03-001 & P2-F03-001: When 1d coverage is concurrently completed (COMPLETE)
+    # between source repair and fallback, repaired=True, no cooldown is set on 1d,
+    # unresolved_gaps is not incremented by 1d, both subsequent candidates (5m, 15m)
+    # execute in the same pass, and abandoned_repair_cursor advances by candidates_processed.
+    c16_settings = Settings(data_dir=tmp_path / "c16" / "data", signalr_enabled=True)
+    c16_sqlite = SqliteStore(tmp_path / "c16" / "meta.db")
+    c16_sqlite.initialize()
+    c16_coord = _StoragePublicationCoordinator()
+    c16_parquet = ParquetStore(
+        c16_settings.data_dir, sqlite_store=c16_sqlite, coordinator=c16_coord
+    )
+    c16_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    c16_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+    c16_key_5m = StorageDatasetKey("topstepx", False, CID_MES, "5m")
+    c16_key_15m = StorageDatasetKey("topstepx", False, CID_MES, "15m")
+    c16_key_1h = StorageDatasetKey("topstepx", False, CID_MES, "1h")
+    try:
+        c16_d_s, c16_d_e = _utc_ts(2026, 12, 8, 23, 0), _utc_ts(2026, 12, 9, 22, 0)
+        c16_5m_s, c16_5m_e = _utc_ts(2026, 12, 9, 14, 30), _utc_ts(2026, 12, 9, 14, 35)
+        c16_15m_s, c16_15m_e = _utc_ts(2026, 12, 9, 14, 30), _utc_ts(2026, 12, 9, 14, 45)
+        c16_1h_s, c16_1h_e = _utc_ts(2026, 12, 9, 14, 0), _utc_ts(2026, 12, 9, 15, 0)
+
+        await c16_sqlite.record_coverage(c16_key_1m, c16_d_s, c16_d_s + 60, status="COMPLETE")
+        await c16_sqlite.record_coverage(
+            c16_key_1m, c16_d_s + 60, c16_d_e, status="PROVIDER_GAP", provider_gap=True
+        )
+        await c16_sqlite.upsert_watermark(c16_key_1m, c16_d_e - 60)
+        await c16_sqlite.commit_quarantine_rule_a(
+            c16_key_1d, c16_d_s, c16_d_e, quarantined_count=1, repair_reason="quarantine"
+        )
+        f_c5 = await c16_sqlite.begin_paired_repair(c16_key_5m, c16_5m_s, c16_5m_e)
+        assert await c16_sqlite.abort_abandoned_paired_repair(c16_key_5m, f_c5) is True
+        f_c15 = await c16_sqlite.begin_paired_repair(c16_key_15m, c16_15m_s, c16_15m_e)
+        assert await c16_sqlite.abort_abandoned_paired_repair(c16_key_15m, f_c15) is True
+        f_c1h = await c16_sqlite.begin_paired_repair(c16_key_1h, c16_1h_s, c16_1h_e)
+        assert await c16_sqlite.abort_abandoned_paired_repair(c16_key_1h, f_c1h) is True
+
+        c16_rest_tfs: list[str] = []
+
+        class _C16Rest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                tf = str(kw["timeframe"])
+                c16_rest_tfs.append(tf)
+                if tf == "5m":
+                    return PaginatedBarsResult(
+                        raw_bars=[_wire_bar(c16_5m_s, 6010.0, 6012.0, 6009.0, 6011.0, 10.0)],
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=False,
+                        earliest_bar_time=None,
+                        latest_bar_time=None,
+                    )
+                if tf == "15m":
+                    return PaginatedBarsResult(
+                        raw_bars=[_wire_bar(c16_15m_s, 6010.0, 6012.0, 6009.0, 6011.0, 30.0)],
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=False,
+                        earliest_bar_time=None,
+                        latest_bar_time=None,
+                    )
+                return PaginatedBarsResult(
+                    raw_bars=[_wire_bar(c16_1h_s, 6010.0, 6012.0, 6009.0, 6011.0, 60.0)],
+                    pages_fetched=1,
+                    truncated=False,
+                    provider_gap=False,
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        c16_hub = _StubHub([CID_MES], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(c16_settings, client)
+            await auth.login("alice", "key-packet2d-c16")
+            c16_svc = LiveFeedService(
+                c16_settings,
+                auth,
+                _C16Rest(),
+                c16_parquet,
+                c16_sqlite,
+                signalr_hub=cast(Any, c16_hub),
+                coordinator=c16_coord,
+                recovery_timeframes=("1m", "1d", "5m", "15m", "1h"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            await c16_svc.set_active_contracts([CID_MES], live_mode=False)
+            c16_c_state = c16_svc._contracts[CID_MES]
+            orig_c16_from_source = c16_svc._repair_abandoned_span_from_source
+
+            async def _noop_c16_pw() -> None:
+                return None
+
+            async def _complete_1d_after_source(**kw: Any) -> bool:
+                res = await orig_c16_from_source(**kw)
+                f_conc = await c16_sqlite.begin_paired_repair(c16_key_1d, c16_d_s, c16_d_e)
+                if f_conc is not None:
+                    await c16_sqlite.commit_paired_repair(
+                        c16_key_1d,
+                        c16_d_s,
+                        c16_d_e,
+                        fence_seq=f_conc,
+                        parquet_write=_noop_c16_pw,
+                        terminal_status="COMPLETE",
+                    )
+                return res
+
+            monkeypatch.setattr(
+                c16_svc, "_repair_abandoned_span_from_source", _complete_1d_after_source
+            )
+            still_corrupted_c16 = await c16_svc._run_bounded_abandoned_repairs_for_contract(
+                c16_c_state,
+                eff_now=t_now,
+                expected_gen=c16_svc._generation,
+                expected_contract_gen=c16_c_state.generation,
+            )
+            assert still_corrupted_c16 is True
+            assert c16_rest_tfs == ["5m", "15m"]
+            assert ("1d", c16_d_s, c16_d_e) not in c16_c_state.abandoned_repair_cooldowns
+            assert c16_c_state.unresolved_gaps == 0
+            # Cursor advanced by candidates_processed (3: 1d, 5m, 15m) -> 3 % 4 == 3 (1h), not 2!
+            assert c16_c_state.abandoned_repair_cursor == 3
+
+            # Pass 2 immediately heals the remaining 1h candidate.
+            c16_rest_tfs.clear()
+            still_corrupted_c16_p2 = await c16_svc._run_bounded_abandoned_repairs_for_contract(
+                c16_c_state,
+                eff_now=t_now,
+                expected_gen=c16_svc._generation,
+                expected_contract_gen=c16_c_state.generation,
+            )
+            assert still_corrupted_c16_p2 is False
+            assert c16_rest_tfs == ["1h"]
+    finally:
+        c16_sqlite.close()

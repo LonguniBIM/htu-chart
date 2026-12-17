@@ -10180,6 +10180,7 @@ class LiveFeedService:
                 candidates.append((tf, key, span_s, span_e))
 
         attempts = 0
+        candidates_processed = 0
         if candidates:
             start_idx = c_state.abandoned_repair_cursor % len(candidates)
             rotated_candidates = candidates[start_idx:] + candidates[:start_idx]
@@ -10191,6 +10192,7 @@ class LiveFeedService:
             if attempts >= _MAX_ABANDONED_REPAIRS_PER_PASS:
                 break
             attempts += 1
+            candidates_processed += 1
             repaired = False
             budget_exhausted = False
             skip_parent_cooldown = False
@@ -10305,6 +10307,9 @@ class LiveFeedService:
                         elif budget_exhausted or skipped_by_cooldown:
                             skip_parent_cooldown = True
                         repaired = all_repaired
+                    else:
+                        repaired = True
+                        attempts = max(0, attempts - 1)
             if repaired:
                 c_state.abandoned_repair_cooldowns.pop((tf, span_s, span_e), None)
             else:
@@ -10314,7 +10319,9 @@ class LiveFeedService:
                     )
                 c_state.unresolved_gaps += 1
         if rotated_candidates:
-            c_state.abandoned_repair_cursor = (start_idx + attempts) % len(rotated_candidates)
+            c_state.abandoned_repair_cursor = (
+                start_idx + candidates_processed
+            ) % len(rotated_candidates)
 
         if not any_corrupted:
             return False
