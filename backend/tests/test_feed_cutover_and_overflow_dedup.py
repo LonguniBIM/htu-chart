@@ -264,6 +264,26 @@ async def test_dr001_collective_cutover_bounded_budget_and_readiness_timeout(
             assert c_mnq.state == "LIVE"
             assert svc._global_recovery_active is False
 
+            # Part D (#17 #7): when _recovery_overflowed is True during global recovery,
+            # Step A must preserve affected_intervals / unresolved_gaps / last_error instead
+            # of clearing them as LIVE.
+            c_mes.unresolved_gaps = 3
+            c_mes.last_error = "overflow_preserved"
+            orig_drain_fn = svc._drain_into_contract_buckets
+
+            def _ovf_during_drain(*args: Any, **kw: Any) -> Any:
+                svc._recovery_overflowed = True
+                c_mes.affected_intervals["1m"] = {(t_now, t_now + 60)}
+                return orig_drain_fn(*args, **kw)
+
+            monkeypatch.setattr(svc, "_drain_into_contract_buckets", _ovf_during_drain)
+            await svc.trigger_recovery(now_utc=t_now)
+            assert c_mes.state == "DEGRADED"
+            assert c_mes.write_owner_mode == "RECOVERY_OWNED"
+            assert c_mes.affected_intervals.get("1m") == {(t_now, t_now + 60)}
+            assert c_mes.unresolved_gaps == 3
+            assert c_mes.last_error == "overflow_preserved"
+
             # Isolated per-contract recovery bounded drain + readiness timeout (#8):
             mono_val[0] = 300.0
             c_mes.recovery_queue = asyncio.Queue(maxsize=settings.signalr_recovery_queue_maxsize)
@@ -1080,6 +1100,35 @@ async def test_dr002_512_saturation_prearm_unknown_floor_coalescing_and_dual_fai
                 )
                 == 0
             )
+            # Pre-commit fence guard (1st check True -> 2nd check before COMMIT False)
+            # AND SQL error inside tx both roll back cleanly leaving in_transaction=False (#17 #3):
+            pre_commit_calls = [0]
+
+            def _fail_pre_commit() -> bool:
+                pre_commit_calls[0] += 1
+                return pre_commit_calls[0] == 1
+
+            assert (
+                await sqlite.add_startup_pending_fences(
+                    key_1m,
+                    [(t_base, t_base + 60, "precommit_guard_test")],
+                    commit_fence_guard=_fail_pre_commit,
+                )
+                == 0
+            )
+            assert sqlite._conn is not None and sqlite._conn.in_transaction is False
+            assert not any(
+                f.reason == "precommit_guard_test"
+                for f in await sqlite.get_startup_pending_fences(key=key_1m)
+            )
+            orig_sql_conn = sqlite._ensure_conn_locked()
+            with pytest.raises(ValueError):
+                await sqlite.add_startup_pending_fences(
+                    key_1m,
+                    [(t_base, t_base + 60, "boom_test")],
+                    commit_fence_guard=lambda: (_ for _ in ()).throw(ValueError("tx boom")),
+                )
+            assert orig_sql_conn.in_transaction is False
             await sqlite.add_startup_pending_fences(key_1m, [(0, 1, "unknown_floor")])
             for t_old in list(svc._corrupt_commit_tasks):
                 t_old.cancel()

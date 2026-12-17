@@ -5077,6 +5077,9 @@ class ChartContextService:
                         drawings = [
                             d for d in drawings if _is_object_visible_at_cursor(d, eff_cursor)
                         ]
+                    await self._verify_publication_fence(
+                        eff_contract, bool(pane_snapshot["live_mode"]), admission_epoch
+                    )
                     return {
                         "applied": True,
                         "mode": "one_off_draw",

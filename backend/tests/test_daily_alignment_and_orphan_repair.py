@@ -1156,5 +1156,42 @@ async def test_dr004_epoch_bound_single_flight_and_4_exit_publication_fence(
             assert set(ws_before_rb.active_indicators.get("pane-1", {}).keys()) == mem_inds_before
             persisted_inds = await sqlite.list_agent_indicators("default")
             assert all(ind.get("indicator_id") != "tm-epoch-rollback" for ind in persisted_inds)
+
+            # 5) one_off_draw empty drawing_candidates verifies publication fence (#17 #4):
+            draw_spec = {
+                "spec_version": "1.0",
+                "indicator_id": "tm-draw-empty-fence",
+                "name": "One-off Draw Empty Candidates Fence",
+                "mode": "one_off_draw",
+                "confirmation_timing": "on_bar_close",
+                "repaint_allowed": False,
+                "detection_rule": {
+                    "kind": "trend_magic",
+                    "mtf_timeframes": ["1m"],
+                    "show_mtf_table": False,
+                },
+            }
+            val_draw = await ctx_svc.validate_indicator(tier="rule_spec", rule_spec=draw_spec)
+            prev_draw = await ctx_svc.run_indicator_preview(
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=draw_spec,
+                spec_digest=val_draw["spec_digest"],
+            )
+
+            async def _empty_draw_eval(**_kw: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+                await _flip_journal_epoch()
+                return ({"drawing_candidates": []}, {})
+
+            monkeypatch.setattr(ctx_svc, "_evaluate_rule_spec_for_pane", _empty_draw_eval)
+            with pytest.raises(DataQualityError):
+                await ctx_svc.apply_indicator(
+                    pane_id="pane-1",
+                    tier="rule_spec",
+                    rule_spec=draw_spec,
+                    spec_digest=val_draw["spec_digest"],
+                    preview_token=prev_draw["preview_token"],
+                    expected_revision=ws_before_rb.context_revision,
+                )
     finally:
         sqlite.close()

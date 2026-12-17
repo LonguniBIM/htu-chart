@@ -5005,83 +5005,93 @@ class SqliteStore:
                     if not conn.in_transaction:
                         conn.execute("BEGIN IMMEDIATE")
                         started_tx = True
-                    if commit_fence_guard is not None and not commit_fence_guard():
+                    try:
+                        if commit_fence_guard is not None and not commit_fence_guard():
+                            if started_tx and conn.in_transaction:
+                                conn.rollback()
+                            return 0
+                        now_ts = self._now_utc()
+                        provider, live_int, cid, tf = self._key_params(key)
+                        existing_rows = conn.execute(
+                            """
+                            SELECT id, start_ts, end_ts, reason
+                            FROM startup_pending_fences
+                            WHERE provider = ? AND live_mode = ?
+                              AND contract_id = ? AND timeframe = ?
+                            ORDER BY id ASC
+                            """,
+                            (provider, live_int, cid, tf),
+                        ).fetchall()
+                        existing_set = {
+                            (int(r["start_ts"]), int(r["end_ts"]), str(r["reason"]))
+                            for r in existing_rows
+                        }
+                        floor_rows_by_reason: dict[str, list[tuple[int, int, int]]] = {}
+                        for r in existing_rows:
+                            r_reason = str(r["reason"])
+                            if r_reason in ("unknown_floor", "unreadable_journal"):
+                                floor_rows_by_reason.setdefault(r_reason, []).append(
+                                    (int(r["id"]), int(r["start_ts"]), int(r["end_ts"]))
+                                )
+                        for s_val, e_val, reason in clean_items:
+                            if reason in ("unknown_floor", "unreadable_journal"):
+                                cur_floors = floor_rows_by_reason.get(reason, [])
+                                if cur_floors:
+                                    merged_s = min(s_val, *(fr[1] for fr in cur_floors))
+                                    merged_e = max(e_val, *(fr[2] for fr in cur_floors))
+                                    keep_id, keep_s, keep_e = cur_floors[0]
+                                    if (
+                                        len(cur_floors) == 1
+                                        and keep_s == merged_s
+                                        and keep_e == merged_e
+                                    ):
+                                        continue
+                                    for extra_id, _, _ in cur_floors[1:]:
+                                        conn.execute(
+                                            "DELETE FROM startup_pending_fences WHERE id = ?",
+                                            (extra_id,),
+                                        )
+                                    conn.execute(
+                                        """
+                                        UPDATE startup_pending_fences
+                                        SET start_ts = ?, end_ts = ?, created_at_utc = ?
+                                        WHERE id = ?
+                                        """,
+                                        (merged_s, merged_e, now_ts, keep_id),
+                                    )
+                                    floor_rows_by_reason[reason] = [(keep_id, merged_s, merged_e)]
+                                    inserted += 1
+                                    continue
+                            if (s_val, e_val, reason) in existing_set:
+                                continue
+                            cur_ins = conn.execute(
+                                """
+                                INSERT INTO startup_pending_fences (
+                                    provider, live_mode, contract_id, timeframe,
+                                    start_ts, end_ts, reason, created_at_utc
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (provider, live_int, cid, tf, s_val, e_val, reason, now_ts),
+                            )
+                            existing_set.add((s_val, e_val, reason))
+                            if reason in ("unknown_floor", "unreadable_journal"):
+                                floor_rows_by_reason.setdefault(reason, []).append(
+                                    (int(cur_ins.lastrowid or 0), s_val, e_val)
+                                )
+                            inserted += 1
+                        if commit_fence_guard is not None and not commit_fence_guard():
+                            if started_tx and conn.in_transaction:
+                                conn.rollback()
+                            return 0
+                        if started_tx and conn.in_transaction:
+                            conn.commit()
+                        committed = True
+                        return inserted
+                    except Exception:
                         if started_tx and conn.in_transaction:
                             conn.rollback()
-                        return 0
-                    now_ts = self._now_utc()
-                    provider, live_int, cid, tf = self._key_params(key)
-                    existing_rows = conn.execute(
-                        """
-                        SELECT id, start_ts, end_ts, reason
-                        FROM startup_pending_fences
-                        WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-                        ORDER BY id ASC
-                        """,
-                        (provider, live_int, cid, tf),
-                    ).fetchall()
-                    existing_set = {
-                        (int(r["start_ts"]), int(r["end_ts"]), str(r["reason"]))
-                        for r in existing_rows
-                    }
-                    floor_rows_by_reason: dict[str, list[tuple[int, int, int]]] = {}
-                    for r in existing_rows:
-                        r_reason = str(r["reason"])
-                        if r_reason in ("unknown_floor", "unreadable_journal"):
-                            floor_rows_by_reason.setdefault(r_reason, []).append(
-                                (int(r["id"]), int(r["start_ts"]), int(r["end_ts"]))
-                            )
-                    for s_val, e_val, reason in clean_items:
-                        if reason in ("unknown_floor", "unreadable_journal"):
-                            cur_floors = floor_rows_by_reason.get(reason, [])
-                            if cur_floors:
-                                merged_s = min(s_val, *(fr[1] for fr in cur_floors))
-                                merged_e = max(e_val, *(fr[2] for fr in cur_floors))
-                                keep_id, keep_s, keep_e = cur_floors[0]
-                                if (
-                                    len(cur_floors) == 1
-                                    and keep_s == merged_s
-                                    and keep_e == merged_e
-                                ):
-                                    continue
-                                for extra_id, _, _ in cur_floors[1:]:
-                                    conn.execute(
-                                        "DELETE FROM startup_pending_fences WHERE id = ?",
-                                        (extra_id,),
-                                    )
-                                conn.execute(
-                                    """
-                                    UPDATE startup_pending_fences
-                                    SET start_ts = ?, end_ts = ?, created_at_utc = ?
-                                    WHERE id = ?
-                                    """,
-                                    (merged_s, merged_e, now_ts, keep_id),
-                                )
-                                floor_rows_by_reason[reason] = [(keep_id, merged_s, merged_e)]
-                                inserted += 1
-                                continue
-                        if (s_val, e_val, reason) in existing_set:
-                            continue
-                        cur_ins = conn.execute(
-                            """
-                            INSERT INTO startup_pending_fences (
-                                provider, live_mode, contract_id, timeframe,
-                                start_ts, end_ts, reason, created_at_utc
-                            )
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (provider, live_int, cid, tf, s_val, e_val, reason, now_ts),
-                        )
-                        existing_set.add((s_val, e_val, reason))
-                        if reason in ("unknown_floor", "unreadable_journal"):
-                            floor_rows_by_reason.setdefault(reason, []).append(
-                                (int(cur_ins.lastrowid or 0), s_val, e_val)
-                            )
-                        inserted += 1
-                    if started_tx and conn.in_transaction:
-                        conn.commit()
-                    committed = True
-                    return inserted
+                        raise
             finally:
                 if coord is not None:
                     coord.end_write(

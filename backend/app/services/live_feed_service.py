@@ -5309,12 +5309,16 @@ class LiveFeedService:
         if total_buffered >= self._settings.signalr_recovery_queue_maxsize:
             t_state.replayed_tick_tfs.pop(id(tick_evt), None)
             self._record_contract_recovery_overflow(t_state, tick=tick_evt)
+            if self._global_recovery_active:
+                self._recovery_overflowed = True
             return False
         try:
             c_q.put_nowait(tick_evt)
         except asyncio.QueueFull:
             t_state.replayed_tick_tfs.pop(id(tick_evt), None)
             self._record_contract_recovery_overflow(t_state, tick=tick_evt)
+            if self._global_recovery_active:
+                self._recovery_overflowed = True
             return False
         if mask:
             t_state.replayed_tick_tfs.setdefault(id(tick_evt), set()).update(mask)
@@ -6136,6 +6140,7 @@ class LiveFeedService:
         )
         pre_verify_sat_journal_seqs = self._snapshot_unknown_floor_journal_seqs_for_stream(key)
         pending_fences_tf = await self._sqlite.get_startup_pending_fences(key=key)
+        cov_rows_pre = await self._sqlite.get_coverage_intervals(key)
         unknown_floor_snapshot = _UnknownFloorSnapshot(
             journal_seqs=pre_verify_sat_journal_seqs,
             sqlite_fence_ids=frozenset(
@@ -6147,6 +6152,25 @@ class LiveFeedService:
         self._ensure_generation(
             expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
         )
+        lookback_floor = max(
+            DEFAULT_MIN_BAR_TIMESTAMP,
+            eff_now - (self._initial_backfill_bars * timeframe_seconds(tf)),
+        )
+        stream_floor = min(
+            [
+                lookback_floor,
+                *(
+                    r.start_ts
+                    for r in cov_rows_pre
+                    if r.start_ts >= DEFAULT_MIN_BAR_TIMESTAMP
+                ),
+            ]
+        )
+        has_unknown_floor = bool(
+            unknown_floor_snapshot.journal_seqs or unknown_floor_snapshot.sqlite_fence_ids
+        )
+        if has_unknown_floor:
+            backfill_start = min(backfill_start, stream_floor)
         positive_fence_starts = [
             f.start_ts
             for f in pending_fences_tf
@@ -6902,6 +6926,7 @@ class LiveFeedService:
                 and not blocking_missing
                 and not in_window_discarded
                 and not failed_sub_spans
+                and (not has_unknown_floor or backfill_start <= stream_floor)
             )
             did_retire = False
             if resolved_spans:
@@ -8032,7 +8057,34 @@ class LiveFeedService:
                 b < htf_closed_end for b in c_state.unhealed_gap_buckets.get(htf, ())
             )
             htf_open_snap = htf_open_snapshots[htf]
-            if htf_clean and not htf_has_closed_unhealed_gap and not c_state.local_overflowed:
+            htf_open_1m_verified = True
+            cur_open_span = self._current_open_bucket_span(
+                key_htf, closed_end_ts=htf_closed_end, now_utc=htf_flush_now
+            )
+            if cur_open_span is not None:
+                cur_open, _cur_end = cur_open_span
+                htf_open_1m_verified = (
+                    covered_start_utc is not None
+                    and covered_start_utc <= cur_open
+                    and not any(s < closed_1m_end and e > cur_open for s, e in defective_1m)
+                    and not any(s < closed_1m_end and e > cur_open for s, e in blocking_pgap_1m)
+                    and not any(
+                        s < closed_1m_end and e > cur_open for s, e in unexcused_missing
+                    )
+                )
+                if htf_open_1m_verified and closed_1m_end > cur_open:
+                    cur_missing_1m = await self._sqlite.compute_missing_ranges(
+                        key_1m, cur_open, closed_1m_end
+                    )
+                    _ensure_htf_gen()
+                    if _subtract_spans(cur_missing_1m, effective_non_blocking_1m_spans):
+                        htf_open_1m_verified = False
+            if (
+                htf_clean
+                and htf_open_1m_verified
+                and not htf_has_closed_unhealed_gap
+                and not c_state.local_overflowed
+            ):
                 _ensure_htf_gen()
                 unclosed_corrupted_htf, unclosed_htf_spans = (
                     self._collect_unclosed_future_spans(
@@ -9077,6 +9129,7 @@ class LiveFeedService:
             if claimed or repair_fence is not None:
                 self._sqlite.release_active_repair(key, repair_fence)
                 claimed = False
+                repair_fence = None
 
         try:
             repair_fence = await self._await_shielded(
@@ -9203,12 +9256,14 @@ class LiveFeedService:
             )
             clean_spans = _subtract_spans([(span_s, span_e)], missing_spans)
             if not clean_spans:
+                failed_fence = repair_fence
                 _release_once()
-                await self._await_shielded(
-                    self._sqlite.abort_abandoned_paired_repair(
-                        key, repair_fence, commit_fence_guard=fence_guard
+                if failed_fence is not None:
+                    await self._await_shielded(
+                        self._sqlite.abort_abandoned_paired_repair(
+                            key, failed_fence, commit_fence_guard=fence_guard
+                        )
                     )
-                )
                 return False
 
             clean_closed_bars = [
@@ -9257,21 +9312,23 @@ class LiveFeedService:
                     commit_fence_guard=fence_guard,
                 )
             )
+            active_fence = repair_fence
             _release_once()
             if committed:
-                if missing_spans:
+                if missing_spans and active_fence is not None:
                     await self._await_shielded(
                         self._sqlite.abort_abandoned_paired_repair(
-                            key, repair_fence, commit_fence_guard=fence_guard
+                            key, active_fence, commit_fence_guard=fence_guard
                         )
                     )
                 c_state.coverage_heal_seq += 1
                 for cs, ce in clean_spans:
                     self._clear_healed_gap_buckets(c_state, tf, cs, ce)
                 return bool(not missing_spans and not page_res.provider_gap)
-            await self._await_shielded(
-                self._sqlite.abort_abandoned_paired_repair(key, repair_fence)
-            )
+            if active_fence is not None:
+                await self._await_shielded(
+                    self._sqlite.abort_abandoned_paired_repair(key, active_fence)
+                )
             return False
         except (asyncio.CancelledError, _StaleGenerationAbort):
             _release_once()
@@ -9371,10 +9428,11 @@ class LiveFeedService:
         claimed = True
 
         def _release_once() -> None:
-            nonlocal claimed
+            nonlocal claimed, repair_fence
             if claimed or repair_fence is not None:
                 self._sqlite.release_active_repair(key, repair_fence)
                 claimed = False
+                repair_fence = None
 
         try:
             repair_fence = await self._await_shielded(
@@ -9435,21 +9493,23 @@ class LiveFeedService:
                     require_source_complete_key=src_key,
                 )
             )
+            active_fence = repair_fence
             _release_once()
             if committed:
-                if missing_bucket_spans:
+                if missing_bucket_spans and active_fence is not None:
                     await self._await_shielded(
                         self._sqlite.abort_abandoned_paired_repair(
-                            key, repair_fence, commit_fence_guard=fence_guard
+                            key, active_fence, commit_fence_guard=fence_guard
                         )
                     )
                 c_state.coverage_heal_seq += 1
                 for cs, ce in clean_bucket_spans:
                     self._clear_healed_gap_buckets(c_state, tf, cs, ce)
                 return not missing_bucket_spans
-            await self._await_shielded(
-                self._sqlite.abort_abandoned_paired_repair(key, repair_fence)
-            )
+            if active_fence is not None:
+                await self._await_shielded(
+                    self._sqlite.abort_abandoned_paired_repair(key, active_fence)
+                )
             return False
         except (asyncio.CancelledError, _StaleGenerationAbort):
             _release_once()
@@ -10649,7 +10709,8 @@ class LiveFeedService:
             # Collective zero-await cutover / handoff block (Steps A -> B -> C -> D).
             # Step A: Classify contracts before transferring pending/queued overflow ticks.
             global_ok = (
-                not self._storage_unhealthy
+                not self._recovery_overflowed
+                and not self._storage_unhealthy
                 and not self._parquet_mutations_blocked
                 and not self._global_corrupt_commit_pending
             )
