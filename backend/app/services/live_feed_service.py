@@ -10263,11 +10263,12 @@ class LiveFeedService:
                     if atomic_sub_spans:
                         all_repaired = True
                         attempted_sub_spans = 0
-                        any_attempt_failed = False
+                        skipped_by_cooldown = False
                         for sub_s, sub_e in atomic_sub_spans:
                             sub_cd = c_state.abandoned_repair_cooldowns.get((tf, sub_s, sub_e))
                             if sub_cd is not None and now_mono < sub_cd:
                                 all_repaired = False
+                                skipped_by_cooldown = True
                                 continue
                             if attempted_sub_spans > 0:
                                 if attempts >= _MAX_ABANDONED_REPAIRS_PER_PASS:
@@ -10298,15 +10299,11 @@ class LiveFeedService:
                                     self._mono_clock() + cooldown_sec
                                 )
                                 all_repaired = False
-                                any_attempt_failed = True
                         if attempted_sub_spans == 0:
                             attempts = max(0, attempts - 1)
                             skip_parent_cooldown = True
-                        elif not all_repaired and not budget_exhausted and any_attempt_failed:
-                            for rem_s, rem_e in remaining_corrupted:
-                                c_state.abandoned_repair_cooldowns[(tf, rem_s, rem_e)] = (
-                                    self._mono_clock() + cooldown_sec
-                                )
+                        elif budget_exhausted or skipped_by_cooldown:
+                            skip_parent_cooldown = True
                         repaired = all_repaired
             if repaired:
                 c_state.abandoned_repair_cooldowns.pop((tf, span_s, span_e), None)

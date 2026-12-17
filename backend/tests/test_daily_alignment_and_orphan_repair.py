@@ -3965,3 +3965,111 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
             assert ("1d", cd_d1_s, cd_d2_e) not in cd_c_state.abandoned_repair_cooldowns
     finally:
         cd_sqlite.close()
+
+    # 15) P1-F03-001 & P2-F03-001: When remaining CORRUPTED has 2 disjoint days A & B,
+    # A has a short cooldown expiring at t=1001, and B fails REST at t=1000, A's cooldown
+    # remains 1001 (NOT extended to 1120), B's cooldown is 1120, parent cooldown is NOT
+    # stamped, and at t=1002 Pass 2 immediately attempts A while skipping B.
+    ab_settings = Settings(data_dir=tmp_path / "ab_cd" / "data", signalr_enabled=True)
+    ab_sqlite = SqliteStore(tmp_path / "ab_cd" / "meta.db")
+    ab_sqlite.initialize()
+    ab_coord = _StoragePublicationCoordinator()
+    ab_parquet = ParquetStore(
+        ab_settings.data_dir, sqlite_store=ab_sqlite, coordinator=ab_coord
+    )
+    ab_key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+    ab_key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+    try:
+        ab_a_s, ab_a_e = _utc_ts(2026, 12, 7, 23, 0), _utc_ts(2026, 12, 8, 22, 0)
+        ab_b_s, ab_b_e = _utc_ts(2026, 12, 9, 23, 0), _utc_ts(2026, 12, 10, 22, 0)
+
+        await ab_sqlite.record_coverage(ab_key_1m, ab_a_s, ab_a_s + 60, status="COMPLETE")
+        await ab_sqlite.record_coverage(
+            ab_key_1m, ab_a_s + 60, ab_b_e, status="PROVIDER_GAP", provider_gap=True
+        )
+        await ab_sqlite.upsert_watermark(ab_key_1m, ab_b_e - 60)
+        await ab_sqlite.commit_quarantine_rule_a(
+            ab_key_1d, ab_a_s, ab_b_e, quarantined_count=1, repair_reason="quarantine"
+        )
+
+        async def _noop_ab_pw() -> None:
+            return None
+
+        ab_rest_calls: list[tuple[int, int]] = []
+
+        class _AbRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                ab_rest_calls.append((int(kw["start_ts"]), int(kw["end_ts"])))
+                return PaginatedBarsResult(
+                    raw_bars=[],
+                    pages_fetched=1,
+                    truncated=True,
+                    provider_gap=False,
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        ab_hub = _StubHub([CID_MES], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(ab_settings, client)
+            await auth.login("alice", "key-packet2d-ab-cd")
+            ab_svc = LiveFeedService(
+                ab_settings,
+                auth,
+                _AbRest(),
+                ab_parquet,
+                ab_sqlite,
+                signalr_hub=cast(Any, ab_hub),
+                coordinator=ab_coord,
+                recovery_timeframes=("1m", "1d"),
+                scanner_enabled=False,
+                clock=lambda: t_now,
+            )
+            now_m = 1000.0
+            monkeypatch.setattr(ab_svc, "_mono_clock", lambda: now_m)
+            await ab_svc.set_active_contracts([CID_MES], live_mode=False)
+            ab_c_state = ab_svc._contracts[CID_MES]
+            ab_c_state.abandoned_repair_cooldowns[("1d", ab_a_s, ab_a_e)] = 1001.0
+
+            async def _ab_partial_from_source(**kw: Any) -> bool:
+                del kw
+                f_in = await ab_sqlite.begin_paired_repair(ab_key_1d, ab_a_e, ab_b_s)
+                if f_in is not None:
+                    await ab_sqlite.commit_paired_repair(
+                        ab_key_1d,
+                        ab_a_e,
+                        ab_b_s,
+                        fence_seq=f_in,
+                        parquet_write=_noop_ab_pw,
+                        terminal_status="COMPLETE",
+                    )
+                return False
+
+            monkeypatch.setattr(
+                ab_svc, "_repair_abandoned_span_from_source", _ab_partial_from_source
+            )
+            await ab_svc._run_bounded_abandoned_repairs_for_contract(
+                ab_c_state,
+                eff_now=t_now,
+                expected_gen=ab_svc._generation,
+                expected_contract_gen=ab_c_state.generation,
+            )
+            assert ab_rest_calls == [(ab_b_s, ab_b_e)]
+            assert ab_c_state.abandoned_repair_cooldowns[("1d", ab_a_s, ab_a_e)] == 1001.0
+            assert ab_c_state.abandoned_repair_cooldowns[("1d", ab_b_s, ab_b_e)] == 1120.0
+            assert ("1d", ab_a_s, ab_b_e) not in ab_c_state.abandoned_repair_cooldowns
+
+            # At t=1002, Pass 2 immediately attempts A while skipping B!
+            now_m = 1002.0
+            ab_rest_calls.clear()
+            await ab_svc._run_bounded_abandoned_repairs_for_contract(
+                ab_c_state,
+                eff_now=t_now,
+                expected_gen=ab_svc._generation,
+                expected_contract_gen=ab_c_state.generation,
+            )
+            assert ab_rest_calls == [(ab_a_s, ab_a_e)]
+            assert ab_c_state.abandoned_repair_cooldowns[("1d", ab_a_s, ab_a_e)] == 1122.0
+            assert ab_c_state.abandoned_repair_cooldowns[("1d", ab_b_s, ab_b_e)] == 1120.0
+    finally:
+        ab_sqlite.close()
