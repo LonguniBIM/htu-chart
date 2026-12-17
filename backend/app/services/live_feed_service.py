@@ -9488,6 +9488,58 @@ class LiveFeedService:
                     reclaimed += 1
         return reclaimed
 
+    async def _probe_empty_historical_1d_gap_liveness(
+        self,
+        *,
+        c_state: ContractFeedRuntime,
+        key: StorageDatasetKey,
+        span_s: int,
+        span_e: int,
+        eff_now: int,
+        expected_gen: int,
+        expected_contract_gen: int | None,
+    ) -> bool:
+        """Probe +-7d surrounding 1d bars to confirm REST liveness for empty historical 1d gaps."""
+        probe_start = span_s - 7 * 86400
+        probe_end = min(eff_now, span_e + 7 * 86400)
+        probe_res = await asyncio.wait_for(
+            self._rest.retrieve_bars_paginated(
+                contract_id=key.contract_id,
+                live=c_state.live_mode,
+                timeframe="1d",
+                start_ts=probe_start,
+                end_ts=probe_end,
+                include_partial_bar=False,
+                root_symbol=c_state.root_symbol,
+            ),
+            timeout=self._settings.signalr_recovery_timeout_sec,
+        )
+        self._ensure_generation(
+            expected_gen,
+            c_state=c_state,
+            expected_contract_gen=expected_contract_gen,
+        )
+        probe_valid_bars, probe_issues = self._validate_rest_bars(
+            probe_res.raw_bars,
+            key=key,
+            tf="1d",
+            eff_now=eff_now,
+            eff_root=c_state.root_symbol,
+            interval_start=probe_start,
+            interval_end=probe_end,
+            normalize_historical_1d_midnight=True,
+        )
+        probe_closed = [b for b in probe_valid_bars if b.is_closed]
+        has_outside = any(not (span_s <= b.time < span_e) for b in probe_closed)
+        has_inside = any(span_s <= b.time < span_e for b in probe_closed)
+        return (
+            not probe_res.truncated
+            and not probe_res.provider_gap
+            and not probe_issues
+            and has_outside
+            and not has_inside
+        )
+
     async def _repair_abandoned_span_via_rest(
         self,
         *,
@@ -9557,9 +9609,9 @@ class LiveFeedService:
                 allow_overflow_recovery=True,
             )
 
-            async def _write_span() -> None:
-                if not closed_bars:
-                    return
+            async def _run_fenced_parquet_ops(
+                op: Callable[[Callable[[], bool]], Awaitable[None]],
+            ) -> None:
                 write_fenced = False
 
                 def _wguard() -> bool:
@@ -9575,6 +9627,15 @@ class LiveFeedService:
                     else contextlib.nullcontext()
                 )
                 with guard_ctx:
+                    await op(_wguard)
+                if write_fenced or not fence_guard():
+                    raise _StaleGenerationAbort
+
+            async def _write_span() -> None:
+                if not closed_bars:
+                    return
+
+                async def _op(_wguard: Callable[[], bool]) -> None:
                     await self._parquet.upsert_bars(
                         key,
                         closed_bars,
@@ -9582,8 +9643,8 @@ class LiveFeedService:
                         now_utc=eff_now,
                         fence_guard=_wguard,
                     )
-                if write_fenced or not fence_guard():
-                    raise _StaleGenerationAbort
+
+                await _run_fenced_parquet_ops(_op)
 
             if issues:
                 q_seq = await self._await_shielded(
@@ -9635,7 +9696,64 @@ class LiveFeedService:
                 else []
             )
             clean_spans = _subtract_spans([(span_s, span_e)], missing_spans)
+            recent_cutoff = eff_now - _RECENT_1M_GAP_BLOCK_WINDOW_SEC
             if not clean_spans:
+                eligible_neighbor_probe = (
+                    tf == "1d"
+                    and not page_res.truncated
+                    and not page_res.provider_gap
+                    and not issues
+                    and 1 <= len(missing_buckets) <= 7
+                    and all(
+                        bucket_bounds(b, tf, root_symbol=c_state.root_symbol)[1] <= recent_cutoff
+                        for b in missing_buckets
+                    )
+                )
+                if eligible_neighbor_probe and await self._probe_empty_historical_1d_gap_liveness(
+                    c_state=c_state,
+                    key=key,
+                    span_s=span_s,
+                    span_e=span_e,
+                    eff_now=eff_now,
+                    expected_gen=expected_gen,
+                    expected_contract_gen=expected_contract_gen,
+                ):
+                    async def _write_gap_span() -> None:
+                        async def _op(_wguard: Callable[[], bool]) -> None:
+                            await self._parquet.delete_bars_in_ranges(
+                                key,
+                                [(span_s, span_e)],
+                                root_symbol=c_state.root_symbol,
+                                _quality_lock_held=True,
+                                fence_guard=_wguard,
+                            )
+
+                        await _run_fenced_parquet_ops(_op)
+
+                    committed = await self._await_shielded(
+                        self._sqlite.commit_paired_repair(
+                            key,
+                            span_s,
+                            span_e,
+                            fence_seq=repair_fence,
+                            parquet_write=_write_gap_span,
+                            terminal_status="PROVIDER_GAP",
+                            provider_gap=True,
+                            commit_fence_guard=fence_guard,
+                        )
+                    )
+                    active_fence = repair_fence
+                    _release_once()
+                    if committed:
+                        c_state.coverage_heal_seq += 1
+                        self._clear_healed_gap_buckets(c_state, tf, span_s, span_e)
+                        return True
+                    if active_fence is not None:
+                        await self._await_shielded(
+                            self._sqlite.abort_abandoned_paired_repair(key, active_fence)
+                        )
+                    return False
+
                 failed_fence = repair_fence
                 _release_once()
                 if failed_fence is not None:
@@ -9649,7 +9767,6 @@ class LiveFeedService:
             clean_closed_bars = [
                 b for b in closed_bars if any(cs <= b.time < ce for cs, ce in clean_spans)
             ]
-            recent_cutoff = eff_now - _RECENT_1M_GAP_BLOCK_WINDOW_SEC
             authoritative_zero_trade_ok = (
                 tf in {"1m", "1d"}
                 and not page_res.truncated
@@ -9683,21 +9800,8 @@ class LiveFeedService:
             async def _write_clean_span() -> None:
                 if not clean_closed_bars and not historical_gap_spans:
                     return
-                write_fenced = False
 
-                def _wguard() -> bool:
-                    nonlocal write_fenced
-                    if not fence_guard():
-                        write_fenced = True
-                        return False
-                    return True
-
-                guard_ctx = (
-                    self._coordinator.active_fence_guard(_wguard)
-                    if self._coordinator is not None
-                    else contextlib.nullcontext()
-                )
-                with guard_ctx:
+                async def _op(_wguard: Callable[[], bool]) -> None:
                     if clean_closed_bars:
                         await self._parquet.upsert_bars(
                             key,
@@ -9714,8 +9818,8 @@ class LiveFeedService:
                             _quality_lock_held=True,
                             fence_guard=_wguard,
                         )
-                if write_fenced or not fence_guard():
-                    raise _StaleGenerationAbort
+
+                await _run_fenced_parquet_ops(_op)
 
             committed = await self._await_shielded(
                 self._sqlite.commit_paired_repair(
