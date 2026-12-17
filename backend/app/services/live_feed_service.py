@@ -6686,10 +6686,16 @@ class LiveFeedService:
                         eff_root=c_state.root_symbol,
                         interval_start=sub_s,
                         interval_end=sub_req_end,
+                        normalize_historical_1d_midnight=(tf == "1d"),
                     )
-                    sub_window_start = bucket_open_utc(sub_s, tf)
                     sub_valid_bars.extend(
-                        b for b in sub_valid if sub_window_start <= b.time < sub_base_end
+                        b
+                        for b in sub_valid
+                        if (
+                            sub_s <= b.time < sub_e
+                            if b.is_closed
+                            else sub_s <= b.time < sub_base_end
+                        )
                     )
                     sub_issues_all.extend(sub_issues)
                     if sub_res.truncated:
@@ -6720,6 +6726,7 @@ class LiveFeedService:
                     eff_root=c_state.root_symbol,
                     interval_start=backfill_start,
                     interval_end=req_end,
+                    normalize_historical_1d_midnight=(tf == "1d"),
                 )
                 valid_window_start = bucket_open_utc(backfill_start, tf)
                 valid_bars = [
@@ -8089,14 +8096,27 @@ class LiveFeedService:
                                     _ensure_htf_gen()
                                     if htf_fence_b is None:
                                         continue
+                                    fence_spans_b = await self._sqlite.get_repair_fence_spans(
+                                        key_htf, htf_fence_b
+                                    )
+                                    _ensure_htf_gen()
+                                    if not fence_spans_b:
+                                        await self._await_shielded(
+                                            self._sqlite.abort_abandoned_paired_repair(
+                                                key_htf,
+                                                htf_fence_b,
+                                                commit_fence_guard=commit_guard,
+                                            )
+                                        )
+                                        continue
                                     committed = await self._await_shielded(
                                         self._sqlite.commit_paired_repair(
                                             key_htf,
                                             b_s,
                                             b_e,
                                             fence_seq=htf_fence_b,
-                                            parquet_write=lambda bs=b_s, be=b_e: _delete_htf_ranges(
-                                                [(bs, be)]
+                                            parquet_write=lambda fs=fence_spans_b: (
+                                                _delete_htf_ranges(fs)
                                             ),
                                             terminal_status="PROVIDER_GAP",
                                             provider_gap=True,
@@ -9702,6 +9722,13 @@ class LiveFeedService:
             if repair_fence is None:
                 _release_once()
                 return False
+            fence_spans = await self._sqlite.get_repair_fence_spans(key, repair_fence)
+            self._ensure_generation(
+                expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+            )
+            if not fence_spans:
+                _release_once()
+                return False
             fetch_end = pad_open_1d_rest_end_ts(
                 tf,
                 span_s,
@@ -9734,7 +9761,11 @@ class LiveFeedService:
                 interval_end=fetch_end,
                 normalize_historical_1d_midnight=(tf == "1d"),
             )
-            closed_bars = [b for b in valid_bars if b.is_closed and span_s <= b.time < span_e]
+            closed_bars = [
+                b
+                for b in valid_bars
+                if b.is_closed and any(fs <= b.time < fe for fs, fe in fence_spans)
+            ]
             fence_guard = self._make_write_fence_guard(
                 expected_gen=expected_gen,
                 c_state=c_state,
@@ -9802,6 +9833,7 @@ class LiveFeedService:
                         quarantined_count=len(issues),
                         truncated=page_res.truncated,
                         provider_gap=page_res.provider_gap,
+                        skip_if_complete=True,
                         if_not_superseded_since=repair_fence,
                         parquet_write=_write_span,
                     )
@@ -9830,13 +9862,18 @@ class LiveFeedService:
                 _release_once()
                 return False
 
-            missing_buckets = self._find_missing_open_buckets(
-                timeframe=tf,
-                backfill_start=span_s,
-                closed_end=span_e,
-                present_closed_times={b.time for b in closed_bars},
-                root_symbol=c_state.root_symbol,
-            )
+            missing_buckets: list[int] = []
+            present_closed_times = {b.time for b in closed_bars}
+            for fs, fe in fence_spans:
+                missing_buckets.extend(
+                    self._find_missing_open_buckets(
+                        timeframe=tf,
+                        backfill_start=fs,
+                        closed_end=fe,
+                        present_closed_times=present_closed_times,
+                        root_symbol=c_state.root_symbol,
+                    )
+                )
             missing_spans = (
                 _group_contiguous_bucket_spans(
                     missing_buckets, tf, root_symbol=c_state.root_symbol
@@ -9844,14 +9881,17 @@ class LiveFeedService:
                 if missing_buckets
                 else []
             )
-            clean_spans = _subtract_spans([(span_s, span_e)], missing_spans)
+            clean_spans = _subtract_spans(fence_spans, missing_spans)
             clean_closed_bars = [
                 b for b in closed_bars if any(cs <= b.time < ce for cs, ce in clean_spans)
             ]
             no_verified_1d_bars_in_open_span = (
                 tf == "1d"
                 and not clean_closed_bars
-                and has_open_session_in_range(span_s, span_e, root_symbol=c_state.root_symbol)
+                and any(
+                    has_open_session_in_range(fs, fe, root_symbol=c_state.root_symbol)
+                    for fs, fe in fence_spans
+                )
             )
             recent_cutoff = eff_now - _RECENT_1M_GAP_BLOCK_WINDOW_SEC
             if not clean_spans or no_verified_1d_bars_in_open_span:
@@ -9883,7 +9923,7 @@ class LiveFeedService:
                         async def _op(_wguard: Callable[[], bool]) -> None:
                             await self._parquet.delete_bars_in_ranges(
                                 key,
-                                [(span_s, span_e)],
+                                fence_spans,
                                 root_symbol=c_state.root_symbol,
                                 _quality_lock_held=True,
                                 fence_guard=_wguard,
@@ -9907,7 +9947,8 @@ class LiveFeedService:
                     _release_once()
                     if committed:
                         c_state.coverage_heal_seq += 1
-                        self._clear_healed_gap_buckets(c_state, tf, span_s, span_e)
+                        for fs, fe in fence_spans:
+                            self._clear_healed_gap_buckets(c_state, tf, fs, fe)
                         return True
                     if active_fence is not None:
                         await self._await_shielded(
@@ -10133,6 +10174,40 @@ class LiveFeedService:
             )
             if repair_fence is None:
                 _release_once()
+                return False
+            fence_spans = await self._sqlite.get_repair_fence_spans(key, repair_fence)
+            self._ensure_generation(
+                expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+            )
+            if not fence_spans:
+                _release_once()
+                return False
+            healed = [
+                b for b in healed if any(fs <= b.time < fe for fs, fe in fence_spans)
+            ]
+            clean_bucket_spans = _coalesce_spans(
+                [
+                    (max(cs, fs), min(ce, fe))
+                    for cs, ce in clean_bucket_spans
+                    for fs, fe in fence_spans
+                    if min(ce, fe) > max(cs, fs)
+                ]
+            )
+            missing_bucket_spans = _coalesce_spans(
+                [
+                    (max(ms, fs), min(me, fe))
+                    for ms, me in missing_bucket_spans
+                    for fs, fe in fence_spans
+                    if min(me, fe) > max(ms, fs)
+                ]
+            )
+            if not healed or not clean_bucket_spans:
+                failed_fence = repair_fence
+                _release_once()
+                if failed_fence is not None:
+                    await self._await_shielded(
+                        self._sqlite.abort_abandoned_paired_repair(key, failed_fence)
+                    )
                 return False
             fence_guard = self._make_write_fence_guard(
                 expected_gen=expected_gen,

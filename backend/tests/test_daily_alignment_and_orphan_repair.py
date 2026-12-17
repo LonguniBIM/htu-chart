@@ -4634,14 +4634,69 @@ async def test_followup_f1_history_and_live_1d_rest_end_pad(tmp_path: Path) -> N
         )
         assert hist_calls == [("1d", wk_s, wk_e)]
 
-        # LiveFeedService sub-span fallback 1d padding & strict [sub_s, sub_e) bar exclusion.
+        # LiveFeedService main backfill AND sub-span fallback 1d UTC-midnight normalization,
+        # +4h padding, and strict [sub_s, sub_e) bar exclusion.
         day1_s = _utc_ts(2026, 12, 6, 23, 0)
         day1_e = _utc_ts(2026, 12, 7, 22, 0)
+        day1_mid = _utc_ts(2026, 12, 7, 0, 0)
         day2_s = _utc_ts(2026, 12, 7, 23, 0)
         day2_e = _utc_ts(2026, 12, 8, 22, 0)
+        day2_mid = _utc_ts(2026, 12, 8, 0, 0)
         live_now = _utc_ts(2026, 12, 9, 12, 0)
+
+        # (a) Main backfill success with UTC-midnight 2026-12-07T00:00Z 1d bar
+        key_1d_mym = StorageDatasetKey("topstepx", False, CID_MYM, "1d")
+        await sqlite.upsert_watermark(key_1d_mym, day1_s)
+
+        class _LiveMain1dMidnightRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                return PaginatedBarsResult(
+                    raw_bars=[
+                        _wire_bar(day1_mid, 44000.0, 44100.0, 43950.0, 44050.0, 300.0),
+                        _wire_bar(day2_mid, 44050.0, 44150.0, 44000.0, 44100.0, 350.0),
+                    ],
+                    pages_fetched=1,
+                    truncated=False,
+                    provider_gap=False,
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        hub_mym = _StubHub([CID_MYM], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client_mym:
+            auth_mym = TopstepAuthService(settings, client_mym)
+            await auth_mym.login("alice", "key-followup-f1-main")
+            svc_mym = LiveFeedService(
+                settings,
+                auth_mym,
+                _LiveMain1dMidnightRest(),
+                parquet,
+                sqlite,
+                signalr_hub=cast(Any, hub_mym),
+                coordinator=coord,
+                recovery_timeframes=("1d",),
+                scanner_enabled=False,
+                initial_backfill_bars=3,
+                clock=lambda: live_now,
+            )
+            await svc_mym.set_active_contracts([CID_MYM], live_mode=False)
+            c_state_mym = svc_mym._contracts[CID_MYM]
+            await svc_mym._recover_single_timeframe_rest(
+                cid=CID_MYM,
+                c_state=c_state_mym,
+                tf="1d",
+                eff_now=live_now,
+                expected_gen=svc_mym._generation,
+                pending_by_contract={},
+                expected_contract_gen=c_state_mym.generation,
+            )
+            mym_bars = await parquet.read_bars(
+                key_1d_mym, start_ts=day1_s, end_ts=day2_e, include_provisional=False
+            )
+            assert [b.time for b in mym_bars] == [day1_s, day2_s]
+
+        # (b) Sub-span fallback with UTC-midnight 2026-12-07T00:00Z bar & strict sub_e exclusion
         key_1d_mnq = StorageDatasetKey("topstepx", False, CID_MNQ, "1d")
-        # Add a startup pending fence inside [day1_s, day2_e) to trigger cut_points on fallback.
         await sqlite.add_startup_pending_fences(
             key_1d_mnq, [(day1_s, day1_e, "startup_cut_probe")]
         )
@@ -4660,9 +4715,9 @@ async def test_followup_f1_history_and_live_1d_rest_end_pad(tmp_path: Path) -> N
                 if s_ts <= day1_s and e_ts == day1_e + 4 * 3600:
                     return PaginatedBarsResult(
                         raw_bars=[
-                            _wire_bar(day1_s, 21000.0, 21100.0, 20950.0, 21050.0, 500.0),
-                            # Extra bar inside padded [day1_e, day1_e + 4h) belonging to day2
-                            _wire_bar(day2_s, 21050.0, 21150.0, 21000.0, 21100.0, 400.0),
+                            _wire_bar(day1_mid, 21000.0, 21100.0, 20950.0, 21050.0, 500.0),
+                            # Extra UTC-midnight adjacent bar inside [day1_e, day1_e + 4h)
+                            _wire_bar(day2_mid, 21050.0, 21150.0, 21000.0, 21100.0, 400.0),
                         ],
                         pages_fetched=1,
                         truncated=False,
@@ -4719,6 +4774,95 @@ async def test_followup_f1_history_and_live_1d_rest_end_pad(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
+async def test_followup_f1_subspan_fallback_strict_bounds_exclude_out_of_subspan_bars(
+    tmp_path: Path,
+) -> None:
+    """Contract: Sub-span fallback in _recover_single_timeframe_rest filters closed bars strictly
+    to [sub_s, sub_e) without rounding sub_s down via bucket_open_utc or extending past sub_e.
+
+    Defect caught: Rounding sub_s backwards via bucket_open_utc allowing a failed earlier
+    sub-span's bar (b.time < sub_s) from a mid-session cut to leak into Parquet.
+    """
+    settings = Settings(data_dir=tmp_path / "f1_subbounds" / "data", signalr_enabled=True)
+    sqlite = SqliteStore(tmp_path / "f1_subbounds" / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+    key_1d = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+
+    try:
+        day1_s = _utc_ts(2026, 12, 6, 23, 0)
+        mid_cut = _utc_ts(2026, 12, 7, 12, 0)  # mid-session cut inside day1
+        day2_s = _utc_ts(2026, 12, 7, 23, 0)
+        day2_e = _utc_ts(2026, 12, 8, 22, 0)
+        eff_now = _utc_ts(2026, 12, 9, 10, 0)
+
+        await sqlite.add_startup_pending_fences(
+            key_1d, [(day1_s, mid_cut, "mid_cut_fence")]
+        )
+        await sqlite.upsert_watermark(key_1d, day1_s)
+
+        class _MidCutFallbackRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                if s_ts == day1_s and e_ts >= eff_now:
+                    raise RuntimeError("Force sub-span fallback")
+                if s_ts == day1_s and e_ts <= mid_cut + 4 * 3600:
+                    raise RuntimeError("First sub-span [day1_s, mid_cut) failed")
+                if s_ts == mid_cut:
+                    # Second sub-span returns day1 bar (b.time=day1_s < mid_cut) AND day2 bar
+                    return PaginatedBarsResult(
+                        raw_bars=[
+                            _wire_bar(day1_s, 6000.0, 6010.0, 5990.0, 6005.0, 100.0),
+                            _wire_bar(day2_s, 6005.0, 6015.0, 5995.0, 6010.0, 120.0),
+                        ],
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=False,
+                        earliest_bar_time=None,
+                        latest_bar_time=None,
+                    )
+                raise RuntimeError("Unexpected call")
+
+        hub = _StubHub([CID_MES], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-f1-subbounds")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                _MidCutFallbackRest(),
+                parquet,
+                sqlite,
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1d",),
+                scanner_enabled=False,
+                initial_backfill_bars=3,
+                clock=lambda: eff_now,
+            )
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+            c_state = svc._contracts[CID_MES]
+            await svc._recover_single_timeframe_rest(
+                cid=CID_MES,
+                c_state=c_state,
+                tf="1d",
+                eff_now=eff_now,
+                expected_gen=svc._generation,
+                pending_by_contract={},
+                expected_contract_gen=c_state.generation,
+            )
+            persisted = await parquet.read_bars(
+                key_1d, start_ts=day1_s, end_ts=day2_e, include_provisional=False
+            )
+            assert [b.time for b in persisted] == [day2_s]
+            assert day1_s not in {b.time for b in persisted}
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
 async def test_followup_f1_record_quality_issues_commit_fence_guard(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4749,19 +4893,26 @@ async def test_followup_f1_record_quality_issues_commit_fence_guard(
         assert await sqlite.list_quality_issues(key) == []
         assert sqlite._conn is not None and sqlite._conn.in_transaction is False
 
-        # 2) Flips True -> False between pre-insert check and pre-commit check -> rolled back
+        # 2) Flips True -> False on call #3 (post-INSERT, pre-COMMIT) -> rolled back
         calls = 0
+        sql_trace: list[str] = []
 
         def _flip_guard() -> bool:
             nonlocal calls
             calls += 1
-            return calls == 1
+            return calls < 3
 
-        inserted_flip = await sqlite.record_quality_issues(
-            key, [issue], commit_fence_guard=_flip_guard
-        )
+        assert sqlite._conn is not None
+        sqlite._conn.set_trace_callback(sql_trace.append)
+        try:
+            inserted_flip = await sqlite.record_quality_issues(
+                key, [issue], commit_fence_guard=_flip_guard
+            )
+        finally:
+            sqlite._conn.set_trace_callback(None)
         assert inserted_flip == 0
-        assert calls >= 2
+        assert calls == 3
+        assert any("INSERT INTO data_quality_issues" in stmt for stmt in sql_trace)
         assert await sqlite.list_quality_issues(key) == []
         assert sqlite._conn.in_transaction is False
 
@@ -4896,5 +5047,198 @@ async def test_followup_f1_begin_paired_repair_preserves_complete_subspans(
             (a, d, "COMPLETE")
         ]
         assert sqlite._conn.in_transaction is False
+
+        # (a) Direct SqliteStore PROVIDER_GAP commit when [b, c) is COMPLETE inside [a, d):
+        # [b, c) MUST stay COMPLETE while only [a, b) and [c, d) become PROVIDER_GAP.
+        async def _noop_pw() -> None:
+            return None
+
+        pgap_ok = await sqlite.commit_paired_repair(
+            key,
+            a,
+            d,
+            fence_seq=fence_seq,
+            parquet_write=_noop_pw,
+            terminal_status="PROVIDER_GAP",
+            provider_gap=True,
+        )
+        assert pgap_ok is True
+        cov_pgap = await sqlite.get_coverage_intervals(key)
+        assert [(r.start_ts, r.end_ts, r.status) for r in cov_pgap] == [
+            (a, b, "PROVIDER_GAP"),
+            (b, c, "COMPLETE"),
+            (c, d, "PROVIDER_GAP"),
+        ]
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_followup_f1_abandoned_repair_preserves_complete_subspans_end_to_end(
+    tmp_path: Path,
+) -> None:
+    """Contract: LiveFeedService._repair_abandoned_span_via_rest scopes Parquet writes/deletes
+    and coverage commits to fence_seq-owned sub-spans from get_repair_fence_spans so concurrent
+    COMPLETE sub-spans are never deleted/downgraded on PROVIDER_GAP and valid adjacent CORRUPTED
+    sub-spans heal COMPLETE without failing commit_paired_repair ownership checks.
+
+    Defect caught: Deleting Parquet bars and downgrading COMPLETE sub-spans on PROVIDER_GAP, or
+    passing unowned COMPLETE sub-spans in extra_complete_spans causing commit_paired_repair
+    to return False.
+    """
+    settings = Settings(data_dir=tmp_path / "f1_e2e_preserve" / "data", signalr_enabled=True)
+    sqlite = SqliteStore(tmp_path / "f1_e2e_preserve" / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+
+    try:
+        # Part 1: 3-session span [d1, d2, d3] where d1 is COMPLETE, d2 is CORRUPTED (valid bar),
+        # d3 is CORRUPTED (missing/recent so blocking).
+        d1_s = _utc_ts(2026, 12, 6, 23, 0)
+        d1_e = _utc_ts(2026, 12, 7, 22, 0)
+        d2_s = _utc_ts(2026, 12, 7, 23, 0)
+        d2_e = _utc_ts(2026, 12, 8, 22, 0)
+        d2_mid = _utc_ts(2026, 12, 8, 0, 0)
+        d3_s = _utc_ts(2026, 12, 8, 23, 0)
+        d3_e = _utc_ts(2026, 12, 9, 22, 0)
+        eff_now_mixed = _utc_ts(2026, 12, 9, 22, 5)
+
+        key_mix = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+        d1_orig = OHLCVBar(d1_s, 6000.0, 6010.0, 5995.0, 6005.0, 111.0, is_closed=True)
+        await parquet.upsert_bars(key_mix, [d1_orig], root_symbol="MES", now_utc=eff_now_mixed)
+        await sqlite.record_coverage(key_mix, d1_s, d1_e, status="COMPLETE")
+        await sqlite.commit_quarantine_rule_a(
+            key_mix, d2_s, d3_e, quarantined_count=1, repair_reason="quarantine"
+        )
+
+        # Part 2: 3-session span [p1, p2, p3] where p2 is COMPLETE with Parquet bar and
+        # p1/p3 are CORRUPTED empty historical gaps healed to PROVIDER_GAP via neighbor probe.
+        p1_s = _utc_ts(2026, 11, 29, 23, 0)
+        p1_e = _utc_ts(2026, 11, 30, 22, 0)
+        p2_s = _utc_ts(2026, 11, 30, 23, 0)
+        p2_e = _utc_ts(2026, 12, 1, 22, 0)
+        p3_s = _utc_ts(2026, 12, 1, 23, 0)
+        p3_e = _utc_ts(2026, 12, 2, 22, 0)
+        neighbor_mid = _utc_ts(2026, 12, 3, 0, 0)
+        eff_now_pgap = _utc_ts(2026, 12, 16, 12, 0)
+
+        key_pg = StorageDatasetKey("topstepx", False, CID_MYM, "1d")
+        p2_orig = OHLCVBar(p2_s, 44000.0, 44100.0, 43900.0, 44050.0, 222.0, is_closed=True)
+        await parquet.upsert_bars(key_pg, [p2_orig], root_symbol="MYM", now_utc=eff_now_pgap)
+        await sqlite.commit_quarantine_rule_a(
+            key_pg, p1_s, p1_e, quarantined_count=1, repair_reason="quarantine"
+        )
+        await sqlite.record_coverage(key_pg, p2_s, p2_e, status="COMPLETE")
+        await sqlite.commit_quarantine_rule_a(
+            key_pg, p3_s, p3_e, quarantined_count=1, repair_reason="quarantine"
+        )
+
+        class _PreserveRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                cid = str(kw["contract_id"])
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                if cid == CID_MES:
+                    # Returns d1 (already COMPLETE) and d2 (valid), omits d3 (missing)
+                    return PaginatedBarsResult(
+                        raw_bars=[
+                            _wire_bar(d1_s, 9999.0, 9999.0, 9999.0, 9999.0, 999.0),
+                            _wire_bar(d2_mid, 6010.0, 6020.0, 6005.0, 6015.0, 333.0),
+                        ],
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=False,
+                        earliest_bar_time=None,
+                        latest_bar_time=None,
+                    )
+                # CID_MYM: empty target span, neighbor bar outside [p1_s, p3_e) for probe
+                if s_ts < p1_s and e_ts > p3_e:
+                    return PaginatedBarsResult(
+                        raw_bars=[
+                            _wire_bar(neighbor_mid, 44200.0, 44300.0, 44100.0, 44250.0, 444.0)
+                        ],
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=False,
+                        earliest_bar_time=None,
+                        latest_bar_time=None,
+                    )
+                return PaginatedBarsResult(
+                    raw_bars=[],
+                    pages_fetched=1,
+                    truncated=False,
+                    provider_gap=True,
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        hub = _StubHub([CID_MES, CID_MYM], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-f1-e2e-preserve")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                _PreserveRest(),
+                parquet,
+                sqlite,
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1d",),
+                scanner_enabled=False,
+                clock=lambda: eff_now_mixed,
+            )
+            await svc.set_active_contracts([CID_MES, CID_MYM], live_mode=False)
+
+            c_mes = svc._contracts[CID_MES]
+            ok_mix = await svc._repair_abandoned_span_via_rest(
+                c_state=c_mes,
+                key=key_mix,
+                tf="1d",
+                span_s=d1_s,
+                span_e=d3_e,
+                eff_now=eff_now_mixed,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_mes.generation,
+            )
+            assert ok_mix is False  # d3 still missing/blocking
+            cov_mix = await sqlite.get_coverage_intervals(key_mix)
+            # d1 and d2 are COMPLETE (coalesced), d3 remains CORRUPTED
+            assert any(
+                r.status == "COMPLETE" and r.start_ts <= d1_s and r.end_ts >= d2_e
+                for r in cov_mix
+            )
+            assert any(
+                r.status == "CORRUPTED" and r.start_ts <= d3_s and r.end_ts >= d3_e
+                for r in cov_mix
+            )
+            bars_mix = await parquet.read_bars(
+                key_mix, start_ts=d1_s, end_ts=d3_e, include_provisional=False
+            )
+            assert [(b.time, b.close) for b in bars_mix] == [(d1_s, 6005.0), (d2_s, 6015.0)]
+
+            c_mym = svc._contracts[CID_MYM]
+            ok_pg = await svc._repair_abandoned_span_via_rest(
+                c_state=c_mym,
+                key=key_pg,
+                tf="1d",
+                span_s=p1_s,
+                span_e=p3_e,
+                eff_now=eff_now_pgap,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_mym.generation,
+            )
+            assert ok_pg is True
+            cov_pg = await sqlite.get_coverage_intervals(key_pg)
+            assert [(r.start_ts, r.end_ts, r.status) for r in cov_pg] == [
+                (p1_s, p2_s, "PROVIDER_GAP"),
+                (p2_s, p2_e, "COMPLETE"),
+                (p2_e, p3_e, "PROVIDER_GAP"),
+            ]
+            bars_pg = await parquet.read_bars(
+                key_pg, start_ts=p1_s, end_ts=p3_e, include_provisional=False
+            )
+            assert [(b.time, b.close) for b in bars_pg] == [(p2_s, 44050.0)]
     finally:
         sqlite.close()

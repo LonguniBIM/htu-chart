@@ -2625,8 +2625,11 @@ class SqliteStore:
                         pending_pieces: list[tuple[int, int]] = (
                             [(start_ts, end_ts)] if start_ts < end_ts else []
                         )
+                        preserve_complete = skip_if_complete or (
+                            repair_fence_seq is not None and status != "COMPLETE"
+                        )
                         if use_immediate:
-                            if skip_if_complete:
+                            if preserve_complete:
                                 pending_pieces = _subtract_intervals_many(
                                     pending_pieces, complete_ranges
                                 )
@@ -2673,7 +2676,7 @@ class SqliteStore:
                         self._trim_non_complete_rows_locked(
                             conn, key_params, trim_targets, pending_pieces, now_ts
                         )
-                        if complete_ranges and not (use_immediate and skip_if_complete):
+                        if complete_ranges and not (use_immediate and preserve_complete):
                             self._apply_complete_mutations_locked(
                                 conn,
                                 key_params,
@@ -4411,6 +4414,56 @@ class SqliteStore:
                     max_superseded = r_seq
         return max_superseded
 
+    def _get_repair_fence_spans_locked(
+        self,
+        conn: sqlite3.Connection,
+        key: StorageDatasetKey,
+        fence_seq: int,
+    ) -> list[tuple[int, int]]:
+        """Return coalesced active repair_in_progress spans owned by fence_seq."""
+        if fence_seq <= 0:
+            return []
+        rows = conn.execute(
+            """
+            SELECT start_ts, end_ts
+            FROM coverage_intervals
+            WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
+              AND status = 'CORRUPTED' AND repair_reason = 'repair_in_progress'
+              AND fence_seq = ?
+            """,
+            (*self._key_params(key), int(fence_seq)),
+        ).fetchall()
+        return _coalesce_intervals(
+            [
+                (int(r["start_ts"]), int(r["end_ts"]))
+                for r in rows
+                if int(r["start_ts"]) < int(r["end_ts"])
+            ]
+        )
+
+    def _get_repair_fence_spans_sync(
+        self,
+        key: StorageDatasetKey,
+        fence_seq: int,
+    ) -> list[tuple[int, int]]:
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            return self._get_repair_fence_spans_locked(conn, key, fence_seq)
+
+    async def get_repair_fence_spans(
+        self,
+        key: StorageDatasetKey,
+        fence_seq: int,
+    ) -> list[tuple[int, int]]:
+        """Return coalesced active repair_in_progress spans currently owned by fence_seq."""
+        return await run_in_arbiter(
+            self._get_repair_fence_spans_sync,
+            key,
+            fence_seq,
+            arbiter=self._arbiter,
+            op_default_class=PriorityClass.P0,
+        )
+
     def _spans_owned_by_repair_fence_locked(
         self,
         conn: sqlite3.Connection,
@@ -4422,25 +4475,7 @@ class SqliteStore:
         target_spans = _coalesce_intervals([(int(s), int(e)) for s, e in spans if s < e])
         if not target_spans:
             return True
-        if fence_seq <= 0:
-            return False
-        rows = conn.execute(
-            """
-            SELECT start_ts, end_ts
-            FROM coverage_intervals
-            WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-              AND status = 'CORRUPTED' AND repair_reason = 'repair_in_progress'
-              AND fence_seq = ?
-            """,
-            (*self._key_params(key), int(fence_seq)),
-        ).fetchall()
-        owned = _coalesce_intervals(
-            [
-                (int(r["start_ts"]), int(r["end_ts"]))
-                for r in rows
-                if int(r["start_ts"]) < int(r["end_ts"])
-            ]
-        )
+        owned = self._get_repair_fence_spans_locked(conn, key, fence_seq)
         return bool(owned) and not _subtract_intervals_fast(target_spans, owned)
 
     def _spans_owned_by_repair_fence_sync(
@@ -4686,8 +4721,12 @@ class SqliteStore:
                             for row in blocking_other_rows
                         ]
 
-                        pending_gap_pieces = _subtract_intervals_fast(
-                            valid_gap_spans, protected_other
+                        complete_ranges = [
+                            (c_s, c_e) for _, c_s, c_e, _, _ in complete_rows_with_id
+                        ]
+                        pending_gap_pieces = _subtract_intervals_many(
+                            _subtract_intervals_fast(valid_gap_spans, protected_other),
+                            complete_ranges,
                         )
                         pending_complete_pieces = _subtract_intervals_fast(
                             valid_complete_spans, protected_other
