@@ -1528,7 +1528,14 @@ async def test_packet2b_abandoned_1m_zero_trade_historical_gap_vs_fail_closed(
         await sqlite.record_coverage(key_1d, prev_d_s, d_open, status="COMPLETE")
         await sqlite.upsert_watermark(key_1d, prev_d_s)
 
-        # Seed reclaimed abandoned CORRUPTED span [09:00, 09:05)
+        # Seed reclaimed abandoned CORRUPTED span [09:00, 09:05) plus a stale/corrupt
+        # local Parquet bar at zero_trade_min that must be purged when promoted to PROVIDER_GAP.
+        await parquet.upsert_bars(
+            key_1m,
+            [OHLCVBar(zero_trade_min, 9999.0, 9999.0, 9999.0, 9999.0, 999.0, is_closed=True)],
+            root_symbol="MES",
+            now_utc=t_now,
+        )
         f_ab = await sqlite.begin_paired_repair(key_1m, span_s, span_e)
         assert await sqlite.abort_abandoned_paired_repair(key_1m, f_ab) is True
 

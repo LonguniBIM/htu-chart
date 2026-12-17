@@ -9681,7 +9681,7 @@ class LiveFeedService:
             )
 
             async def _write_clean_span() -> None:
-                if not clean_closed_bars:
+                if not clean_closed_bars and not historical_gap_spans:
                     return
                 write_fenced = False
 
@@ -9698,13 +9698,22 @@ class LiveFeedService:
                     else contextlib.nullcontext()
                 )
                 with guard_ctx:
-                    await self._parquet.upsert_bars(
-                        key,
-                        clean_closed_bars,
-                        root_symbol=c_state.root_symbol,
-                        now_utc=eff_now,
-                        fence_guard=_wguard,
-                    )
+                    if clean_closed_bars:
+                        await self._parquet.upsert_bars(
+                            key,
+                            clean_closed_bars,
+                            root_symbol=c_state.root_symbol,
+                            now_utc=eff_now,
+                            fence_guard=_wguard,
+                        )
+                    if historical_gap_spans:
+                        await self._parquet.delete_bars_in_ranges(
+                            key,
+                            historical_gap_spans,
+                            root_symbol=c_state.root_symbol,
+                            _quality_lock_held=True,
+                            fence_guard=_wguard,
+                        )
                 if write_fenced or not fence_guard():
                     raise _StaleGenerationAbort
 
