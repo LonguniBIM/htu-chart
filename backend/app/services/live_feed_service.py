@@ -9760,10 +9760,13 @@ class LiveFeedService:
                 interval_end=fetch_end,
                 normalize_historical_1d_midnight=(tf == "1d"),
             )
+            span_closed_bars = [
+                b for b in valid_bars if b.is_closed and span_s <= b.time < span_e
+            ]
             closed_bars = [
                 b
-                for b in valid_bars
-                if b.is_closed and any(fs <= b.time < fe for fs, fe in fence_spans)
+                for b in span_closed_bars
+                if any(fs <= b.time < fe for fs, fe in fence_spans)
             ]
             fence_guard = self._make_write_fence_guard(
                 expected_gen=expected_gen,
@@ -9861,7 +9864,7 @@ class LiveFeedService:
                 _release_once()
                 return False
 
-            present_closed_times = {b.time for b in closed_bars}
+            present_closed_times = {b.time for b in span_closed_bars}
             all_missing_buckets = self._find_missing_open_buckets(
                 timeframe=tf,
                 backfill_start=span_s,
@@ -9897,9 +9900,18 @@ class LiveFeedService:
             clean_closed_bars = [
                 b for b in closed_bars if any(cs <= b.time < ce for cs, ce in clean_spans)
             ]
+            verified_clean_bars = [
+                b
+                for b in span_closed_bars
+                if any(
+                    b.time < ce
+                    and bucket_bounds(b.time, tf, root_symbol=c_state.root_symbol)[1] > cs
+                    for cs, ce in clean_spans
+                )
+            ]
             no_verified_1d_bars_in_open_span = (
                 tf == "1d"
-                and not clean_closed_bars
+                and not verified_clean_bars
                 and any(
                     has_open_session_in_range(fs, fe, root_symbol=c_state.root_symbol)
                     for fs, fe in fence_spans
@@ -9983,7 +9995,7 @@ class LiveFeedService:
                 and not page_res.truncated
                 and not page_res.provider_gap
                 and not issues
-                and len(clean_closed_bars) > 0
+                and len(verified_clean_bars) > 0
             )
             historical_gap_buckets: list[int] = []
             blocking_missing_buckets: list[int] = []

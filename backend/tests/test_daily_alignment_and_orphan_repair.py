@@ -5448,5 +5448,82 @@ async def test_followup_f1_abandoned_repair_preserves_complete_subspans_end_to_e
                     key_split_tail, start_ts=s1_open, end_ts=s2_close, include_provisional=False
                 )
                 assert [b.time for b in tail_bars] == [s1_open, s2_open]
+
+            # Part 5: Same head-COMPLETE split [s1_open, s1_mid)=COMPLETE,
+            # [s1_mid, s1_close)=CORRUPTED, [s2_open, s2_close)=CORRUPTED, where REST returns
+            # BOTH valid s1 (UTC midnight -> s1_open) and valid s2 (UTC midnight -> s2_open).
+            # [s1_mid, s1_close) must heal COMPLETE (not PROVIDER_GAP) while s1_orig_bar stays
+            # untouched in Parquet.
+            cid_head_valid = "CON.F.US.MNQ.M27"
+            key_head_valid = StorageDatasetKey("topstepx", False, cid_head_valid, "1d")
+            s1_mid_utc = _utc_ts(2026, 12, 7, 0, 0)
+            s1_orig_mnq = OHLCVBar(
+                s1_open, 21000.0, 21050.0, 20950.0, 21025.0, 111.0, is_closed=True
+            )
+            await parquet.upsert_bars(
+                key_head_valid, [s1_orig_mnq], root_symbol="MNQ", now_utc=eff_now_split
+            )
+            await sqlite.record_coverage(key_head_valid, s1_open, s1_mid, status="COMPLETE")
+            await sqlite.commit_quarantine_rule_a(
+                key_head_valid, s1_mid, s1_close, quarantined_count=1, repair_reason="quarantine"
+            )
+            await sqlite.commit_quarantine_rule_a(
+                key_head_valid, s2_open, s2_close, quarantined_count=1, repair_reason="quarantine"
+            )
+
+            class _BothSessionsRest:
+                async def retrieve_bars_paginated(self, **_kw: Any) -> PaginatedBarsResult:
+                    return PaginatedBarsResult(
+                        raw_bars=[
+                            _wire_bar(s1_mid_utc, 9999.0, 9999.0, 9999.0, 9999.0, 999.0),
+                            _wire_bar(s2_mid, 21100.0, 21200.0, 21050.0, 21150.0, 500.0),
+                        ],
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=False,
+                        earliest_bar_time=None,
+                        latest_bar_time=None,
+                    )
+
+            head_valid_hub = _StubHub([cid_head_valid], live_mode=False)
+            async with httpx.AsyncClient(transport=_make_auth_transport()) as client_hv:
+                auth_hv = TopstepAuthService(settings, client_hv)
+                await auth_hv.login("alice", "key-f1-head-valid")
+                svc_hv = LiveFeedService(
+                    settings,
+                    auth_hv,
+                    _BothSessionsRest(),
+                    parquet,
+                    sqlite,
+                    signalr_hub=cast(Any, head_valid_hub),
+                    coordinator=coord,
+                    recovery_timeframes=("1d",),
+                    scanner_enabled=False,
+                    clock=lambda: eff_now_split,
+                )
+                await svc_hv.set_active_contracts([cid_head_valid], live_mode=False)
+                c_hv = svc_hv._contracts[cid_head_valid]
+                ok_hv = await svc_hv._repair_abandoned_span_via_rest(
+                    c_state=c_hv,
+                    key=key_head_valid,
+                    tf="1d",
+                    span_s=s1_open,
+                    span_e=s2_close,
+                    eff_now=eff_now_split,
+                    expected_gen=svc_hv._generation,
+                    expected_contract_gen=c_hv.generation,
+                )
+                assert ok_hv is True
+                cov_hv = await sqlite.get_coverage_intervals(key_head_valid)
+                assert [(r.start_ts, r.end_ts, r.status) for r in cov_hv] == [
+                    (s1_open, s2_close, "COMPLETE"),
+                ]
+                hv_bars = await parquet.read_bars(
+                    key_head_valid, start_ts=s1_open, end_ts=s2_close, include_provisional=False
+                )
+                assert [(b.time, b.close) for b in hv_bars] == [
+                    (s1_open, 21025.0),
+                    (s2_open, 21150.0),
+                ]
     finally:
         sqlite.close()
