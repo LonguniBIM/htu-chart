@@ -22,6 +22,7 @@ from app.engine.session_calendar import (
     bucket_open_utc,
     first_bucket_open_at_or_after,
     has_open_session_in_range,
+    pad_open_1d_rest_end_ts,
     timeframe_seconds,
 )
 from app.services.command_service import CommandService
@@ -29,7 +30,7 @@ from app.services.history_service import HistoryBackfillService
 from app.services.live_feed_service import LiveFeedService
 from app.storage.parquet_store import ParquetStore
 from app.storage.publication import PairedRepairAbortedError, _StoragePublicationCoordinator
-from app.storage.sqlite_store import SqliteStore
+from app.storage.sqlite_store import QualityIssueInput, SqliteStore
 from app.topstep.auth import TopstepAuthService
 from app.topstep.rest_client import PaginatedBarsResult
 
@@ -3584,12 +3585,17 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 b_e: int,
                 *,
                 require_existing_corrupted: bool = False,
+                preserve_complete_subspans: bool = False,
             ) -> int | None:
                 nonlocal injected_concurrent_d2
                 if b_s == d2_open and b_e == d2_close and not injected_concurrent_d2:
                     injected_concurrent_d2 = True
                     f_conc_d2 = await orig_begin_repair(
-                        b_key, b_s, b_e, require_existing_corrupted=require_existing_corrupted
+                        b_key,
+                        b_s,
+                        b_e,
+                        require_existing_corrupted=require_existing_corrupted,
+                        preserve_complete_subspans=preserve_complete_subspans,
                     )
                     assert f_conc_d2 is not None
                     assert (
@@ -3604,7 +3610,11 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                         is True
                     )
                 return await orig_begin_repair(
-                    b_key, b_s, b_e, require_existing_corrupted=require_existing_corrupted
+                    b_key,
+                    b_s,
+                    b_e,
+                    require_existing_corrupted=require_existing_corrupted,
+                    preserve_complete_subspans=preserve_complete_subspans,
                 )
 
             monkeypatch.setattr(f03_sqlite, "begin_paired_repair", _concurrent_d2_on_begin)
@@ -3711,12 +3721,17 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 b_e: int,
                 *,
                 require_existing_corrupted: bool = False,
+                preserve_complete_subspans: bool = False,
             ) -> int | None:
                 nonlocal injected_ms_d1
                 if b_s == ms_mid_s and not injected_ms_d1:
                     injected_ms_d1 = True
                     f_conc_d1 = await orig_ms_begin(
-                        b_key, ms_d1_s, ms_d1_e, require_existing_corrupted=True
+                        b_key,
+                        ms_d1_s,
+                        ms_d1_e,
+                        require_existing_corrupted=True,
+                        preserve_complete_subspans=preserve_complete_subspans,
                     )
                     assert f_conc_d1 is not None
                     assert (
@@ -3731,7 +3746,11 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                         is True
                     )
                 return await orig_ms_begin(
-                    b_key, b_s, b_e, require_existing_corrupted=require_existing_corrupted
+                    b_key,
+                    b_s,
+                    b_e,
+                    require_existing_corrupted=require_existing_corrupted,
+                    preserve_complete_subspans=preserve_complete_subspans,
                 )
 
             monkeypatch.setattr(ms_sqlite, "begin_paired_repair", _concurrent_ms_d1_on_begin)
@@ -3849,12 +3868,17 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                 b_e: int,
                 *,
                 require_existing_corrupted: bool = False,
+                preserve_complete_subspans: bool = False,
             ) -> int | None:
                 nonlocal injected_ms2_d2
                 if b_s == ms2_d2_s and not injected_ms2_d2:
                     injected_ms2_d2 = True
                     f_conc_d2 = await orig_ms2_begin(
-                        b_key, ms2_d2_s, ms2_d2_mid_e, require_existing_corrupted=True
+                        b_key,
+                        ms2_d2_s,
+                        ms2_d2_mid_e,
+                        require_existing_corrupted=True,
+                        preserve_complete_subspans=preserve_complete_subspans,
                     )
                     assert f_conc_d2 is not None
                     assert (
@@ -3869,7 +3893,11 @@ async def test_packet2d_1d_quarantine_falls_back_to_rest_when_1m_has_provider_ga
                         is True
                     )
                 return await orig_ms2_begin(
-                    b_key, b_s, b_e, require_existing_corrupted=require_existing_corrupted
+                    b_key,
+                    b_s,
+                    b_e,
+                    require_existing_corrupted=require_existing_corrupted,
+                    preserve_complete_subspans=preserve_complete_subspans,
                 )
 
             monkeypatch.setattr(ms2_sqlite, "begin_paired_repair", _concurrent_ms2_d2_on_begin)
@@ -4450,5 +4478,423 @@ async def test_packet2e_1d_rest_end_pad_crosses_utc_midnight_for_single_day_span
             )
             assert healed_1m is True
             assert rest_calls == [("1m", m1_s, m1_e)]
+    finally:
+        sqlite.close()
+
+
+def test_followup_f1_pad_helper_boundaries() -> None:
+    """Contract: pad_open_1d_rest_end_ts pads +4h clamped to max(span_e, min(eff_now, span_e+4h))
+    strictly when tf == '1d' and has_open_session_in_range(span_s, span_e, root_symbol=root_symbol);
+    weekend/holiday/maintenance spans, degenerate spans, and non-1d timeframes stay at span_e.
+
+    Defect caught: Missing or overly broad 1d REST end_ts padding that either leaves open 1d
+    sessions unpadded or wrongly pads closed/non-1d spans or shrinks below span_e.
+    """
+    # 1) Open EST 1d session (23:00Z..22:00Z) with eff_now >= span_e + 4h -> +4h pad
+    est_s = _utc_ts(2026, 12, 6, 23, 0)
+    est_e = _utc_ts(2026, 12, 7, 22, 0)
+    assert pad_open_1d_rest_end_ts(
+        "1d", est_s, est_e, _utc_ts(2026, 12, 8, 10, 0), root_symbol="MES"
+    ) == est_e + 4 * 3600
+
+    # 2) Open EDT 1d session (22:00Z..21:00Z) with eff_now >= span_e + 4h -> +4h pad
+    edt_s = _utc_ts(2026, 6, 15, 22, 0)
+    edt_e = _utc_ts(2026, 6, 16, 21, 0)
+    assert pad_open_1d_rest_end_ts(
+        "1d", edt_s, edt_e, _utc_ts(2026, 6, 17, 2, 0), root_symbol="MNQ"
+    ) == edt_e + 4 * 3600
+
+    # 3) Clamping: span_e <= eff_now < span_e + 4h -> eff_now; eff_now < span_e -> span_e
+    assert pad_open_1d_rest_end_ts("1d", est_s, est_e, est_e + 1800, root_symbol="MES") == (
+        est_e + 1800
+    )
+    assert pad_open_1d_rest_end_ts("1d", est_s, est_e, est_e - 600, root_symbol="MES") == est_e
+
+    # 4) Closed spans (maintenance break, weekend, full holiday, empty span) -> unpadded span_e
+    brk_s = _utc_ts(2026, 12, 7, 22, 0)
+    brk_e = _utc_ts(2026, 12, 7, 23, 0)
+    wknd_s = _utc_ts(2026, 12, 12, 0, 0)
+    wknd_e = _utc_ts(2026, 12, 13, 22, 0)
+    xmas_s = _utc_ts(2026, 12, 24, 23, 0)
+    xmas_e = _utc_ts(2026, 12, 25, 22, 0)
+    far_now = _utc_ts(2026, 12, 30, 0, 0)
+    assert pad_open_1d_rest_end_ts("1d", brk_s, brk_e, far_now, root_symbol="MES") == brk_e
+    assert pad_open_1d_rest_end_ts("1d", wknd_s, wknd_e, far_now, root_symbol="MES") == wknd_e
+    assert pad_open_1d_rest_end_ts("1d", xmas_s, xmas_e, far_now, root_symbol="MES") == xmas_e
+    assert pad_open_1d_rest_end_ts("1d", est_e, est_e, far_now, root_symbol="MES") == est_e
+
+    # 5) Non-1d timeframes on open session -> unpadded span_e
+    for non_1d in ("1m", "5m", "15m", "1h", "4h"):
+        assert pad_open_1d_rest_end_ts(non_1d, est_s, est_e, far_now, root_symbol="MES") == est_e
+
+    # 6) MGC root_symbol forwarding on open session -> +4h pad
+    assert pad_open_1d_rest_end_ts("1d", est_s, est_e, far_now, root_symbol="MGC") == (
+        est_e + 4 * 3600
+    )
+
+
+@pytest.mark.asyncio
+async def test_followup_f1_history_and_live_1d_rest_end_pad(tmp_path: Path) -> None:
+    """Contract: HistoryBackfillService and LiveFeedService (main backfill, sub-span fallback,
+    and _repair_abandoned_span_via_rest) pad 1d REST end_ts via pad_open_1d_rest_end_ts, pass
+    matching interval_end to validation, and exclude extra bars outside the requested span.
+
+    Defect caught: Unpadded 22:00Z/21:00Z 1d REST end_ts failing to retrieve TopstepX's 00:00Z
+    bar (marking PROVIDER_GAP), or leaking extra bars from the +4h padded window into storage.
+    """
+    settings = Settings(data_dir=tmp_path / "f1_pad" / "data", signalr_enabled=True)
+    sqlite = SqliteStore(tmp_path / "f1_pad" / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+
+    try:
+        span_s = _utc_ts(2026, 12, 6, 23, 0)  # Dec 6 18:00 ET
+        span_e = _utc_ts(2026, 12, 7, 22, 0)  # Dec 7 17:00 ET
+        dec7_mid = _utc_ts(2026, 12, 7, 0, 0)
+        dec8_mid = _utc_ts(2026, 12, 8, 0, 0)
+        eff_now = _utc_ts(2026, 12, 10, 15, 0)
+
+        hist_calls: list[tuple[str, int, int]] = []
+
+        class _HistoryMidnightRest:
+            def active_redaction_secrets(self) -> tuple[str, ...]:
+                return ()
+
+            def redaction_scope(self) -> Any:
+                return _FakeRestClient(lambda **_kw: []).redaction_scope()
+
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                tf = str(kw["timeframe"])
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                hist_calls.append((tf, s_ts, e_ts))
+                bars: list[dict[str, Any]] = []
+                if tf == "1d" and s_ts <= span_s and e_ts >= dec8_mid:
+                    bars.append(_wire_bar(dec7_mid, 6010.0, 6025.0, 6005.0, 6020.0, 250.0))
+                    # Extra adjacent-day bar inside padded [span_e, span_e + 4h) window
+                    bars.append(_wire_bar(dec8_mid, 6020.0, 6030.0, 6015.0, 6025.0, 180.0))
+                return PaginatedBarsResult(
+                    raw_bars=bars,
+                    pages_fetched=1,
+                    truncated=False,
+                    provider_gap=False,
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        hist = HistoryBackfillService(settings, cast(Any, _HistoryMidnightRest()), parquet, sqlite)
+        res = await hist.sync_and_read_bars(
+            contract_id=CID_MES,
+            live=False,
+            timeframe="1d",
+            start_ts=span_s,
+            end_ts=span_e - 1,
+            root_symbol="MES",
+            now_utc=eff_now,
+        )
+        assert hist_calls == [("1d", span_s, span_e + 4 * 3600)]
+        assert res.provider_gap is False
+        assert res.quarantined_count == 0
+        assert res.is_complete is True
+        assert len(res.bars) == 1
+        assert res.bars[0].time == span_s
+        assert res.bars[0].is_closed is True
+        assert (res.bars[0].open, res.bars[0].high, res.bars[0].low, res.bars[0].close) == (
+            6010.0,
+            6025.0,
+            6005.0,
+            6020.0,
+        )
+        key_1d_mes = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+        stored_bars = await parquet.read_bars(
+            key_1d_mes, start_ts=span_s, end_ts=span_e + 4 * 3600, include_provisional=False
+        )
+        assert [b.time for b in stored_bars] == [span_s]
+        cov_hist = await sqlite.get_coverage_intervals(key_1d_mes)
+        assert any(
+            r.status == "COMPLETE" and r.start_ts == span_s and r.end_ts == span_e
+            for r in cov_hist
+        )
+        assert all(r.end_ts <= span_e for r in cov_hist)
+
+        # Closed weekend 1d span must remain unpadded at exact r_end.
+        wk_s = _utc_ts(2026, 12, 12, 0, 0)
+        wk_e = _utc_ts(2026, 12, 12, 23, 0)
+        wk_now = _utc_ts(2026, 12, 15, 15, 0)
+        hist_calls.clear()
+        await hist.sync_and_read_bars(
+            contract_id=CID_MES,
+            live=False,
+            timeframe="1d",
+            start_ts=wk_s,
+            end_ts=wk_e - 1,
+            root_symbol="MES",
+            now_utc=wk_now,
+        )
+        assert hist_calls == [("1d", wk_s, wk_e)]
+
+        # LiveFeedService sub-span fallback 1d padding & strict [sub_s, sub_e) bar exclusion.
+        day1_s = _utc_ts(2026, 12, 6, 23, 0)
+        day1_e = _utc_ts(2026, 12, 7, 22, 0)
+        day2_s = _utc_ts(2026, 12, 7, 23, 0)
+        day2_e = _utc_ts(2026, 12, 8, 22, 0)
+        live_now = _utc_ts(2026, 12, 9, 12, 0)
+        key_1d_mnq = StorageDatasetKey("topstepx", False, CID_MNQ, "1d")
+        # Add a startup pending fence inside [day1_s, day2_e) to trigger cut_points on fallback.
+        await sqlite.add_startup_pending_fences(
+            key_1d_mnq, [(day1_s, day1_e, "startup_cut_probe")]
+        )
+        await sqlite.upsert_watermark(key_1d_mnq, day1_s)
+
+        live_calls: list[tuple[str, int, int]] = []
+
+        class _LiveFallbackRest:
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                tf = str(kw["timeframe"])
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                live_calls.append((tf, s_ts, e_ts))
+                if s_ts <= day1_s and e_ts >= live_now:
+                    raise RuntimeError("Force sub-span fallback")
+                if s_ts <= day1_s and e_ts == day1_e + 4 * 3600:
+                    return PaginatedBarsResult(
+                        raw_bars=[
+                            _wire_bar(day1_s, 21000.0, 21100.0, 20950.0, 21050.0, 500.0),
+                            # Extra bar inside padded [day1_e, day1_e + 4h) belonging to day2
+                            _wire_bar(day2_s, 21050.0, 21150.0, 21000.0, 21100.0, 400.0),
+                        ],
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=False,
+                        earliest_bar_time=None,
+                        latest_bar_time=None,
+                    )
+                raise RuntimeError("Later sub-span unavailable")
+
+        hub = _StubHub([CID_MNQ], live_mode=False)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-followup-f1-live")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                _LiveFallbackRest(),
+                parquet,
+                sqlite,
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1d",),
+                scanner_enabled=False,
+                initial_backfill_bars=3,
+                clock=lambda: live_now,
+            )
+            await svc.set_active_contracts([CID_MNQ], live_mode=False)
+            c_state = svc._contracts[CID_MNQ]
+            await svc._recover_single_timeframe_rest(
+                cid=CID_MNQ,
+                c_state=c_state,
+                tf="1d",
+                eff_now=live_now,
+                expected_gen=svc._generation,
+                pending_by_contract={},
+                expected_contract_gen=c_state.generation,
+            )
+            assert ("1d", day1_s, day1_e + 4 * 3600) in live_calls
+            mnq_bars = await parquet.read_bars(
+                key_1d_mnq, start_ts=day1_s, end_ts=day2_e, include_provisional=False
+            )
+            assert [b.time for b in mnq_bars] == [day1_s]
+            mnq_cov = await sqlite.get_coverage_intervals(key_1d_mnq)
+            assert any(
+                r.status == "COMPLETE" and r.start_ts <= day1_s and r.end_ts >= day1_e
+                for r in mnq_cov
+            )
+            assert not any(
+                r.status == "COMPLETE" and r.start_ts <= day2_s and r.end_ts >= day2_e
+                for r in mnq_cov
+            )
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_followup_f1_record_quality_issues_commit_fence_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: SqliteStore.record_quality_issues evaluates commit_fence_guard inside self._lock
+    before INSERT and before conn.commit(), rolling back and returning 0 when False, and
+    LiveFeedService recovery callers pass commit_fence_guard=fence_guard.
+
+    Defect caught: Stale generation racing past check and persisting rows into data_quality_issues.
+    """
+    sqlite = SqliteStore(tmp_path / "f1_qguard.db")
+    sqlite.initialize()
+    key = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+    issue = QualityIssueInput(
+        bar_time=_utc_ts(2026, 12, 7, 0, 0),
+        interval_start=_utc_ts(2026, 12, 6, 23, 0),
+        interval_end=_utc_ts(2026, 12, 7, 22, 0),
+        issue_code="unaligned_bar_timestamp",
+        detail="stale generation test issue",
+        raw_payload="{}",
+    )
+    try:
+        # 1) Immediate False -> returns 0, zero rows inserted, clean tx state
+        inserted_false = await sqlite.record_quality_issues(
+            key, [issue], commit_fence_guard=lambda: False
+        )
+        assert inserted_false == 0
+        assert await sqlite.list_quality_issues(key) == []
+        assert sqlite._conn is not None and sqlite._conn.in_transaction is False
+
+        # 2) Flips True -> False between pre-insert check and pre-commit check -> rolled back
+        calls = 0
+
+        def _flip_guard() -> bool:
+            nonlocal calls
+            calls += 1
+            return calls == 1
+
+        inserted_flip = await sqlite.record_quality_issues(
+            key, [issue], commit_fence_guard=_flip_guard
+        )
+        assert inserted_flip == 0
+        assert calls >= 2
+        assert await sqlite.list_quality_issues(key) == []
+        assert sqlite._conn.in_transaction is False
+
+        # 3) True -> inserts 1 row cleanly
+        inserted_ok = await sqlite.record_quality_issues(
+            key, [issue], commit_fence_guard=lambda: True
+        )
+        assert inserted_ok == 1
+        rows = await sqlite.list_quality_issues(key)
+        assert len(rows) == 1
+
+        # 4) LiveFeedService._repair_abandoned_span_via_rest passes commit_fence_guard=fence_guard
+        settings = Settings(data_dir=tmp_path / "f1_qguard_svc" / "data", signalr_enabled=True)
+        coord = _StoragePublicationCoordinator()
+        parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+        span_s = _utc_ts(2026, 12, 8, 23, 0)
+        span_e = _utc_ts(2026, 12, 9, 22, 0)
+        eff_now = _utc_ts(2026, 12, 11, 10, 0)
+        await sqlite.commit_quarantine_rule_a(
+            key, span_s, span_e, quarantined_count=1, repair_reason="quarantine"
+        )
+        hub = _StubHub([CID_MES], live_mode=False)
+
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(settings, client)
+            await auth.login("alice", "key-f1-qguard")
+
+            class _BadBarRest:
+                def __init__(self, svc_ref: list[LiveFeedService]) -> None:
+                    self._svc_ref = svc_ref
+
+                async def retrieve_bars_paginated(self, **_kw: Any) -> PaginatedBarsResult:
+                    return PaginatedBarsResult(
+                        raw_bars=[_wire_bar(span_s + 123, 6000.0, 6010.0, 5990.0, 6005.0, 10.0)],
+                        pages_fetched=1,
+                        truncated=False,
+                        provider_gap=False,
+                        earliest_bar_time=None,
+                        latest_bar_time=None,
+                    )
+
+            svc_ref: list[LiveFeedService] = []
+            svc = LiveFeedService(
+                settings,
+                auth,
+                _BadBarRest(svc_ref),
+                parquet,
+                sqlite,
+                signalr_hub=cast(Any, hub),
+                coordinator=coord,
+                recovery_timeframes=("1d",),
+                scanner_enabled=False,
+                clock=lambda: eff_now,
+            )
+            svc_ref.append(svc)
+            await svc.set_active_contracts([CID_MES], live_mode=False)
+            c_state = svc._contracts[CID_MES]
+            expected_gen = svc._generation
+            expected_cgen = c_state.generation
+
+            orig_commit_q = sqlite.commit_quarantine_rule_a
+
+            async def _bump_gen_on_quarantine(*args: Any, **kwargs: Any) -> int:
+                res = await orig_commit_q(*args, **kwargs)
+                svc._generation += 1
+                return res
+
+            monkeypatch.setattr(sqlite, "commit_quarantine_rule_a", _bump_gen_on_quarantine)
+            repaired = await svc._repair_abandoned_span_via_rest(
+                c_state=c_state,
+                key=key,
+                tf="1d",
+                span_s=span_s,
+                span_e=span_e,
+                eff_now=eff_now,
+                expected_gen=expected_gen,
+                expected_contract_gen=expected_cgen,
+            )
+            assert repaired is False
+            # Only the 1 pre-existing issue row exists; stale repair did not insert a 2nd issue.
+            assert len(await sqlite.list_quality_issues(key)) == 1
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_followup_f1_begin_paired_repair_preserves_complete_subspans(
+    tmp_path: Path,
+) -> None:
+    """Contract: SqliteStore.begin_paired_repair(..., preserve_complete_subspans=True) subtracts
+    verified_complete spans inside BEGIN IMMEDIATE under quality_thread_lock and self._lock,
+    marking CORRUPTED(repair_in_progress) ONLY on remaining non-COMPLETE sub-spans and returning
+    None if the entire span is already COMPLETE.
+
+    Defect caught: Overwriting concurrently COMPLETE sub-spans inside [a, d) with CORRUPTED.
+    """
+    sqlite = SqliteStore(tmp_path / "f1_preserve.db")
+    sqlite.initialize()
+    key = StorageDatasetKey("topstepx", False, CID_MES, "1d")
+    a, b, c, d = 1000, 2000, 3000, 4000
+    try:
+        await sqlite.commit_quarantine_rule_a(
+            key, a, b, quarantined_count=1, repair_reason="quarantine"
+        )
+        await sqlite.record_coverage(key, b, c, status="COMPLETE")
+        await sqlite.commit_quarantine_rule_a(
+            key, c, d, quarantined_count=1, repair_reason="quarantine"
+        )
+
+        fence_seq = await sqlite.begin_paired_repair(
+            key, a, d, preserve_complete_subspans=True
+        )
+        assert fence_seq is not None and fence_seq > 0
+        cov = await sqlite.get_coverage_intervals(key)
+        assert [(r.start_ts, r.end_ts, r.status, r.repair_reason, r.fence_seq) for r in cov] == [
+            (a, b, "CORRUPTED", "repair_in_progress", fence_seq),
+            (b, c, "COMPLETE", "", 0),
+            (c, d, "CORRUPTED", "repair_in_progress", fence_seq),
+        ]
+        assert sqlite._conn is not None and sqlite._conn.in_transaction is False
+
+        # When entire span is COMPLETE, begin_paired_repair(..., preserve_complete_subspans=True)
+        # rolls back and returns None without modifying COMPLETE coverage.
+        key_full = StorageDatasetKey("topstepx", False, CID_MNQ, "1d")
+        await sqlite.record_coverage(key_full, a, d, status="COMPLETE")
+        full_fence = await sqlite.begin_paired_repair(
+            key_full, a, d, preserve_complete_subspans=True
+        )
+        assert full_fence is None
+        cov_full = await sqlite.get_coverage_intervals(key_full)
+        assert [(r.start_ts, r.end_ts, r.status) for r in cov_full] == [
+            (a, d, "COMPLETE")
+        ]
+        assert sqlite._conn.in_transaction is False
     finally:
         sqlite.close()

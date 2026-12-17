@@ -33,6 +33,7 @@ from app.engine.session_calendar import (
     is_bar_closed,
     latest_closed_bucket_end_utc,
     normalize_timeframe,
+    pad_open_1d_rest_end_ts,
     resolve_resample_source,
     session_trading_date,
 )
@@ -550,12 +551,19 @@ class HistoryBackfillService:
                         )
                     )
                     self._sqlite.register_active_repair_fence(fence_seq)
+                    req_end = pad_open_1d_rest_end_ts(
+                        source_tf,
+                        r_start,
+                        r_end,
+                        eff_now,
+                        root_symbol=eff_root,
+                    )
                     page_res = await self._rest.retrieve_bars_paginated(
                         contract_id=contract_id,
                         live=bool(live),
                         timeframe=source_tf,
                         start_ts=r_start,
-                        end_ts=r_end,
+                        end_ts=req_end,
                         include_partial_bar=bool(include_partial and r_end == fetch_end),
                         root_symbol=eff_root,
                     )
@@ -567,12 +575,13 @@ class HistoryBackfillService:
                         eff_now=eff_now,
                         eff_root=eff_root,
                         interval_start=r_start,
-                        interval_end=r_end,
+                        interval_end=req_end,
                         provider=source_key.provider,
                         live_mode=source_key.live_mode,
                         redaction_secrets=redaction_scope.secrets(),
                         stop_event=stop_event,
                     )
+                    valid_bars = [b for b in valid_bars if fence_start <= b.time < r_end]
 
                     _check_backfill_stop(stop_event)
                     q_count = len(issues)

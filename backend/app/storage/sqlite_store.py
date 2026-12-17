@@ -3981,6 +3981,92 @@ class SqliteStore:
                     await res
         return fence_seq
 
+    def _write_paired_repair_spans_locked(
+        self,
+        conn: sqlite3.Connection,
+        key_params: tuple[str, int, str, str],
+        valid_spans: Sequence[tuple[int, int]],
+        *,
+        fence_seq: int,
+        repair_reason: str,
+        now_ts: int,
+    ) -> None:
+        if not valid_spans:
+            return
+        rows = conn.execute(
+            """
+            SELECT id, start_ts, end_ts, status, quarantined_count, truncated,
+                   provider_gap, fence_seq, repair_reason
+            FROM coverage_intervals
+            WHERE provider = ? AND live_mode = ?
+              AND contract_id = ? AND timeframe = ?
+            ORDER BY start_ts ASC, id ASC
+            """,
+            key_params,
+        ).fetchall()
+
+        complete_rows_with_id: list[tuple[int, int, int, int, str]] = []
+        non_complete_rows: list[sqlite3.Row] = []
+        for row in rows:
+            r_s = int(row["start_ts"])
+            r_e = int(row["end_ts"])
+            if row["status"] == "COMPLETE":
+                complete_rows_with_id.append(
+                    (
+                        int(row["id"]),
+                        r_s,
+                        r_e,
+                        int(row["fence_seq"]),
+                        str(row["repair_reason"] or ""),
+                    )
+                )
+            else:
+                non_complete_rows.append(row)
+
+        self._trim_non_complete_rows_locked(
+            conn, key_params, non_complete_rows, valid_spans, now_ts
+        )
+        if complete_rows_with_id:
+            self._apply_complete_mutations_locked(
+                conn,
+                key_params,
+                complete_rows_with_id,
+                now_ts,
+                cut_spans=valid_spans,
+            )
+
+        conn.executemany(
+            """
+            INSERT INTO coverage_intervals (
+                provider, live_mode, contract_id, timeframe,
+                start_ts, end_ts, status, quarantined_count,
+                truncated, provider_gap, updated_at_utc,
+                fence_seq, repair_reason
+            ) VALUES (?, ?, ?, ?, ?, ?, 'CORRUPTED', 0, 0, 0, ?, ?, ?)
+            """,
+            [
+                (*key_params, p_s, p_e, now_ts, int(fence_seq), repair_reason)
+                for p_s, p_e in valid_spans
+            ],
+        )
+        log_status = (
+            "REPAIR_IN_PROGRESS"
+            if repair_reason == "repair_in_progress"
+            else "CORRUPTED"
+        )
+        conn.executemany(
+            """
+            INSERT INTO coverage_fence_log (
+                provider, live_mode, contract_id, timeframe,
+                start_ts, end_ts, fence_seq, status, created_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (*key_params, p_s, p_e, int(fence_seq), log_status, now_ts)
+                for p_s, p_e in valid_spans
+            ],
+        )
+
     def _begin_paired_repair_sync(
         self,
         key: StorageDatasetKey,
@@ -3991,105 +4077,149 @@ class SqliteStore:
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
         require_1m_full_cover: bool = True,
         forbid_source_complete_key: StorageDatasetKey | None = None,
+        preserve_complete_subspans: bool = False,
     ) -> int | None:
         quality_thread_lock = (
             self._coordinator.get_quality_thread_lock(key)
             if self._coordinator is not None
             else contextlib.nullcontext()
         )
-        with quality_thread_lock, self._lock:
-            if (
-                require_existing_corrupted
-                or require_1m_verified_ancient is not None
-                or forbid_source_complete_key is not None
-            ):
-                conn = self._ensure_conn_locked()
-                started_tx = False
-                try:
-                    if not conn.in_transaction:
-                        conn.execute("BEGIN IMMEDIATE")
-                        started_tx = True
-                    if require_existing_corrupted:
-                        if start_ts >= end_ts:
-                            if started_tx and conn.in_transaction:
-                                conn.rollback()
-                            return None
-                        overlap_rows = conn.execute(
-                            """
-                            SELECT status
-                            FROM coverage_intervals
-                            WHERE provider = ? AND live_mode = ?
-                              AND contract_id = ? AND timeframe = ?
-                              AND start_ts < ? AND end_ts > ?
-                            """,
-                            (*self._key_params(key), end_ts, start_ts),
-                        ).fetchall()
-                        has_corrupted = any(
-                            str(r["status"]) == "CORRUPTED" for r in overlap_rows
-                        )
-                        has_truncated = any(
-                            str(r["status"]) == "TRUNCATED" for r in overlap_rows
-                        )
-                        verified_complete = self._get_verified_complete_spans_locked(
-                            conn, key
-                        )
-                        already_complete = not _subtract_intervals_many(
-                            [(start_ts, end_ts)], verified_complete
-                        )
-                        if not has_corrupted or has_truncated or already_complete:
-                            if started_tx and conn.in_transaction:
-                                conn.rollback()
-                            return None
-                    if forbid_source_complete_key is not None and start_ts < end_ts:
-                        forbid_verified = self._get_verified_complete_spans_locked(
-                            conn, forbid_source_complete_key
-                        )
-                        if not _subtract_intervals_many(
-                            [(start_ts, end_ts)], forbid_verified
-                        ):
-                            if started_tx and conn.in_transaction:
-                                conn.rollback()
-                            return None
-                    if require_1m_verified_ancient is not None and start_ts < end_ts:
-                        key_1m, recent_cutoff = require_1m_verified_ancient
-                        if not self._verify_1m_ancient_for_span_locked(
-                            conn,
-                            key_1m,
-                            start_ts,
-                            end_ts,
-                            recent_cutoff=recent_cutoff,
-                            require_pgap=True,
-                            require_full_cover=require_1m_full_cover,
-                        ):
-                            if started_tx and conn.in_transaction:
-                                conn.rollback()
-                            return None
-                    fence_seq = self._allocate_fence_seq()
-                    self._record_coverage_sync(
+        has_guard = (
+            require_existing_corrupted
+            or require_1m_verified_ancient is not None
+            or forbid_source_complete_key is not None
+            or preserve_complete_subspans
+        )
+        if not has_guard:
+            with quality_thread_lock, self._lock:
+                fence_seq = self._allocate_fence_seq()
+                self._record_coverage_sync(
+                    key,
+                    start_ts,
+                    end_ts,
+                    status="CORRUPTED",
+                    quarantined_count=0,
+                    fence_seq=fence_seq,
+                    repair_reason="repair_in_progress",
+                )
+                return fence_seq
+
+        if not require_existing_corrupted and start_ts > end_ts:
+            raise ValueError(f"start_ts ({start_ts}) must be <= end_ts ({end_ts})")
+        now_ts = self._now_utc()
+        key_params = self._key_params(key)
+        with quality_thread_lock:
+            coord = self._coordinator
+            commit_ok = False
+            if coord is not None:
+                coord.begin_write(key, min_ts=start_ts)
+            try:
+                with self._lock:
+                    conn = self._ensure_conn_locked()
+                    started_tx = False
+                    try:
+                        if not conn.in_transaction:
+                            conn.execute("BEGIN IMMEDIATE")
+                            started_tx = True
+                        verified_complete: list[tuple[int, int]] | None = None
+                        if require_existing_corrupted:
+                            if start_ts >= end_ts:
+                                if started_tx and conn.in_transaction:
+                                    conn.rollback()
+                                return None
+                            overlap_rows = conn.execute(
+                                """
+                                SELECT status
+                                FROM coverage_intervals
+                                WHERE provider = ? AND live_mode = ?
+                                  AND contract_id = ? AND timeframe = ?
+                                  AND start_ts < ? AND end_ts > ?
+                                """,
+                                (*key_params, end_ts, start_ts),
+                            ).fetchall()
+                            has_corrupted = any(
+                                str(r["status"]) == "CORRUPTED" for r in overlap_rows
+                            )
+                            has_truncated = any(
+                                str(r["status"]) == "TRUNCATED" for r in overlap_rows
+                            )
+                            verified_complete = self._get_verified_complete_spans_locked(
+                                conn, key
+                            )
+                            already_complete = not _subtract_intervals_many(
+                                [(start_ts, end_ts)], verified_complete
+                            )
+                            if not has_corrupted or has_truncated or already_complete:
+                                if started_tx and conn.in_transaction:
+                                    conn.rollback()
+                                return None
+                        if forbid_source_complete_key is not None and start_ts < end_ts:
+                            forbid_verified = self._get_verified_complete_spans_locked(
+                                conn, forbid_source_complete_key
+                            )
+                            if not _subtract_intervals_many(
+                                [(start_ts, end_ts)], forbid_verified
+                            ):
+                                if started_tx and conn.in_transaction:
+                                    conn.rollback()
+                                return None
+                        if require_1m_verified_ancient is not None and start_ts < end_ts:
+                            key_1m, recent_cutoff = require_1m_verified_ancient
+                            if not self._verify_1m_ancient_for_span_locked(
+                                conn,
+                                key_1m,
+                                start_ts,
+                                end_ts,
+                                recent_cutoff=recent_cutoff,
+                                require_pgap=True,
+                                require_full_cover=require_1m_full_cover,
+                            ):
+                                if started_tx and conn.in_transaction:
+                                    conn.rollback()
+                                return None
+
+                        if preserve_complete_subspans and start_ts < end_ts:
+                            eff_verified = (
+                                verified_complete
+                                if verified_complete is not None
+                                else self._get_verified_complete_spans_locked(conn, key)
+                            )
+                            repair_spans = _coalesce_intervals(
+                                _subtract_intervals_many([(start_ts, end_ts)], eff_verified)
+                            )
+                            if not repair_spans:
+                                if started_tx and conn.in_transaction:
+                                    conn.rollback()
+                                return None
+                        else:
+                            repair_spans = [(start_ts, end_ts)] if start_ts < end_ts else []
+
+                        fence_seq = self._allocate_fence_seq()
+                        if repair_spans:
+                            self._write_paired_repair_spans_locked(
+                                conn,
+                                key_params,
+                                repair_spans,
+                                fence_seq=fence_seq,
+                                repair_reason="repair_in_progress",
+                                now_ts=now_ts,
+                            )
+                        if started_tx and conn.in_transaction:
+                            conn.commit()
+                        commit_ok = True
+                        return fence_seq
+                    except BaseException:
+                        if started_tx and conn.in_transaction:
+                            conn.rollback()
+                        raise
+            finally:
+                if coord is not None:
+                    coord.end_write(
                         key,
-                        start_ts,
-                        end_ts,
-                        status="CORRUPTED",
-                        quarantined_count=0,
-                        fence_seq=fence_seq,
-                        repair_reason="repair_in_progress",
+                        committed=commit_ok,
+                        min_ts=start_ts,
+                        is_quality_mutation=True,
                     )
-                    return fence_seq
-                except BaseException:
-                    if started_tx and conn.in_transaction:
-                        conn.rollback()
-                    raise
-            fence_seq = self._allocate_fence_seq()
-            self._record_coverage_sync(
-                key,
-                start_ts,
-                end_ts,
-                status="CORRUPTED",
-                quarantined_count=0,
-                fence_seq=fence_seq,
-                repair_reason="repair_in_progress",
-            )
-            return fence_seq
 
     @overload
     async def begin_paired_repair(
@@ -4110,6 +4240,7 @@ class SqliteStore:
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = ...,
         require_1m_full_cover: bool = ...,
         forbid_source_complete_key: StorageDatasetKey | None = ...,
+        preserve_complete_subspans: bool = ...,
     ) -> int | None: ...
 
     async def begin_paired_repair(
@@ -4122,6 +4253,7 @@ class SqliteStore:
         require_1m_verified_ancient: tuple[StorageDatasetKey, int] | None = None,
         require_1m_full_cover: bool = True,
         forbid_source_complete_key: StorageDatasetKey | None = None,
+        preserve_complete_subspans: bool = False,
     ) -> int | None:
         """Rule B Step 0: Record durable CORRUPTED(repair_in_progress) under quality thread lock."""
         return await run_in_arbiter(
@@ -4133,6 +4265,7 @@ class SqliteStore:
             require_1m_verified_ancient=require_1m_verified_ancient,
             require_1m_full_cover=require_1m_full_cover,
             forbid_source_complete_key=forbid_source_complete_key,
+            preserve_complete_subspans=preserve_complete_subspans,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
         )
@@ -4185,78 +4318,13 @@ class SqliteStore:
                                 f"Commit fence guard rejected paired repair begin for {key}"
                             )
                         fence_seq = self._allocate_fence_seq()
-                        rows = conn.execute(
-                            """
-                            SELECT id, start_ts, end_ts, status, quarantined_count, truncated,
-                                   provider_gap, fence_seq, repair_reason
-                            FROM coverage_intervals
-                            WHERE provider = ? AND live_mode = ?
-                              AND contract_id = ? AND timeframe = ?
-                            ORDER BY start_ts ASC, id ASC
-                            """,
+                        self._write_paired_repair_spans_locked(
+                            conn,
                             key_params,
-                        ).fetchall()
-
-                        complete_rows_with_id: list[tuple[int, int, int, int, str]] = []
-                        non_complete_rows: list[sqlite3.Row] = []
-                        for row in rows:
-                            r_s = int(row["start_ts"])
-                            r_e = int(row["end_ts"])
-                            if row["status"] == "COMPLETE":
-                                complete_rows_with_id.append(
-                                    (
-                                        int(row["id"]),
-                                        r_s,
-                                        r_e,
-                                        int(row["fence_seq"]),
-                                        str(row["repair_reason"] or ""),
-                                    )
-                                )
-                            else:
-                                non_complete_rows.append(row)
-
-                        self._trim_non_complete_rows_locked(
-                            conn, key_params, non_complete_rows, valid_spans, now_ts
-                        )
-                        if complete_rows_with_id:
-                            self._apply_complete_mutations_locked(
-                                conn,
-                                key_params,
-                                complete_rows_with_id,
-                                now_ts,
-                                cut_spans=valid_spans,
-                            )
-
-                        conn.executemany(
-                            """
-                            INSERT INTO coverage_intervals (
-                                provider, live_mode, contract_id, timeframe,
-                                start_ts, end_ts, status, quarantined_count,
-                                truncated, provider_gap, updated_at_utc,
-                                fence_seq, repair_reason
-                            ) VALUES (?, ?, ?, ?, ?, ?, 'CORRUPTED', 0, 0, 0, ?, ?, ?)
-                            """,
-                            [
-                                (*key_params, p_s, p_e, now_ts, int(fence_seq), repair_reason)
-                                for p_s, p_e in valid_spans
-                            ],
-                        )
-                        log_status = (
-                            "REPAIR_IN_PROGRESS"
-                            if repair_reason == "repair_in_progress"
-                            else "CORRUPTED"
-                        )
-                        conn.executemany(
-                            """
-                            INSERT INTO coverage_fence_log (
-                                provider, live_mode, contract_id, timeframe,
-                                start_ts, end_ts, fence_seq, status, created_at_utc
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            [
-                                (*key_params, p_s, p_e, int(fence_seq), log_status, now_ts)
-                                for p_s, p_e in valid_spans
-                            ],
+                            valid_spans,
+                            fence_seq=fence_seq,
+                            repair_reason=repair_reason,
+                            now_ts=now_ts,
                         )
 
                         if commit_fence_guard is not None and not commit_fence_guard():
@@ -5163,6 +5231,7 @@ class SqliteStore:
         issues: Sequence[QualityIssueInput],
         *,
         deduplicate: bool = False,
+        commit_fence_guard: Callable[[], bool] | None = None,
     ) -> int:
         if not issues:
             return 0
@@ -5171,46 +5240,64 @@ class SqliteStore:
         inserted = 0
         with self._lock:
             conn = self._ensure_conn_locked()
-            rows_to_insert: list[tuple[Any, ...]] = []
-            for issue in issues:
-                safe_bar_time = _clamp_sqlite_int64(issue.bar_time)
-                if deduplicate:
-                    existing = conn.execute(
-                        """
-                        SELECT 1 FROM data_quality_issues
-                        WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-                          AND bar_time IS ? AND issue_code = ?
-                        LIMIT 1
-                        """,
-                        (*key_params, safe_bar_time, issue.issue_code),
-                    ).fetchone()
-                    if existing is not None:
-                        continue
-                rows_to_insert.append(
-                    (
-                        *key_params,
-                        safe_bar_time,
-                        _clamp_sqlite_int64(issue.interval_start),
-                        _clamp_sqlite_int64(issue.interval_end),
-                        issue.issue_code,
-                        issue.detail,
-                        issue.raw_payload[:_MAX_RAW_PAYLOAD_CHARS],
-                        now_ts,
+            try:
+                if commit_fence_guard is not None and not commit_fence_guard():
+                    if conn.in_transaction:
+                        conn.rollback()
+                    return 0
+                rows_to_insert: list[tuple[Any, ...]] = []
+                for issue in issues:
+                    safe_bar_time = _clamp_sqlite_int64(issue.bar_time)
+                    if deduplicate:
+                        existing = conn.execute(
+                            """
+                            SELECT 1 FROM data_quality_issues
+                            WHERE provider = ? AND live_mode = ?
+                              AND contract_id = ? AND timeframe = ?
+                              AND bar_time IS ? AND issue_code = ?
+                            LIMIT 1
+                            """,
+                            (*key_params, safe_bar_time, issue.issue_code),
+                        ).fetchone()
+                        if existing is not None:
+                            continue
+                    rows_to_insert.append(
+                        (
+                            *key_params,
+                            safe_bar_time,
+                            _clamp_sqlite_int64(issue.interval_start),
+                            _clamp_sqlite_int64(issue.interval_end),
+                            issue.issue_code,
+                            issue.detail,
+                            issue.raw_payload[:_MAX_RAW_PAYLOAD_CHARS],
+                            now_ts,
+                        )
                     )
-                )
-            if rows_to_insert:
-                conn.executemany(
-                    """
-                    INSERT INTO data_quality_issues (
-                        provider, live_mode, contract_id, timeframe,
-                        bar_time, interval_start, interval_end,
-                        issue_code, detail, raw_payload, created_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    rows_to_insert,
-                )
-                conn.commit()
-                inserted = len(rows_to_insert)
+                if rows_to_insert:
+                    if commit_fence_guard is not None and not commit_fence_guard():
+                        if conn.in_transaction:
+                            conn.rollback()
+                        return 0
+                    conn.executemany(
+                        """
+                        INSERT INTO data_quality_issues (
+                            provider, live_mode, contract_id, timeframe,
+                            bar_time, interval_start, interval_end,
+                            issue_code, detail, raw_payload, created_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        rows_to_insert,
+                    )
+                    if commit_fence_guard is not None and not commit_fence_guard():
+                        if conn.in_transaction:
+                            conn.rollback()
+                        return 0
+                    conn.commit()
+                    inserted = len(rows_to_insert)
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
         return inserted
 
     async def record_quality_issues(
@@ -5219,6 +5306,7 @@ class SqliteStore:
         issues: Sequence[QualityIssueInput],
         *,
         deduplicate: bool = False,
+        commit_fence_guard: Callable[[], bool] | None = None,
     ) -> int:
         """Persist quarantined OHLCV validation issues for auditability."""
         return await run_in_arbiter(
@@ -5226,6 +5314,7 @@ class SqliteStore:
             key,
             issues,
             deduplicate=deduplicate,
+            commit_fence_guard=commit_fence_guard,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
         )

@@ -425,6 +425,20 @@ def has_open_session_in_range(
     return False
 
 
+def pad_open_1d_rest_end_ts(
+    tf: str,
+    span_s: int,
+    span_e: int,
+    eff_now: int,
+    *,
+    root_symbol: str | None = None,
+) -> int:
+    """Pad 1d REST end_ts by +4h (clamped to eff_now) when [span_s, span_e) has an open session."""
+    if tf == "1d" and has_open_session_in_range(span_s, span_e, root_symbol=root_symbol):
+        return max(span_e, min(eff_now, span_e + 4 * 3600))
+    return span_e
+
+
 def bucket_open_utc(ts: int, timeframe: str) -> int:
     """Compute canonical CME Globex bar-open timestamp (UTC seconds) for ts."""
     tf = normalize_timeframe(timeframe)

@@ -51,6 +51,7 @@ from app.engine.session_calendar import (
     is_bar_closed,
     latest_closed_bucket_end_utc,
     normalize_timeframe,
+    pad_open_1d_rest_end_ts,
     resolve_resample_source,
     session_trading_date,
     timeframe_seconds,
@@ -5916,6 +5917,28 @@ class LiveFeedService:
 
         return _guard
 
+    def _make_generation_fence_guard(
+        self,
+        *,
+        expected_gen: int | None,
+        c_state: ContractFeedRuntime | None = None,
+        expected_contract_gen: int | None = None,
+    ) -> Callable[[], bool]:
+        def _guard() -> bool:
+            if expected_gen is not None and self._generation != expected_gen:
+                return False
+            if c_state is not None:
+                if c_state.write_owner_mode == "DRAINING_OLD":
+                    return False
+                if (
+                    expected_contract_gen is not None
+                    and c_state.generation != expected_contract_gen
+                ):
+                    return False
+            return True
+
+        return _guard
+
     async def _restore_persisted_gap_buckets(
         self,
         c_state: ContractFeedRuntime,
@@ -6569,6 +6592,15 @@ class LiveFeedService:
                 )
                 self._sqlite.register_active_repair_fence(repair_fence_seq)
             failed_sub_spans: list[tuple[int, int]] = []
+            req_end = pad_open_1d_rest_end_ts(
+                tf,
+                backfill_start,
+                backfill_end,
+                eff_now,
+                root_symbol=c_state.root_symbol,
+            )
+            sub_valid_bars: list[OHLCVBar] | None = None
+            sub_issues_all: list[QualityIssueInput] | None = None
             try:
                 page_res = await asyncio.wait_for(
                     self._rest.retrieve_bars_paginated(
@@ -6576,7 +6608,7 @@ class LiveFeedService:
                         live=c_state.live_mode,
                         timeframe=tf,
                         start_ts=backfill_start,
-                        end_ts=backfill_end,
+                        end_ts=req_end,
                         include_partial_bar=False,
                         root_symbol=c_state.root_symbol,
                     ),
@@ -6605,7 +6637,8 @@ class LiveFeedService:
                 sorted_cuts = sorted(cut_points)
                 if len(sorted_cuts) < 3:
                     raise
-                sub_raw_bars: list[Any] = []
+                sub_valid_bars = []
+                sub_issues_all = []
                 sub_ok = False
                 sub_truncated = False
                 sub_provider_gap = False
@@ -6613,8 +6646,15 @@ class LiveFeedService:
                     sub_s, sub_e = sorted_cuts[idx_c], sorted_cuts[idx_c + 1]
                     if sub_e <= sub_s:
                         continue
-                    sub_req_end = (
+                    sub_base_end = (
                         backfill_end if sub_e == closed_end and backfill_end > sub_e else sub_e
+                    )
+                    sub_req_end = pad_open_1d_rest_end_ts(
+                        tf,
+                        sub_s,
+                        sub_base_end,
+                        eff_now,
+                        root_symbol=c_state.root_symbol,
                     )
                     try:
                         sub_res = await asyncio.wait_for(
@@ -6638,7 +6678,20 @@ class LiveFeedService:
                         failed_sub_spans.append((sub_s, sub_e))
                         continue
                     sub_ok = True
-                    sub_raw_bars.extend(sub_res.raw_bars)
+                    sub_valid, sub_issues = self._validate_rest_bars(
+                        sub_res.raw_bars,
+                        key=key,
+                        tf=tf,
+                        eff_now=eff_now,
+                        eff_root=c_state.root_symbol,
+                        interval_start=sub_s,
+                        interval_end=sub_req_end,
+                    )
+                    sub_window_start = bucket_open_utc(sub_s, tf)
+                    sub_valid_bars.extend(
+                        b for b in sub_valid if sub_window_start <= b.time < sub_base_end
+                    )
+                    sub_issues_all.extend(sub_issues)
                     if sub_res.truncated:
                         sub_truncated = True
                     if sub_res.provider_gap:
@@ -6649,22 +6702,29 @@ class LiveFeedService:
                     "_MergedRestPage",
                     (),
                     {
-                        "raw_bars": sub_raw_bars,
+                        "raw_bars": [],
                         "truncated": sub_truncated,
                         "provider_gap": sub_provider_gap,
                     },
                 )()
             self._ensure_generation(expected_gen)
 
-            valid_bars, issues = self._validate_rest_bars(
-                page_res.raw_bars,
-                key=key,
-                tf=tf,
-                eff_now=eff_now,
-                eff_root=c_state.root_symbol,
-                interval_start=backfill_start,
-                interval_end=backfill_end,
-            )
+            if sub_valid_bars is not None and sub_issues_all is not None:
+                valid_bars, issues = sub_valid_bars, sub_issues_all
+            else:
+                valid_bars, issues = self._validate_rest_bars(
+                    page_res.raw_bars,
+                    key=key,
+                    tf=tf,
+                    eff_now=eff_now,
+                    eff_root=c_state.root_symbol,
+                    interval_start=backfill_start,
+                    interval_end=req_end,
+                )
+                valid_window_start = bucket_open_utc(backfill_start, tf)
+                valid_bars = [
+                    b for b in valid_bars if valid_window_start <= b.time < backfill_end
+                ]
             had_gap = False
             gap_from_rest_issues = False
             superseded_by_newer_fence = False
@@ -7214,7 +7274,15 @@ class LiveFeedService:
                 finally:
                     _release_single_tf_active_repair()
                 if q_fence_seq > 0:
-                    await self._sqlite.record_quality_issues(key, issues)
+                    await self._sqlite.record_quality_issues(
+                        key,
+                        issues,
+                        commit_fence_guard=self._make_generation_fence_guard(
+                            expected_gen=expected_gen,
+                            c_state=c_state,
+                            expected_contract_gen=expected_contract_gen,
+                        ),
+                    )
                 else:
                     superseded_by_newer_fence = True
             elif repair_fence_seq is not None:
@@ -7550,7 +7618,15 @@ class LiveFeedService:
                     c_state.last_error = safe_detail
                     self._last_error = safe_detail
                 _ensure_htf_gen()
-                await self._sqlite.record_quality_issues(key_htf, htf_issues)
+                await self._sqlite.record_quality_issues(
+                    key_htf,
+                    htf_issues,
+                    commit_fence_guard=self._make_generation_fence_guard(
+                        expected_gen=expected_gen,
+                        c_state=c_state,
+                        expected_contract_gen=expected_contract_gen,
+                    ),
+                )
                 _ensure_htf_gen()
 
             closed_htf = [evt.bar for evt in recon_htf.closed_bars]
@@ -7858,6 +7934,11 @@ class LiveFeedService:
                                                     raw_payload=safe_detail[:2048],
                                                 )
                                             ],
+                                            commit_fence_guard=self._make_generation_fence_guard(
+                                                expected_gen=expected_gen,
+                                                c_state=c_state,
+                                                expected_contract_gen=expected_contract_gen,
+                                            ),
                                         )
                                         _ensure_htf_gen()
                                         await self._record_coverage_locked(
@@ -7912,6 +7993,7 @@ class LiveFeedService:
                                                     recent_cutoff_1m,
                                                 ),
                                                 require_1m_full_cover=False,
+                                                preserve_complete_subspans=True,
                                             )
                                         )
                                         self._sqlite.register_active_repair_fence(htf_fence)
@@ -8000,6 +8082,7 @@ class LiveFeedService:
                                             forbid_source_complete_key=(
                                                 key_15m if is_15m_aligned else None
                                             ),
+                                            preserve_complete_subspans=True,
                                         )
                                     )
                                     self._sqlite.register_active_repair_fence(htf_fence_b)
@@ -8780,7 +8863,9 @@ class LiveFeedService:
                     if not fence_guard():
                         raise _StaleGenerationAbort
                     if q_seq > 0:
-                        await self._sqlite.record_quality_issues(key_15m, issues)
+                        await self._sqlite.record_quality_issues(
+                            key_15m, issues, commit_fence_guard=fence_guard
+                        )
                     continue
 
                 present_15m_times = {b.time for b in valid_bars if b.is_closed}
@@ -9603,7 +9688,11 @@ class LiveFeedService:
         try:
             repair_fence = await self._await_shielded(
                 self._sqlite.begin_paired_repair(
-                    key, span_s, span_e, require_existing_corrupted=True
+                    key,
+                    span_s,
+                    span_e,
+                    require_existing_corrupted=True,
+                    preserve_complete_subspans=True,
                 )
             )
             self._sqlite.register_active_repair_fence(repair_fence)
@@ -9613,13 +9702,12 @@ class LiveFeedService:
             if repair_fence is None:
                 _release_once()
                 return False
-            fetch_end = (
-                max(span_e, min(eff_now, span_e + 4 * 3600))
-                if tf == "1d"
-                and has_open_session_in_range(
-                    span_s, span_e, root_symbol=c_state.root_symbol
-                )
-                else span_e
+            fetch_end = pad_open_1d_rest_end_ts(
+                tf,
+                span_s,
+                span_e,
+                eff_now,
+                root_symbol=c_state.root_symbol,
             )
             page_res = await asyncio.wait_for(
                 self._rest.retrieve_bars_paginated(
@@ -9720,7 +9808,9 @@ class LiveFeedService:
                 )
                 _release_once()
                 if q_seq > 0:
-                    await self._sqlite.record_quality_issues(key, issues)
+                    await self._sqlite.record_quality_issues(
+                        key, issues, commit_fence_guard=fence_guard
+                    )
                 return False
 
             if page_res.truncated:
@@ -10030,7 +10120,11 @@ class LiveFeedService:
         try:
             repair_fence = await self._await_shielded(
                 self._sqlite.begin_paired_repair(
-                    key, span_s, span_e, require_existing_corrupted=True
+                    key,
+                    span_s,
+                    span_e,
+                    require_existing_corrupted=True,
+                    preserve_complete_subspans=True,
                 )
             )
             self._sqlite.register_active_repair_fence(repair_fence)
