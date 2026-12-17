@@ -408,11 +408,12 @@ describe("TopToolbar per-contract feed recovery tooltip", () => {
     expect(feedLabel.getAttribute("title")).toBe("MES: LIVE\nMNQ: RECOVERING (gaps: 2)");
   });
 
-  it("includes pause reason alongside per-contract lines when feed is paused", () => {
+  it("preserves exact pause reason tooltip when feed is paused even with contract snapshots", () => {
     /**
      * Contract: When hub_paused is true with pause_reason="rate_limited" and contract snapshots,
-     * feed-status-label title includes both the pause reason header and per-contract lines.
-     * Defect caught: Pause reason dropped or overwritten by per-contract recovery lines.
+     * feed-status-label title preserves the exact pause reason string ("rate_limited") for
+     * backward compatibility with existing paused-feed diagnostics.
+     * Defect caught: Appending per-contract lines onto the paused tooltip and breaking exact pause_reason equality.
      */
     render(
       <TopToolbar
@@ -447,9 +448,7 @@ describe("TopToolbar per-contract feed recovery tooltip", () => {
 
     const feedLabel = screen.getByTestId("feed-status-label");
     expect(feedLabel.textContent).toBe("Feed: PAUSED");
-    expect(feedLabel.getAttribute("title")).toBe(
-      "rate_limited\nMES: LIVE\nMNQ: RECOVERING (gaps: 2)",
-    );
+    expect(feedLabel.getAttribute("title")).toBe("rate_limited");
   });
 
   it("omits title attribute when not paused and contracts are absent or empty", () => {

@@ -40,11 +40,11 @@ function formatFeedStatusTooltip(
   isFeedPaused: boolean,
   pauseReason: string | null,
 ): string | undefined {
-  const lines: string[] = [];
   if (isFeedPaused) {
-    lines.push(pauseReason ?? "Feed paused");
+    return pauseReason ?? "Feed paused";
   }
 
+  const lines: string[] = [];
   const contracts = Object.values(statusData?.contracts ?? {}).sort((a, b) => {
     const labelA = (a.root_symbol ?? a.contract_id).toUpperCase();
     const labelB = (b.root_symbol ?? b.contract_id).toUpperCase();
