@@ -1785,28 +1785,15 @@ class ChartContextService:
             }
         return bars, quality
 
-    async def _compute_quality_metadata(
-        self,
+    @staticmethod
+    def _collect_overlapping_coverage(
+        intervals: Sequence[CoverageInterval],
+        pending_fences: Sequence[Any],
         *,
-        key: StorageDatasetKey,
         start_ts: int | None,
         end_ts: int | None,
-        half_open: bool = False,
-        include_next_corrupted_start: bool = False,
-    ) -> dict[str, Any]:
-        if self._sqlite_store is None:
-            result: dict[str, Any] = {
-                "is_complete": False,
-                "truncated": False,
-                "provider_gap": False,
-                "quarantined_count": 0,
-                "has_corrupted_coverage": False,
-            }
-            if include_next_corrupted_start:
-                result["next_corrupted_start_ts"] = None
-            return result
-        intervals: list[CoverageInterval] = await self._sqlite_store.get_coverage_intervals(key)
-        pending_fences = await self._sqlite_store.get_startup_pending_fences(key=key)
+        half_open: bool,
+    ) -> tuple[list[CoverageInterval], list[Any]]:
         if start_ts is not None and end_ts is not None:
             if half_open:
                 overlapping = [
@@ -1828,9 +1815,50 @@ class ChartContextService:
                     if pf.reason in ("unknown_floor", "unreadable_journal")
                     or (pf.start_ts <= end_ts and pf.end_ts >= start_ts)
                 ]
-        else:
-            overlapping = intervals
-            overlapping_fences = pending_fences
+            return overlapping, overlapping_fences
+        return list(intervals), list(pending_fences)
+
+    @staticmethod
+    def _intervals_have_corruption(
+        overlapping: Sequence[CoverageInterval],
+        overlapping_fences: Sequence[Any],
+    ) -> bool:
+        return bool(overlapping_fences) or any(
+            iv.status == "CORRUPTED" or iv.quarantined_count > 0 for iv in overlapping
+        )
+
+    async def _compute_quality_metadata(
+        self,
+        *,
+        key: StorageDatasetKey,
+        start_ts: int | None,
+        end_ts: int | None,
+        half_open: bool = False,
+        include_next_corrupted_start: bool = False,
+        closed_end_ts: int | None = None,
+    ) -> dict[str, Any]:
+        if self._sqlite_store is None:
+            result: dict[str, Any] = {
+                "is_complete": False,
+                "truncated": False,
+                "provider_gap": False,
+                "quarantined_count": 0,
+                "has_corrupted_coverage": False,
+            }
+            if include_next_corrupted_start:
+                result["next_corrupted_start_ts"] = None
+            if closed_end_ts is not None:
+                result["closed_has_corrupted"] = False
+            return result
+        intervals: list[CoverageInterval] = await self._sqlite_store.get_coverage_intervals(key)
+        pending_fences = await self._sqlite_store.get_startup_pending_fences(key=key)
+        overlapping, overlapping_fences = self._collect_overlapping_coverage(
+            intervals,
+            pending_fences,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            half_open=half_open,
+        )
         next_corrupted_start_ts: int | None = None
         if include_next_corrupted_start and end_ts is not None:
             future_starts = [
@@ -1851,9 +1879,20 @@ class ChartContextService:
         truncated = any(iv.truncated for iv in overlapping)
         provider_gap = any(iv.provider_gap for iv in overlapping)
         quarantined_count = sum(iv.quarantined_count for iv in overlapping)
-        has_corrupted = bool(overlapping_fences) or any(
-            iv.status == "CORRUPTED" or iv.quarantined_count > 0 for iv in overlapping
-        )
+        has_corrupted = self._intervals_have_corruption(overlapping, overlapping_fences)
+        closed_has_corrupted: bool | None = None
+        if closed_end_ts is not None:
+            if end_ts is None or closed_end_ts < end_ts:
+                closed_ov, closed_fences = self._collect_overlapping_coverage(
+                    intervals,
+                    pending_fences,
+                    start_ts=start_ts,
+                    end_ts=closed_end_ts,
+                    half_open=half_open,
+                )
+                closed_has_corrupted = self._intervals_have_corruption(closed_ov, closed_fences)
+            else:
+                closed_has_corrupted = has_corrupted
         all_clean = (
             not overlapping_fences
             and bool(overlapping)
@@ -1887,6 +1926,8 @@ class ChartContextService:
         }
         if include_next_corrupted_start:
             result["next_corrupted_start_ts"] = next_corrupted_start_ts
+        if closed_has_corrupted is not None:
+            result["closed_has_corrupted"] = closed_has_corrupted
         return result
 
     async def _evaluate_indicator_records(
@@ -4406,7 +4447,7 @@ class ChartContextService:
                 cached_entry = None
             else:
                 self._mtf_closed_bar_cache.move_to_end(mtf_cache_key)
-                corrupted = closed_corrupted or (allow_forming and has_live_source_corrupted)
+                corrupted = closed_corrupted or has_live_source_corrupted
 
         if cached_entry is None:
             eligible_bars: list[OHLCVBar] = []
@@ -4469,38 +4510,43 @@ class ChartContextService:
             q_start = eligible_bars[0].time if len(eligible_bars) >= closed_limit else 0
             closed_quality_end = (
                 expected_closed_end_utc
-                if (
-                    allow_forming
-                    and expected_closed_end_utc is not None
-                    and expected_closed_end_utc < horizon_utc
-                )
+                if (expected_closed_end_utc is not None and expected_closed_end_utc < horizon_utc)
                 else horizon_utc
-            )
-            include_next_at_closed = (
-                replay_cutoff_utc is None and closed_quality_end == horizon_utc
             )
             next_corrupted_candidates: list[int] = []
             q_target = await self._compute_quality_metadata(
                 key=target_key,
                 start_ts=q_start,
-                end_ts=closed_quality_end,
+                end_ts=horizon_utc,
                 half_open=True,
-                include_next_corrupted_start=include_next_at_closed,
+                include_next_corrupted_start=replay_cutoff_utc is None,
+                closed_end_ts=closed_quality_end,
             )
             if q_target.get("next_corrupted_start_ts") is not None:
                 next_corrupted_candidates.append(int(q_target["next_corrupted_start_ts"]))
-            corrupted = has_resample_issues or bool(q_target["has_corrupted_coverage"])
-            if used_source_key is not None and not corrupted:
+            target_closed_corrupted = bool(q_target["closed_has_corrupted"])
+            target_overall_corrupted = bool(q_target["has_corrupted_coverage"])
+            closed_corrupted = has_resample_issues or target_closed_corrupted
+            has_live_source_corrupted = target_overall_corrupted and not target_closed_corrupted
+            corrupted = has_resample_issues or target_overall_corrupted
+            if used_source_key is not None and not closed_corrupted:
                 q_source = await self._compute_quality_metadata(
                     key=used_source_key,
                     start_ts=q_start,
-                    end_ts=closed_quality_end,
+                    end_ts=horizon_utc,
                     half_open=True,
-                    include_next_corrupted_start=include_next_at_closed,
+                    include_next_corrupted_start=replay_cutoff_utc is None,
+                    closed_end_ts=closed_quality_end,
                 )
                 if q_source.get("next_corrupted_start_ts") is not None:
                     next_corrupted_candidates.append(int(q_source["next_corrupted_start_ts"]))
-                corrupted = bool(q_source["has_corrupted_coverage"])
+                source_closed_corrupted = bool(q_source["closed_has_corrupted"])
+                source_overall_corrupted = bool(q_source["has_corrupted_coverage"])
+                if source_closed_corrupted:
+                    closed_corrupted = True
+                if source_overall_corrupted and not source_closed_corrupted:
+                    has_live_source_corrupted = True
+                corrupted = corrupted or source_overall_corrupted
 
             missing_bucket_count = (
                 0
@@ -4515,45 +4561,10 @@ class ChartContextService:
                     op_default_class=PriorityClass.P1,
                 )
             )
-            closed_corrupted = corrupted
 
             if (
                 allow_forming
-                and not closed_corrupted
-                and is_native_live_tf
-                and closed_quality_end < horizon_utc
-            ):
-                q_form_target = await self._compute_quality_metadata(
-                    key=target_key,
-                    start_ts=closed_quality_end,
-                    end_ts=horizon_utc,
-                    half_open=True,
-                    include_next_corrupted_start=replay_cutoff_utc is None,
-                )
-                if q_form_target.get("next_corrupted_start_ts") is not None:
-                    next_corrupted_candidates.append(int(q_form_target["next_corrupted_start_ts"]))
-                if bool(q_form_target["has_corrupted_coverage"]):
-                    has_live_source_corrupted = True
-                    corrupted = True
-                elif used_source_key is not None:
-                    q_form_source = await self._compute_quality_metadata(
-                        key=used_source_key,
-                        start_ts=closed_quality_end,
-                        end_ts=horizon_utc,
-                        half_open=True,
-                        include_next_corrupted_start=replay_cutoff_utc is None,
-                    )
-                    if q_form_source.get("next_corrupted_start_ts") is not None:
-                        next_corrupted_candidates.append(
-                            int(q_form_source["next_corrupted_start_ts"])
-                        )
-                    if bool(q_form_source["has_corrupted_coverage"]):
-                        has_live_source_corrupted = True
-                        corrupted = True
-
-            if (
-                allow_forming
-                and not closed_corrupted
+                and not corrupted
                 and not is_native_live_tf
                 and active_bucket_open_utc is not None
             ):

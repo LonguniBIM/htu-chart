@@ -5982,6 +5982,28 @@ async def test_405m_gate_dr001_chart_forming_isolation_cold_and_cached_and_omitt
 
             monkeypatch.setattr(app.state.parquet_store, "read_bars", _counting_read)
 
+            cov_calls: list[str] = []
+            orig_cov = app.state.sqlite_store.get_coverage_intervals
+
+            async def _counting_cov(key: StorageDatasetKey, *args: Any, **kwargs: Any) -> Any:
+                cov_calls.append(key.timeframe)
+                return await orig_cov(key, *args, **kwargs)
+
+            monkeypatch.setattr(app.state.sqlite_store, "get_coverage_intervals", _counting_cov)
+
+            fence_calls: list[str] = []
+            orig_fences = app.state.sqlite_store.get_startup_pending_fences
+
+            async def _counting_fences(
+                key: StorageDatasetKey | None = None, **kwargs: Any
+            ) -> Any:
+                fence_calls.append(key.timeframe if key is not None else "all")
+                return await orig_fences(key=key, **kwargs)
+
+            monkeypatch.setattr(
+                app.state.sqlite_store, "get_startup_pending_fences", _counting_fences
+            )
+
             spec = {
                 "spec_version": "1.0",
                 "indicator_id": "tm-gate-intrabar",
@@ -6017,6 +6039,8 @@ async def test_405m_gate_dr001_chart_forming_isolation_cold_and_cached_and_omitt
             # Cold read via get_mtf_table (clear MTF cache populated by apply_indicator)
             ctx._mtf_closed_bar_cache.clear()
             read_calls.clear()
+            cov_calls.clear()
+            fence_calls.clear()
             cold_resp = await ctx.get_mtf_table(workspace_id="default", pane_id="pane-1")
             cold_tbl = cold_resp["tables_by_indicator_id"]["tm-gate-intrabar"][0]
             assert cold_tbl["rows"][0]["timeframe"] == "405m"
@@ -6026,14 +6050,85 @@ async def test_405m_gate_dr001_chart_forming_isolation_cold_and_cached_and_omitt
             assert cold_tbl["gate_405m"]["level"] == "block"
             assert cold_tbl["gate_405m"]["action_label"] == "NO SHORT (Spike)"
             assert read_calls == ["15m"]  # shared source fetch only, zero extra Gate read
+            # Single SQLite coverage/fence fetch per key: 405m(405m, 15m) + 15m(15m) = 3 total
+            assert sorted(cov_calls) == ["15m", "15m", "405m"]
+            assert sorted(fence_calls) == ["15m", "15m", "405m"]
 
             # Cached read via get_mtf_table
             read_calls.clear()
+            cov_calls.clear()
+            fence_calls.clear()
             cached_resp = await ctx.get_mtf_table(workspace_id="default", pane_id="pane-1")
             cached_tbl = cached_resp["tables_by_indicator_id"]["tm-gate-intrabar"][0]
             assert cached_tbl["rows"][0]["status"] == "corrupted"
             assert cached_tbl["gate_405m"] == cold_tbl["gate_405m"]
             assert read_calls == []
+            assert cov_calls == []
+            assert fence_calls == []
+
+            # on_bar_close mode with forming-bucket CORRUPTED span after expected_closed_end_utc:
+            # closed_corrupted must remain False so Gate stays usable (P1-001)
+            close_spec = {
+                "spec_version": "1.0",
+                "indicator_id": "tm-gate-close",
+                "name": "TM Gate Close",
+                "mode": "live_indicator",
+                "confirmation_timing": "on_bar_close",
+                "detection_rule": {
+                    "kind": "trend_magic",
+                    "cci_period": 20,
+                    "atr_period": 5,
+                    "show_mtf_table": True,
+                    "mtf_timeframes": ["405m", "15m"],
+                },
+            }
+            v_close = await ctx.validate_indicator(tier="rule_spec", rule_spec=close_spec)
+            ctx._mtf_closed_bar_cache.clear()
+            read_calls.clear()
+            cov_calls.clear()
+            fence_calls.clear()
+            p_close = await ctx.run_indicator_preview(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=close_spec,
+                spec_digest=v_close["spec_digest"],
+            )
+            close_tbl = p_close["tables"][0]
+            assert close_tbl["rows"][0]["status"] == "corrupted"
+            assert close_tbl["gate_405m"] == cold_tbl["gate_405m"]
+            assert cov_calls.count("405m") == 1
+            assert fence_calls.count("405m") == 1
+
+            # Custom intrabar TF (90m from 15m) preserves forming-bucket corrupted=True (P2-002)
+            custom_spec = {
+                "spec_version": "1.0",
+                "indicator_id": "tm-gate-custom90",
+                "name": "TM Gate Custom 90m",
+                "mode": "live_indicator",
+                "confirmation_timing": "intrabar",
+                "repaint_allowed": True,
+                "detection_rule": {
+                    "kind": "trend_magic",
+                    "cci_period": 20,
+                    "atr_period": 5,
+                    "show_mtf_table": True,
+                    "mtf_timeframes": ["90m", "405m", "15m"],
+                },
+            }
+            v_c90 = await ctx.validate_indicator(tier="rule_spec", rule_spec=custom_spec)
+            ctx._mtf_closed_bar_cache.clear()
+            p_c90 = await ctx.run_indicator_preview(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=custom_spec,
+                spec_digest=v_c90["spec_digest"],
+            )
+            c90_tbl = p_c90["tables"][0]
+            assert c90_tbl["rows"][0]["timeframe"] == "90m"
+            assert c90_tbl["rows"][0]["status"] == "corrupted"
+            assert c90_tbl["gate_405m"] == cold_tbl["gate_405m"]
 
             # Omitting '405m' from mtf_timeframes sets gate_405m=None with zero 405m fetches
             no_405_spec = {
@@ -6062,6 +6157,33 @@ async def test_405m_gate_dr001_chart_forming_isolation_cold_and_cached_and_omitt
             no_405_tbl = p_no["tables"][0]
             assert no_405_tbl["gate_405m"] is None
             assert "405m" not in read_calls
+
+            # Replay mode with forming-bucket CORRUPTED span after expected_closed_end_utc (P1-001)
+            await ctx.update_context(
+                workspace_id="default",
+                active_pane_id="pane-1",
+                panes=[
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": cid,
+                        "timeframe": "15m",
+                        "live_mode": False,
+                        "playback_mode": "replay",
+                        "replay_cursor_time": now_utc,
+                    }
+                ],
+            )
+            ctx._mtf_closed_bar_cache.clear()
+            read_calls.clear()
+            cov_calls.clear()
+            fence_calls.clear()
+            replay_resp = await ctx.get_mtf_table(workspace_id="default", pane_id="pane-1")
+            replay_tbl = replay_resp["tables_by_indicator_id"]["tm-gate-intrabar"][0]
+            assert replay_tbl["rows"][0]["status"] == "corrupted"
+            assert replay_tbl["gate_405m"] == cold_tbl["gate_405m"]
+            assert sorted(cov_calls) == ["15m", "15m", "405m"]
+            assert sorted(fence_calls) == ["15m", "15m", "405m"]
     finally:
         await tg_client.aclose()
         await upstream.aclose()

@@ -1801,7 +1801,7 @@ def test_405m_gate_non_blocking_fallback_4096_and_test_tg(
         root_symbol="MES",
     )
 
-    # Fault (a): optional 405m derivation raises -> fallback with identical quality_flags_json
+    # Fault (a): optional 405m derivation raises -> exact legacy base_message fallback (P1-003)
     def _boom_derive(**_kwargs: Any) -> Any:
         raise RuntimeError("injected optional 405m derivation error")
 
@@ -1817,12 +1817,14 @@ def test_405m_gate_non_blocking_fallback_4096_and_test_tg(
                 tick_size=0.25,
                 root_symbol="MES",
             )
+        assert degraded_snap.gate_405m_derivation_failed is True
+        assert "gate_405m_derivation_failed" not in degraded_snap.quality_flags
         assert degraded_snap.quality_flags_json == baseline_snap.quality_flags_json
         assert degraded_snap.quality_flags == baseline_snap.quality_flags
         assert degraded_snap.by_timeframe["405m"].tm_age is None
         assert degraded_snap.by_timeframe["405m"].age_certainty == "unavailable"
-        degraded_msg = format_bt7h_telegram_message(
-            event_id="bt7h-evt-derive-fail",
+        degraded_rev = format_bt7h_telegram_message(
+            event_id="bt7h-evt-fallback",
             symbol="MES",
             contract_id="CON.F.US.MES.Z26",
             live_mode=True,
@@ -1832,16 +1834,26 @@ def test_405m_gate_non_blocking_fallback_4096_and_test_tg(
             trigger_close_utc=trigger_close_utc,
             snapshot=degraded_snap,
         )
-        assert degraded_msg.endswith("\n⚪ 405m GATE [FUT]: N/A")
+        degraded_brk = format_bt7h_telegram_message(
+            event_id="bt7h-evt-fallback-brk",
+            symbol="MES",
+            contract_id="CON.F.US.MES.Z26",
+            live_mode=True,
+            zone=low_zone,
+            case_type="CASE_5_POST_BREAK",
+            curr_135m=bars_135[-1],
+            trigger_close_utc=trigger_close_utc,
+            snapshot=degraded_snap,
+        )
 
-    # Fault (b): formatter raises -> exact legacy base_message returned
+    # Fault (b): formatter raises -> exact legacy base_message equal to Fault (a) fallback
     def _boom_fmt(*_args: Any, **_kwargs: Any) -> str:
         raise RuntimeError("injected formatter error")
 
     with monkeypatch.context() as mp:
         mp.setattr(bt7h_sig_mod, "_format_405m_gate_telegram_line", _boom_fmt)
-        fallback_msg = format_bt7h_telegram_message(
-            event_id="bt7h-evt-fmt-fail",
+        fallback_rev = format_bt7h_telegram_message(
+            event_id="bt7h-evt-fallback",
             symbol="MES",
             contract_id="CON.F.US.MES.Z26",
             live_mode=True,
@@ -1851,8 +1863,25 @@ def test_405m_gate_non_blocking_fallback_4096_and_test_tg(
             trigger_close_utc=trigger_close_utc,
             snapshot=baseline_snap,
         )
-    assert "405m GATE" not in fallback_msg
-    assert fallback_msg.endswith("⚠️ <code>bt7h-evt-fmt-fail</code>")
+        fallback_brk = format_bt7h_telegram_message(
+            event_id="bt7h-evt-fallback-brk",
+            symbol="MES",
+            contract_id="CON.F.US.MES.Z26",
+            live_mode=True,
+            zone=low_zone,
+            case_type="CASE_5_POST_BREAK",
+            curr_135m=bars_135[-1],
+            trigger_close_utc=trigger_close_utc,
+            snapshot=baseline_snap,
+        )
+    assert "405m GATE" not in degraded_rev
+    assert "405m GATE" not in degraded_brk
+    assert "405m GATE" not in fallback_rev
+    assert "405m GATE" not in fallback_brk
+    assert degraded_rev == fallback_rev
+    assert degraded_brk == fallback_brk
+    assert fallback_rev.endswith("⚠️ <code>bt7h-evt-fallback</code>")
+    assert fallback_brk.endswith("⚠️ <code>bt7h-evt-fallback-brk</code>")
 
     # > 4096 char limit guard -> falls back to exact legacy base_message
     huge_id = "e" * 3565

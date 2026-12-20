@@ -523,11 +523,45 @@ describe("TrendMagicMtfTable", () => {
       expect(pillEl.textContent, tc.name).toBe(tc.expectedPill);
       expect(pillEl.classList.contains(tc.expectedLevelClass), tc.name).toBe(true);
       if (tc.gate.cci !== null) {
-        expect(footer!.getAttribute("title"), tc.name).toContain(tc.gate.cci.toFixed(2));
+        const title = footer!.getAttribute("title") ?? "";
+        expect(title, tc.name).toContain(`CCI ${tc.gate.cci}`);
+        expect(title, tc.name).not.toContain("130.05");
       }
       // Verify footer sits strictly below </table>
       const tableEl = container.querySelector("table.tm-mtf-table")!;
       expect(tableEl.nextElementSibling).toBe(footer);
+    }
+
+    // Verify Python-parity round-half-to-even (130.5 -> +130, -131.5 -> -132, -0 / -0.5 -> +0)
+    const roundingCases: Array<{ cci: number; expectedCciText: string }> = [
+      { cci: 130.5, expectedCciText: "+130" },
+      { cci: -131.5, expectedCciText: "-132" },
+      { cci: -0, expectedCciText: "+0" },
+      { cci: -0.5, expectedCciText: "+0" },
+    ];
+    for (const rc of roundingCases) {
+      rerender(
+        <TrendMagicMtfTable
+          table={makeTable({
+            gate_405m: {
+              ...cases[6]!.gate,
+              level: Math.abs(rc.cci) > 130 ? "block" : "ok",
+              reason_code: Math.abs(rc.cci) > 130 ? "cci_spike" : "ok",
+              cci: rc.cci,
+            },
+          })}
+          position="top_right"
+          rightOffsetPx={80}
+          bottomOffsetPx={74}
+          precisionDigits={2}
+        />,
+      );
+      const metricsEl = container.querySelector(".tm-mtf-gate__metrics") as HTMLElement;
+      const expected =
+        Math.abs(rc.cci) > 130 && Math.abs(rc.cci) < 130.5
+          ? rc.expectedCciText
+          : `CCI ${rc.expectedCciText}`;
+      expect(metricsEl.textContent).toContain(expected);
     }
 
     // Verify Dark/Light CSS rules and width constraint without table bloat + zero raw timers
