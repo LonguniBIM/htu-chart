@@ -6462,6 +6462,80 @@ def test_405m_gate_dr001_shared_cutoff_parity_stale_holiday_and_age_7_vs_8_diver
     assert len(sanitized_tbl["rows"]) == 1
     assert sanitized_tbl["gate_405m"] is None
 
+    # P1-002 (Round 5): close=None in 20th 405m bar fails closed without raising TypeError
+    none_bars = list(fri_bars_causal)
+    none_last = OHLCVBar(
+        b_last.time, b_last.open, b_last.high, b_last.low, b_last.close, b_last.volume, True
+    )
+    object.__setattr__(none_last, "close", None)
+    none_bars[-1] = none_last
+    none_tbl = compute_trend_magic_mtf_table(
+        rule,
+        {
+            "405m": TrendMagicMtfTimeframeInput(
+                timeframe="405m",
+                closed_bars=none_bars,
+                closed_corrupted=False,
+                root_symbol="MES",
+            )
+        },
+        contract_id="CON.F.US.MES.Z26",
+        as_of_time=sun_10_00,
+        root_symbol="MES",
+    )
+    assert len(none_tbl["rows"]) == 1
+    assert none_tbl["gate_405m"] is not None
+    assert none_tbl["gate_405m"]["source_status"] == "corrupted"
+    assert none_tbl["gate_405m"]["level"] == "unavailable"
+
+    # P2-R04-001: Inverted OHLC bounds (close > high: O=100, H=101, L=99, C=150) fail closed
+    # to corrupted / N/A in BOTH Chart and Telegram.
+    oob_bars = list(fri_bars_causal)
+    oob_bars[-1] = OHLCVBar(b_last.time, 100.0, 101.0, 99.0, 150.0, b_last.volume, True)
+    oob_tbl = compute_trend_magic_mtf_table(
+        rule,
+        {
+            "405m": TrendMagicMtfTimeframeInput(
+                timeframe="405m",
+                closed_bars=oob_bars,
+                closed_corrupted=False,
+                root_symbol="MES",
+            )
+        },
+        contract_id="CON.F.US.MES.Z26",
+        as_of_time=sun_10_00,
+        root_symbol="MES",
+    )
+    assert oob_tbl["gate_405m"] is not None
+    assert oob_tbl["gate_405m"]["source_status"] == "corrupted"
+    assert oob_tbl["gate_405m"]["level"] == "unavailable"
+
+    oob_close = bucket_bounds(b_last.time, "405m", root_symbol="MES")[1]
+    oob_prev_135 = _make_bar(oob_close - 2 * 8100, 100.0, 101.0, 99.0, 100.5)
+    oob_curr_135 = _make_bar(oob_close - 8100, 100.5, 102.0, 99.5, 101.0)
+    oob_snap = build_mtf_feature_snapshot(
+        bars_by_tf={"405m": oob_bars, "135m": [oob_prev_135, oob_curr_135]},
+        zone=zone,
+        prev_135m=oob_prev_135,
+        curr_135m=oob_curr_135,
+        trigger_close_utc=oob_close,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+    assert oob_snap.gate_405m_source_status == "corrupted"
+    oob_tg = format_bt7h_telegram_message(
+        event_id="evt-oob-corrupted",
+        symbol="MES",
+        contract_id="CON.F.US.MES.Z26",
+        live_mode=True,
+        zone=zone,
+        case_type="CASE_1_SUPER_REVERSE",
+        curr_135m=oob_curr_135,
+        trigger_close_utc=oob_close,
+        snapshot=oob_snap,
+    )
+    assert oob_tg.endswith("\n⚪ 405m GATE [FUT]: N/A")
+
 
 
 

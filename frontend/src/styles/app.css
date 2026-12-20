@@ -2855,6 +2855,7 @@ body,
   gap: 3px;
   width: 0;
   min-width: 100%;
+  box-sizing: border-box;
   padding: 5px 8px 6px;
   border-top: 1px solid #2a2e39;
   background: rgba(15, 19, 28, 0.96);
@@ -2866,9 +2867,10 @@ body,
 
 .tm-mtf-gate__metrics {
   color: #cbd5e1;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.25;
 }
 
 .tm-mtf-gate__pill {
