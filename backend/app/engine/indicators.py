@@ -542,9 +542,6 @@ def format_gate_405m_cci_display(
         return "—"
     if level == "block" and abs(cci) < 130.5:
         return ">130" if cci > 0.0 else "<-130"
-    rounded = round(cci)
-    if rounded == 0:
-        return "+0"
     return f"{cci:+.0f}"
 
 

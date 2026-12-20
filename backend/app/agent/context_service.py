@@ -4529,7 +4529,7 @@ class ChartContextService:
             closed_corrupted = has_resample_issues or target_closed_corrupted
             has_live_source_corrupted = target_overall_corrupted and not target_closed_corrupted
             corrupted = has_resample_issues or target_overall_corrupted
-            if used_source_key is not None and not closed_corrupted:
+            if used_source_key is not None and not corrupted:
                 q_source = await self._compute_quality_metadata(
                     key=used_source_key,
                     start_ts=q_start,
