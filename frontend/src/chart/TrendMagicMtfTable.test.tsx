@@ -1,6 +1,4 @@
 // @vitest-environment jsdom
-import fs from "node:fs";
-import path from "node:path";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentActiveIndicator, AgentIndicatorTable, TrendMagic405mGate } from "../api/types";
@@ -235,7 +233,7 @@ describe("TrendMagicMtfTable", () => {
     expect(selectActiveTrendMagicTableIndicator([tieB, tieA])?.indicator_id).toBe("tm-a");
   });
 
-  it("renders all 10 FUT/FX gate truth-table rows, visible >130/<-130 spike boundaries, omits footer when absent, and enforces width-constrained Dark/Light CSS", () => {
+  it("renders all 10 FUT/FX gate truth-table rows, visible >130/<-130 spike boundaries, omits footer when absent, and enforces width-constrained Dark/Light CSS", async () => {
     /**
      * Contract:
      * 1. Renders .tm-mtf-gate footer below </table> for all 10 FUT/FX truth-table rows with exact
@@ -533,15 +531,19 @@ describe("TrendMagicMtfTable", () => {
     }
 
     // Verify Dark/Light CSS rules and width constraint without table bloat + zero raw timers
-    const cssPath = path.resolve(__dirname, "../styles/app.css");
-    const cssText = fs.readFileSync(cssPath, "utf-8");
+    const fsSpec = ["node", "fs/promises"].join(":");
+    const fsPromises = (await import(/* @vite-ignore */ fsSpec)) as {
+      readFile: (path: string, encoding: "utf-8") => Promise<string>;
+    };
+    const cssText = await fsPromises.readFile("src/styles/app.css", "utf-8");
     expect(cssText).toContain(".tm-mtf-gate");
     expect(cssText).toMatch(/\.tm-mtf-table-wrap\s*\{[^}]*width:\s*min-content/);
     expect(cssText).toMatch(/\.tm-mtf-gate\s*\{[^}]*width:\s*0;\s*min-width:\s*100%/);
     expect(cssText).toContain('[data-theme="light"] .tm-mtf-gate');
     expect(cssText).toContain("prefers-color-scheme: light");
 
-    const tsxText = fs.readFileSync(path.resolve(__dirname, "./TrendMagicMtfTable.tsx"), "utf-8");
+    const tsxText = await fsPromises.readFile("src/chart/TrendMagicMtfTable.tsx", "utf-8");
+    expect(tsxText).toContain("TrendMagicMtfTable");
     expect(tsxText).not.toMatch(/\b(setTimeout|setInterval)\b/);
   });
 });

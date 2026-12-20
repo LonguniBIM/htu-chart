@@ -818,12 +818,16 @@ function filterTablesAtReplayCursor(
     .filter((tbl) => isValidMtfTableAtCursor(tbl, cursorTime, meta))
     .map((tbl) => {
       const sanitizedGate = sanitizeGate405mAtCursor(tbl.gate_405m, cursorTime, expectedCutoff);
-      const { gate_405m: _droppedGate, ...restTbl } = tbl;
-      return {
-        ...restTbl,
+      const nextTable: AgentIndicatorTable = {
+        ...tbl,
         rows: tbl.rows.map((row) => ({ ...row })),
-        ...(sanitizedGate !== undefined ? { gate_405m: sanitizedGate } : {}),
       };
+      if (sanitizedGate !== undefined) {
+        nextTable.gate_405m = sanitizedGate;
+      } else {
+        delete nextTable.gate_405m;
+      }
+      return nextTable;
     });
 }
 
