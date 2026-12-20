@@ -69,6 +69,20 @@ function stopPointerPropagation(event: { stopPropagation: () => void }): void {
   event.stopPropagation();
 }
 
+function roundHalfToEven(value: number): number {
+  const floor = Math.floor(value);
+  const diff = value - floor;
+  let rounded: number;
+  if (diff < 0.5) {
+    rounded = floor;
+  } else if (diff > 0.5) {
+    rounded = floor + 1;
+  } else {
+    rounded = floor % 2 === 0 ? floor : floor + 1;
+  }
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
 function formatGateCci(cci: number | null, level: TrendMagic405mGateLevel): string {
   if (cci === null || !Number.isFinite(cci)) {
     return "—";
@@ -76,7 +90,7 @@ function formatGateCci(cci: number | null, level: TrendMagic405mGateLevel): stri
   if (level === "block" && Math.abs(cci) < 130.5) {
     return cci > 0 ? ">130" : "<-130";
   }
-  const rounded = Math.round(cci);
+  const rounded = roundHalfToEven(cci);
   if (rounded === 0) {
     return "+0";
   }
@@ -110,7 +124,7 @@ function formatGateTooltip(gate: TrendMagic405mGate): string {
       : gate.age_certainty === "lower_bound"
         ? `≥${gate.tm_age}`
         : `${gate.tm_age}`;
-  return `405m Gate [${gate.asset_class}] · CCI ${gate.cci.toFixed(2)} · Age ${ageText} (${gate.age_certainty}) · ${gate.reason_code}`;
+  return `405m Gate [${gate.asset_class}] · CCI ${gate.cci} · Age ${ageText} (${gate.age_certainty}) · ${gate.reason_code}`;
 }
 
 export function TrendMagicMtfTable({

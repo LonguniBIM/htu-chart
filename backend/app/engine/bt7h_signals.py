@@ -124,6 +124,7 @@ class BT7HMtfSnapshot:
     session_bucket_version: str
     quality_flags: dict[str, Any]
     quality_flags_json: str
+    gate_405m_derivation_failed: bool = False
 
 
 def _validate_int_timestamp(value: int, field_name: str) -> int:
@@ -607,6 +608,7 @@ def build_mtf_feature_snapshot(
         allow_nan=False,
     )
 
+    gate_405m_derivation_failed = False
     if "405m" in by_timeframe:
         try:
             tm_age, age_certainty, gate_cci, gate_tm_dir = _derive_optional_405m_gate_fields(
@@ -623,6 +625,7 @@ def build_mtf_feature_snapshot(
                 gate_tm_dir=gate_tm_dir,
             )
         except Exception as exc:
+            gate_405m_derivation_failed = True
             logger.warning(
                 "Optional 405m Gate age/certainty derivation failed for contract=%s: %s",
                 zone.contract_id,
@@ -639,6 +642,7 @@ def build_mtf_feature_snapshot(
         session_bucket_version=BT7H_SESSION_BUCKET_VERSION,
         quality_flags=quality_flags,
         quality_flags_json=quality_flags_json,
+        gate_405m_derivation_failed=gate_405m_derivation_failed,
     )
 
 
@@ -737,6 +741,13 @@ def _try_append_405m_gate_line(
     snapshot: BT7HMtfSnapshot,
     gate_405m_closed_corrupted: bool = False,
 ) -> str:
+    if snapshot.gate_405m_derivation_failed:
+        logger.warning(
+            "Skipping 405m Gate Telegram enrichment after optional derivation failure; "
+            "falling back to legacy message for contract=%s",
+            contract_id,
+        )
+        return base_message
     try:
         asset_class = infer_asset_class(symbol, contract_id)
         signal_direction = bt7h_direction_for_case(zone.kind, case_type)

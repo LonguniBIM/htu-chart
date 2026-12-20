@@ -6624,21 +6624,20 @@ async def _run_scanner_gate_scenario(
             )
 
             ctx_mp = monkeypatch.context() if monkeypatch is not None else None
-            if ctx_mp is not None:
-                ctx_mp.__enter__()
+            mp = ctx_mp.__enter__() if ctx_mp is not None else None
             try:
-                if fault_mode == "derive_fail" and monkeypatch is not None:
+                if fault_mode == "derive_fail" and mp is not None:
                     def _boom_derive(**_kw: Any) -> Any:
                         raise RuntimeError("injected derive fail")
 
-                    monkeypatch.setattr(
+                    mp.setattr(
                         bt7h_sig_mod, "_derive_optional_405m_gate_fields", _boom_derive
                     )
-                elif fault_mode == "format_fail" and monkeypatch is not None:
+                elif fault_mode == "format_fail" and mp is not None:
                     def _boom_fmt(*_a: Any, **_kw: Any) -> str:
                         raise RuntimeError("injected format fail")
 
-                    monkeypatch.setattr(
+                    mp.setattr(
                         bt7h_sig_mod, "_format_405m_gate_telegram_line", _boom_fmt
                     )
 
@@ -6825,13 +6824,11 @@ async def test_405m_gate_dr003_service_fault_injection_reverse_and_break_and_ret
             == json.loads(ev_f.quality_flags_json)
         )
 
-    assert derive_fail["sent_texts"][0].endswith("\n⚪ 405m GATE [FUT]: N/A")
-    assert derive_fail["sent_texts"][1].endswith("\n⚪ 405m GATE [FUT]: N/A")
-    assert "405m GATE" not in format_fail["sent_texts"][0]
-    assert "405m GATE" not in format_fail["sent_texts"][1]
-    assert format_fail["sent_texts"][0].endswith(
-        f"⚠️ <code>{format_fail['events_by_case']['CASE_1_SUPER_REVERSE'].event_id}</code>"
-    )
-    assert format_fail["sent_texts"][1].endswith(
-        f"⚠️ <code>{format_fail['events_by_case']['CASE_5_POST_BREAK'].event_id}</code>"
-    )
+    for idx, case_name in enumerate(("CASE_1_SUPER_REVERSE", "CASE_5_POST_BREAK")):
+        ev_id = baseline["events_by_case"][case_name].event_id
+        expected_base = baseline["sent_texts"][idx].rsplit("\n", 1)[0]
+        assert expected_base.endswith(f"⚠️ <code>{ev_id}</code>")
+        assert derive_fail["sent_texts"][idx] == expected_base
+        assert format_fail["sent_texts"][idx] == expected_base
+        assert "405m GATE" not in derive_fail["sent_texts"][idx]
+        assert "405m GATE" not in format_fail["sent_texts"][idx]
