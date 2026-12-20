@@ -545,6 +545,21 @@ def format_gate_405m_cci_display(
     return f"{cci:+.0f}"
 
 
+def _extract_valid_405m_ohlc(bar: OHLCVBar) -> tuple[float, float, float, float] | None:
+    raw = (bar.open, bar.high, bar.low, bar.close)
+    if any(isinstance(v, bool) for v in raw):
+        return None
+    try:
+        op, hi, lo, cl = (float(v) for v in raw)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) and v > 0.0 for v in (op, hi, lo, cl)):
+        return None
+    if not (lo <= op <= hi and lo <= cl <= hi and lo <= hi):
+        return None
+    return (op, hi, lo, cl)
+
+
 def normalize_canonical_405m_gate_input(
     closed_bars: Sequence[OHLCVBar],
     *,
@@ -582,8 +597,8 @@ def normalize_canonical_405m_gate_input(
         if effective_as_of_utc is not None and b_close > effective_as_of_utc:
             continue
 
-        ohlc = (float(bar.open), float(bar.high), float(bar.low), float(bar.close))
-        if not all(math.isfinite(v) and v > 0.0 for v in ohlc):
+        ohlc = _extract_valid_405m_ohlc(bar)
+        if ohlc is None:
             return Canonical405mGateNormalized(
                 canonical_status="corrupted",
                 valid_bars=(),

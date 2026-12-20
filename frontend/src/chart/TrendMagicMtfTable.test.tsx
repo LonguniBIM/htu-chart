@@ -573,7 +573,12 @@ describe("TrendMagicMtfTable", () => {
     const cssText = await fsPromises.readFile("src/styles/app.css", "utf-8");
     expect(cssText).toContain(".tm-mtf-gate");
     expect(cssText).toMatch(/\.tm-mtf-table-wrap\s*\{[^}]*width:\s*min-content/);
-    expect(cssText).toMatch(/\.tm-mtf-gate\s*\{[^}]*width:\s*0;\s*min-width:\s*100%/);
+    expect(cssText).toMatch(
+      /\.tm-mtf-gate\s*\{[^}]*width:\s*0;\s*min-width:\s*100%;\s*box-sizing:\s*border-box/,
+    );
+    expect(cssText).toMatch(
+      /\.tm-mtf-gate__metrics\s*\{[^}]*white-space:\s*normal;\s*overflow:\s*visible;\s*text-overflow:\s*clip/,
+    );
     expect(cssText).toContain('[data-theme="light"] .tm-mtf-gate');
     expect(cssText).toContain("prefers-color-scheme: light");
 
