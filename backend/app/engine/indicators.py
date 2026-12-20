@@ -475,8 +475,8 @@ class TrendMagicMtfTimeframeInput:
     expected_closed_end_utc: int | None = None
     missing_bucket_count: int = 0
     corrupted: bool = False
-    closed_corrupted: bool | None = None
     root_symbol: str | None = None
+    closed_corrupted: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -589,6 +589,13 @@ def normalize_canonical_405m_gate_input(
     for bar in closed_bars:
         if not isinstance(bar, OHLCVBar) or bar.is_closed is not True:
             continue
+        if isinstance(bar.time, bool) or not isinstance(bar.time, int):
+            return Canonical405mGateNormalized(
+                canonical_status="corrupted",
+                valid_bars=(),
+                source_bar_time=None,
+                source_bar_close_utc=None,
+            )
         b_open, b_close = bucket_bounds(bar.time, "405m", root_symbol=root_symbol)
         if bar.time != b_open:
             continue
@@ -877,50 +884,54 @@ def compute_canonical_405m_gate_from_bars(
     closed_corrupted: bool = False,
 ) -> TrendMagic405mGate:
     """Compute canonical closed-only TrendMagic405mGate from 405m bars."""
-    norm = normalize_canonical_405m_gate_input(
-        closed_bars,
-        root_symbol=root_symbol,
-        effective_as_of_utc=effective_as_of_utc,
-        expected_closed_end_utc=expected_closed_end_utc,
-        closed_corrupted=closed_corrupted,
-    )
-    if norm.canonical_status != "ok":
-        return evaluate_trend_magic_405m_gate(
-            asset_class=asset_class,
-            cci_valid=False,
-            tm_dir=None,
-            tm_age=None,
-            age_certainty="unavailable",
-            cci=None,
-            source_status=norm.canonical_status,
-            source_bar_time=norm.source_bar_time,
-            source_bar_close_utc=norm.source_bar_close_utc,
-        )
-
-    valid_bars = norm.valid_bars
-    last_gap_idx = 0
-    for idx in range(1, len(valid_bars)):
-        _, prev_close = bucket_bounds(valid_bars[idx - 1].time, "405m", root_symbol=root_symbol)
-        if has_open_session_in_range(prev_close, valid_bars[idx].time, root_symbol=root_symbol):
-            last_gap_idx = idx
-
-    clean_suffix = valid_bars[last_gap_idx:]
-    if len(clean_suffix) < CANONICAL_405M_WARMUP:
-        return evaluate_trend_magic_405m_gate(
-            asset_class=asset_class,
-            cci_valid=False,
-            tm_dir=None,
-            tm_age=None,
-            age_certainty="unavailable",
-            cci=None,
-            source_status="incomplete",
-            source_bar_time=norm.source_bar_time,
-            source_bar_close_utc=norm.source_bar_close_utc,
-        )
-
-    state: TrendMagicState | None = None
-    last_point: TrendMagicPoint | None = None
     try:
+        norm = normalize_canonical_405m_gate_input(
+            closed_bars,
+            root_symbol=root_symbol,
+            effective_as_of_utc=effective_as_of_utc,
+            expected_closed_end_utc=expected_closed_end_utc,
+            closed_corrupted=closed_corrupted,
+        )
+        if norm.canonical_status != "ok":
+            return evaluate_trend_magic_405m_gate(
+                asset_class=asset_class,
+                cci_valid=False,
+                tm_dir=None,
+                tm_age=None,
+                age_certainty="unavailable",
+                cci=None,
+                source_status=norm.canonical_status,
+                source_bar_time=norm.source_bar_time,
+                source_bar_close_utc=norm.source_bar_close_utc,
+            )
+
+        valid_bars = norm.valid_bars
+        last_gap_idx = 0
+        for idx in range(1, len(valid_bars)):
+            _, prev_close = bucket_bounds(
+                valid_bars[idx - 1].time, "405m", root_symbol=root_symbol
+            )
+            if has_open_session_in_range(
+                prev_close, valid_bars[idx].time, root_symbol=root_symbol
+            ):
+                last_gap_idx = idx
+
+        clean_suffix = valid_bars[last_gap_idx:]
+        if len(clean_suffix) < CANONICAL_405M_WARMUP:
+            return evaluate_trend_magic_405m_gate(
+                asset_class=asset_class,
+                cci_valid=False,
+                tm_dir=None,
+                tm_age=None,
+                age_certainty="unavailable",
+                cci=None,
+                source_status="incomplete",
+                source_bar_time=norm.source_bar_time,
+                source_bar_close_utc=norm.source_bar_close_utc,
+            )
+
+        state: TrendMagicState | None = None
+        last_point: TrendMagicPoint | None = None
         for bar in clean_suffix:
             state, pt = step_trend_magic(
                 state,
@@ -934,7 +945,7 @@ def compute_canonical_405m_gate_from_bars(
             )
             if pt is not None:
                 last_point = pt
-    except ValueError:
+    except (TypeError, ValueError):
         return evaluate_trend_magic_405m_gate(
             asset_class=asset_class,
             cci_valid=False,

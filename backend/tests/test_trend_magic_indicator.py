@@ -6536,6 +6536,50 @@ def test_405m_gate_dr001_shared_cutoff_parity_stale_holiday_and_age_7_vs_8_diver
     )
     assert oob_tg.endswith("\n⚪ 405m GATE [FUT]: N/A")
 
+    # P1-001 (Round 6): Positional TrendMagicMtfTimeframeInput compatibility preserves root_symbol
+    # as the 7th positional argument (index 6) ahead of closed_corrupted.
+    pos_tf = TrendMagicMtfTimeframeInput("405m", (), None, None, 0, False, "MES")
+    assert pos_tf.root_symbol == "MES"
+    assert pos_tf.closed_corrupted is None
+
+    # P1-002 (Round 6): Strict int guard on bar.time rejects None and float timestamps
+    # cleanly to corrupted (None, None) without raising TypeError or leaking float timestamps.
+    for bad_time in (None, float(b_last.time)):
+        bad_time_bars = list(fri_bars_causal)
+        bt_last = OHLCVBar(
+            b_last.time, b_last.open, b_last.high, b_last.low, b_last.close, b_last.volume, True
+        )
+        object.__setattr__(bt_last, "time", bad_time)
+        bad_time_bars[-1] = bt_last
+        bt_gate = compute_canonical_405m_gate_from_bars(
+            bad_time_bars,
+            root_symbol="MES",
+            asset_class="FUT",
+            effective_as_of_utc=sun_10_00,
+        )
+        assert bt_gate.source_status == "corrupted"
+        assert bt_gate.source_bar_time is None
+        assert bt_gate.source_bar_close_utc is None
+        bt_tbl = compute_trend_magic_mtf_table(
+            rule,
+            {
+                "405m": TrendMagicMtfTimeframeInput(
+                    timeframe="405m",
+                    closed_bars=bad_time_bars,
+                    closed_corrupted=False,
+                    root_symbol="MES",
+                )
+            },
+            contract_id="CON.F.US.MES.Z26",
+            as_of_time=sun_10_00,
+            root_symbol="MES",
+        )
+        assert len(bt_tbl["rows"]) == 1
+        assert bt_tbl["gate_405m"] is not None
+        assert bt_tbl["gate_405m"]["source_status"] == "corrupted"
+        assert bt_tbl["gate_405m"]["source_bar_time"] is None
+        assert bt_tbl["gate_405m"]["source_bar_close_utc"] is None
+
 
 
 

@@ -507,6 +507,13 @@ def _compute_single_tf_snapshot(
     )
 
 
+def _safe_log_gate_warning(message: str, *args: Any) -> None:
+    try:
+        logger.warning(message, *args)
+    except Exception:
+        return
+
+
 def _derive_optional_405m_gate_fields(
     *,
     bars_405m: Sequence[OHLCVBar],
@@ -665,10 +672,10 @@ def build_mtf_feature_snapshot(
             )
         except Exception as exc:
             gate_405m_derivation_failed = True
-            logger.warning(
-                "Optional 405m Gate age/certainty derivation failed for contract=%s: %s",
+            _safe_log_gate_warning(
+                "Optional 405m Gate age/certainty derivation failed for contract=%s (%s)",
                 zone.contract_id,
-                exc,
+                type(exc).__name__,
             )
 
     return BT7HMtfSnapshot(
@@ -863,9 +870,9 @@ def _try_append_405m_gate_line(
             return base_message
         return enriched
     except Exception as exc:
-        logger.warning(
-            "405m Gate Telegram enrichment failed; falling back to legacy message: %s",
-            exc,
+        _safe_log_gate_warning(
+            "405m Gate Telegram enrichment failed; falling back to legacy message (%s)",
+            type(exc).__name__,
         )
         return base_message
 
