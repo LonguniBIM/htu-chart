@@ -416,6 +416,88 @@ _VALID_MTF_TABLE_STATUSES = frozenset(
     {"ok", "warmup", "stale", "incomplete", "no_data", "corrupted"}
 )
 _VALID_MTF_TABLE_POSITIONS = frozenset({"top_right", "bottom_right"})
+_VALID_GATE_LEVELS = frozenset({"ok", "caution", "block", "unavailable"})
+_VALID_GATE_REASON_CODES = frozenset(
+    {"ok", "cci_spike", "late_trend", "age_unproven", "fx_tm405_align", "unavailable"}
+)
+_VALID_GATE_AGE_CERTAINTIES = frozenset({"exact", "lower_bound", "unavailable"})
+_VALID_GATE_DIRECTIONS = frozenset({"LONG", "SHORT"})
+
+
+def _sanitize_gate_405m_at_cursor(
+    raw_gate: Any,
+    *,
+    cursor: int | None,
+    expected_cutoff_utc: int | None,
+) -> dict[str, Any] | None:
+    if not isinstance(raw_gate, Mapping):
+        return None
+    if raw_gate.get("asset_class") not in {"FUT", "FX"}:
+        return None
+    if not _is_non_empty_str(raw_gate.get("rule_profile")):
+        return None
+    level = raw_gate.get("level")
+    if level not in _VALID_GATE_LEVELS:
+        return None
+    reason_code = raw_gate.get("reason_code")
+    if reason_code not in _VALID_GATE_REASON_CODES:
+        return None
+    if not _is_non_empty_str(raw_gate.get("action_label")):
+        return None
+    allowed = raw_gate.get("allowed_directions")
+    if not isinstance(allowed, (list, tuple)) or any(
+        d not in _VALID_GATE_DIRECTIONS for d in allowed
+    ):
+        return None
+    for dir_field in ("blocked_direction", "affected_direction"):
+        val = raw_gate.get(dir_field)
+        if val is not None and val not in _VALID_GATE_DIRECTIONS:
+            return None
+    tm_dir = raw_gate.get("tm_dir")
+    if tm_dir is not None and tm_dir not in {"bull", "bear"}:
+        return None
+    tm_age = raw_gate.get("tm_age")
+    if tm_age is not None and (not _is_strict_int(tm_age) or tm_age < 1):
+        return None
+    if raw_gate.get("age_certainty") not in _VALID_GATE_AGE_CERTAINTIES:
+        return None
+    cci = raw_gate.get("cci")
+    if cci is not None and (
+        isinstance(cci, bool)
+        or not isinstance(cci, (int, float))
+        or not math.isfinite(float(cci))
+    ):
+        return None
+    if not isinstance(raw_gate.get("show_exhaustion_metrics"), bool):
+        return None
+
+    source_status = raw_gate.get("source_status")
+    if source_status not in _VALID_MTF_TABLE_STATUSES:
+        return None
+    src_time = raw_gate.get("source_bar_time")
+    src_close = raw_gate.get("source_bar_close_utc")
+    if source_status in {"no_data", "corrupted"}:
+        if src_time is not None or src_close is not None or level != "unavailable":
+            return None
+    else:
+        if not (_is_strict_int(src_time) and _is_strict_int(src_close)):
+            return None
+        if src_time >= src_close:
+            return None
+        if source_status == "ok":
+            if level == "unavailable" and reason_code != "age_unproven":
+                return None
+        elif level != "unavailable":
+            return None
+        if cursor is not None:
+            if expected_cutoff_utc is None or not _is_strict_int(expected_cutoff_utc):
+                return None
+            if src_close > expected_cutoff_utc:
+                return None
+
+    copied = dict(raw_gate)
+    copied["allowed_directions"] = list(allowed)
+    return copied
 
 
 def _is_strict_int(value: Any) -> TypeGuard[int]:
@@ -623,6 +705,16 @@ def _validate_and_copy_mtf_table(
     table_copy = dict(table)
     table_copy["pane_timeframe"] = table_pane_tf
     table_copy["rows"] = copied_rows
+    if "gate_405m" in table_copy:
+        table_copy["gate_405m"] = (
+            _sanitize_gate_405m_at_cursor(
+                table_copy.get("gate_405m"),
+                cursor=cursor,
+                expected_cutoff_utc=expected_cutoff_utc,
+            )
+            if table_copy.get("gate_405m") is not None
+            else None
+        )
     return table_copy
 
 
@@ -4375,13 +4467,25 @@ class ChartContextService:
                     eligible_bars = _filter_closed_causal(raw_target, norm_tf)[-closed_limit:]
 
             q_start = eligible_bars[0].time if len(eligible_bars) >= closed_limit else 0
+            closed_quality_end = (
+                expected_closed_end_utc
+                if (
+                    allow_forming
+                    and expected_closed_end_utc is not None
+                    and expected_closed_end_utc < horizon_utc
+                )
+                else horizon_utc
+            )
+            include_next_at_closed = (
+                replay_cutoff_utc is None and closed_quality_end == horizon_utc
+            )
             next_corrupted_candidates: list[int] = []
             q_target = await self._compute_quality_metadata(
                 key=target_key,
                 start_ts=q_start,
-                end_ts=horizon_utc,
+                end_ts=closed_quality_end,
                 half_open=True,
-                include_next_corrupted_start=replay_cutoff_utc is None,
+                include_next_corrupted_start=include_next_at_closed,
             )
             if q_target.get("next_corrupted_start_ts") is not None:
                 next_corrupted_candidates.append(int(q_target["next_corrupted_start_ts"]))
@@ -4390,9 +4494,9 @@ class ChartContextService:
                 q_source = await self._compute_quality_metadata(
                     key=used_source_key,
                     start_ts=q_start,
-                    end_ts=horizon_utc,
+                    end_ts=closed_quality_end,
                     half_open=True,
-                    include_next_corrupted_start=replay_cutoff_utc is None,
+                    include_next_corrupted_start=include_next_at_closed,
                 )
                 if q_source.get("next_corrupted_start_ts") is not None:
                     next_corrupted_candidates.append(int(q_source["next_corrupted_start_ts"]))
@@ -4412,6 +4516,40 @@ class ChartContextService:
                 )
             )
             closed_corrupted = corrupted
+
+            if (
+                allow_forming
+                and not closed_corrupted
+                and is_native_live_tf
+                and closed_quality_end < horizon_utc
+            ):
+                q_form_target = await self._compute_quality_metadata(
+                    key=target_key,
+                    start_ts=closed_quality_end,
+                    end_ts=horizon_utc,
+                    half_open=True,
+                    include_next_corrupted_start=replay_cutoff_utc is None,
+                )
+                if q_form_target.get("next_corrupted_start_ts") is not None:
+                    next_corrupted_candidates.append(int(q_form_target["next_corrupted_start_ts"]))
+                if bool(q_form_target["has_corrupted_coverage"]):
+                    has_live_source_corrupted = True
+                    corrupted = True
+                elif used_source_key is not None:
+                    q_form_source = await self._compute_quality_metadata(
+                        key=used_source_key,
+                        start_ts=closed_quality_end,
+                        end_ts=horizon_utc,
+                        half_open=True,
+                        include_next_corrupted_start=replay_cutoff_utc is None,
+                    )
+                    if q_form_source.get("next_corrupted_start_ts") is not None:
+                        next_corrupted_candidates.append(
+                            int(q_form_source["next_corrupted_start_ts"])
+                        )
+                    if bool(q_form_source["has_corrupted_coverage"]):
+                        has_live_source_corrupted = True
+                        corrupted = True
 
             if (
                 allow_forming
@@ -4550,6 +4688,7 @@ class ChartContextService:
             expected_closed_end_utc=expected_closed_end_utc,
             missing_bucket_count=missing_bucket_count,
             corrupted=corrupted,
+            closed_corrupted=closed_corrupted,
             root_symbol=root_symbol,
         )
 
@@ -4645,6 +4784,7 @@ class ChartContextService:
                         timeframe=norm_tf,
                         closed_bars=(),
                         corrupted=True,
+                        closed_corrupted=True,
                     )
 
             results = await asyncio.gather(

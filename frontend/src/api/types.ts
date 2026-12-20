@@ -977,6 +977,37 @@ export type TrendMagicMtfTableRowStatus =
   | "corrupted"
   | "no_data";
 
+export type TrendMagic405mAssetClass = "FUT" | "FX";
+export type TrendMagic405mGateLevel = "ok" | "caution" | "block" | "unavailable";
+export type TrendMagic405mAgeCertainty = "exact" | "lower_bound" | "unavailable";
+export type TrendMagic405mDirection = "LONG" | "SHORT";
+export type TrendMagic405mReasonCode =
+  | "ok"
+  | "cci_spike"
+  | "late_trend"
+  | "age_unproven"
+  | "fx_tm405_align"
+  | "unavailable";
+
+export interface TrendMagic405mGate {
+  asset_class: TrendMagic405mAssetClass;
+  rule_profile: string;
+  level: TrendMagic405mGateLevel;
+  reason_code: TrendMagic405mReasonCode;
+  action_label: string;
+  allowed_directions: TrendMagic405mDirection[];
+  blocked_direction: TrendMagic405mDirection | null;
+  affected_direction: TrendMagic405mDirection | null;
+  tm_dir: "bull" | "bear" | null;
+  tm_age: number | null;
+  age_certainty: TrendMagic405mAgeCertainty;
+  cci: number | null;
+  show_exhaustion_metrics: boolean;
+  source_status: TrendMagicMtfTableRowStatus;
+  source_bar_time: number | null;
+  source_bar_close_utc: number | null;
+}
+
 export interface TrendMagicMtfTableRow {
   timeframe: Timeframe;
   level: number | null;
@@ -1001,6 +1032,7 @@ export interface AgentIndicatorTable {
   replay_cutoff_utc: number | null;
   as_of_time: number | null;
   rows: TrendMagicMtfTableRow[];
+  gate_405m?: TrendMagic405mGate | null | undefined;
 }
 
 export interface AgentMtfTableSpec {

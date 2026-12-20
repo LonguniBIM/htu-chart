@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import type { AgentActiveIndicator, AgentIndicatorTable } from "../api/types";
+import type { AgentActiveIndicator, AgentIndicatorTable, TrendMagic405mGate } from "../api/types";
 import { selectActiveTrendMagicTableIndicator } from "../agent/agentStore";
 import { TrendMagicMtfTable } from "./TrendMagicMtfTable";
 
@@ -231,5 +231,319 @@ describe("TrendMagicMtfTable", () => {
     const tieB = mkInd("tm-b", 200, true);
     const tieA = mkInd("tm-a", 200, true);
     expect(selectActiveTrendMagicTableIndicator([tieB, tieA])?.indicator_id).toBe("tm-a");
+  });
+
+  it("renders all 10 FUT/FX gate truth-table rows, visible >130/<-130 spike boundaries, omits footer when absent, and enforces width-constrained Dark/Light CSS", async () => {
+    /**
+     * Contract:
+     * 1. Renders .tm-mtf-gate footer below </table> for all 10 FUT/FX truth-table rows with exact
+     *    metrics line, action pill, level modifier class, raw float tooltip, and visible >130/<-130 text.
+     * 2. Omits .tm-mtf-gate when gate_405m is null or undefined (e.g., 405m omitted).
+     * 3. App CSS constrains .tm-mtf-gate to table width (width: 0; min-width: 100%) and styles both
+     *    Dark and Light themes without raw timers.
+     * Defect caught: Wrong metrics/pill text across the 10 rows, unformatted boundary CCI, footer
+     * widening MTF table, or missing Light/Dark contrast rules.
+     */
+    const cases: Array<{
+      name: string;
+      gate: TrendMagic405mGate;
+      expectedMetrics: string;
+      expectedPill: string;
+      expectedLevelClass: string;
+    }> = [
+      {
+        name: "row-1-fut-na",
+        gate: {
+          asset_class: "FUT",
+          rule_profile: "fut_exhaustion",
+          level: "unavailable",
+          reason_code: "unavailable",
+          action_label: "GATE N/A",
+          allowed_directions: ["LONG", "SHORT"],
+          blocked_direction: null,
+          affected_direction: null,
+          tm_dir: null,
+          tm_age: null,
+          age_certainty: "unavailable",
+          cci: null,
+          show_exhaustion_metrics: true,
+          source_status: "no_data",
+          source_bar_time: null,
+          source_bar_close_utc: null,
+        },
+        expectedMetrics: "405m FUT · Age — · CCI —",
+        expectedPill: "GATE N/A",
+        expectedLevelClass: "tm-mtf-gate__pill--unavailable",
+      },
+      {
+        name: "row-2-fut-bull-spike",
+        gate: {
+          asset_class: "FUT",
+          rule_profile: "fut_exhaustion",
+          level: "block",
+          reason_code: "cci_spike",
+          action_label: "NO LONG (Spike)",
+          allowed_directions: ["SHORT"],
+          blocked_direction: "LONG",
+          affected_direction: "LONG",
+          tm_dir: "bull",
+          tm_age: 2,
+          age_certainty: "lower_bound",
+          cci: 130.01,
+          show_exhaustion_metrics: true,
+          source_status: "ok",
+          source_bar_time: 1700000000,
+          source_bar_close_utc: 1700024300,
+        },
+        expectedMetrics: "405m FUT · Age ≥2 · CCI >130",
+        expectedPill: "NO LONG (Spike)",
+        expectedLevelClass: "tm-mtf-gate__pill--block",
+      },
+      {
+        name: "row-3-fut-bear-spike",
+        gate: {
+          asset_class: "FUT",
+          rule_profile: "fut_exhaustion",
+          level: "block",
+          reason_code: "cci_spike",
+          action_label: "NO SHORT (Spike)",
+          allowed_directions: ["LONG"],
+          blocked_direction: "SHORT",
+          affected_direction: "SHORT",
+          tm_dir: "bear",
+          tm_age: 5,
+          age_certainty: "exact",
+          cci: -130.049,
+          show_exhaustion_metrics: true,
+          source_status: "ok",
+          source_bar_time: 1700000000,
+          source_bar_close_utc: 1700024300,
+        },
+        expectedMetrics: "405m FUT · Age 5 · CCI <-130",
+        expectedPill: "NO SHORT (Spike)",
+        expectedLevelClass: "tm-mtf-gate__pill--block",
+      },
+      {
+        name: "row-4-fut-bull-late",
+        gate: {
+          asset_class: "FUT",
+          rule_profile: "fut_exhaustion",
+          level: "caution",
+          reason_code: "late_trend",
+          action_label: "CAUTION LONG (Late)",
+          allowed_directions: ["LONG", "SHORT"],
+          blocked_direction: null,
+          affected_direction: "LONG",
+          tm_dir: "bull",
+          tm_age: 8,
+          age_certainty: "lower_bound",
+          cci: 130.0,
+          show_exhaustion_metrics: true,
+          source_status: "ok",
+          source_bar_time: 1700000000,
+          source_bar_close_utc: 1700024300,
+        },
+        expectedMetrics: "405m FUT · Age ≥8 · CCI +130",
+        expectedPill: "CAUTION LONG (Late)",
+        expectedLevelClass: "tm-mtf-gate__pill--caution",
+      },
+      {
+        name: "row-5-fut-bear-late",
+        gate: {
+          asset_class: "FUT",
+          rule_profile: "fut_exhaustion",
+          level: "caution",
+          reason_code: "late_trend",
+          action_label: "CAUTION SHORT (Late)",
+          allowed_directions: ["LONG", "SHORT"],
+          blocked_direction: null,
+          affected_direction: "SHORT",
+          tm_dir: "bear",
+          tm_age: 9,
+          age_certainty: "exact",
+          cci: -92.4,
+          show_exhaustion_metrics: true,
+          source_status: "ok",
+          source_bar_time: 1700000000,
+          source_bar_close_utc: 1700024300,
+        },
+        expectedMetrics: "405m FUT · Age 9 · CCI -92",
+        expectedPill: "CAUTION SHORT (Late)",
+        expectedLevelClass: "tm-mtf-gate__pill--caution",
+      },
+      {
+        name: "row-6-fut-age-unproven",
+        gate: {
+          asset_class: "FUT",
+          rule_profile: "fut_exhaustion",
+          level: "unavailable",
+          reason_code: "age_unproven",
+          action_label: "GATE N/A (Age?)",
+          allowed_directions: ["LONG", "SHORT"],
+          blocked_direction: null,
+          affected_direction: null,
+          tm_dir: "bull",
+          tm_age: 7,
+          age_certainty: "lower_bound",
+          cci: 55.2,
+          show_exhaustion_metrics: true,
+          source_status: "ok",
+          source_bar_time: 1700000000,
+          source_bar_close_utc: 1700024300,
+        },
+        expectedMetrics: "405m FUT · Age ≥7 · CCI +55",
+        expectedPill: "GATE N/A (Age?)",
+        expectedLevelClass: "tm-mtf-gate__pill--unavailable",
+      },
+      {
+        name: "row-7-fut-ok-2way",
+        gate: {
+          asset_class: "FUT",
+          rule_profile: "fut_exhaustion",
+          level: "ok",
+          reason_code: "ok",
+          action_label: "OK (2-Way)",
+          allowed_directions: ["LONG", "SHORT"],
+          blocked_direction: null,
+          affected_direction: null,
+          tm_dir: "bear",
+          tm_age: 4,
+          age_certainty: "exact",
+          cci: -64.0,
+          show_exhaustion_metrics: true,
+          source_status: "ok",
+          source_bar_time: 1700000000,
+          source_bar_close_utc: 1700024300,
+        },
+        expectedMetrics: "405m FUT · Age 4 · CCI -64",
+        expectedPill: "OK (2-Way)",
+        expectedLevelClass: "tm-mtf-gate__pill--ok",
+      },
+      {
+        name: "row-8-fx-bull",
+        gate: {
+          asset_class: "FX",
+          rule_profile: "fx_tm405_align",
+          level: "ok",
+          reason_code: "fx_tm405_align",
+          action_label: "ONLY LONG (TM405 ↑)",
+          allowed_directions: ["LONG"],
+          blocked_direction: "SHORT",
+          affected_direction: "SHORT",
+          tm_dir: "bull",
+          tm_age: 3,
+          age_certainty: "exact",
+          cci: 45.0,
+          show_exhaustion_metrics: false,
+          source_status: "ok",
+          source_bar_time: 1700000000,
+          source_bar_close_utc: 1700024300,
+        },
+        expectedMetrics: "405m FX · TM405 ↑",
+        expectedPill: "ONLY LONG (TM405 ↑)",
+        expectedLevelClass: "tm-mtf-gate__pill--ok",
+      },
+      {
+        name: "row-9-fx-bear",
+        gate: {
+          asset_class: "FX",
+          rule_profile: "fx_tm405_align",
+          level: "ok",
+          reason_code: "fx_tm405_align",
+          action_label: "ONLY SHORT (TM405 ↓)",
+          allowed_directions: ["SHORT"],
+          blocked_direction: "LONG",
+          affected_direction: "LONG",
+          tm_dir: "bear",
+          tm_age: 3,
+          age_certainty: "exact",
+          cci: -45.0,
+          show_exhaustion_metrics: false,
+          source_status: "ok",
+          source_bar_time: 1700000000,
+          source_bar_close_utc: 1700024300,
+        },
+        expectedMetrics: "405m FX · TM405 ↓",
+        expectedPill: "ONLY SHORT (TM405 ↓)",
+        expectedLevelClass: "tm-mtf-gate__pill--ok",
+      },
+      {
+        name: "row-10-fx-na",
+        gate: {
+          asset_class: "FX",
+          rule_profile: "fx_tm405_align",
+          level: "unavailable",
+          reason_code: "unavailable",
+          action_label: "GATE N/A",
+          allowed_directions: ["LONG", "SHORT"],
+          blocked_direction: null,
+          affected_direction: null,
+          tm_dir: null,
+          tm_age: null,
+          age_certainty: "unavailable",
+          cci: null,
+          show_exhaustion_metrics: false,
+          source_status: "corrupted",
+          source_bar_time: null,
+          source_bar_close_utc: null,
+        },
+        expectedMetrics: "405m FX · TM405 —",
+        expectedPill: "GATE N/A",
+        expectedLevelClass: "tm-mtf-gate__pill--unavailable",
+      },
+    ];
+
+    const { rerender, container } = render(
+      <TrendMagicMtfTable
+        table={makeTable({ gate_405m: null })}
+        position="top_right"
+        rightOffsetPx={80}
+        bottomOffsetPx={74}
+        precisionDigits={2}
+      />,
+    );
+    expect(container.querySelector(".tm-mtf-gate")).toBeNull();
+
+    for (const tc of cases) {
+      rerender(
+        <TrendMagicMtfTable
+          table={makeTable({ gate_405m: tc.gate })}
+          position="top_right"
+          rightOffsetPx={80}
+          bottomOffsetPx={74}
+          precisionDigits={2}
+        />,
+      );
+      const footer = container.querySelector(".tm-mtf-gate") as HTMLElement | null;
+      expect(footer, tc.name).not.toBeNull();
+      expect(footer!.getAttribute("data-level"), tc.name).toBe(tc.gate.level);
+      const metricsEl = footer!.querySelector(".tm-mtf-gate__metrics") as HTMLElement;
+      const pillEl = footer!.querySelector(".tm-mtf-gate__pill") as HTMLElement;
+      expect(metricsEl.textContent, tc.name).toBe(tc.expectedMetrics);
+      expect(pillEl.textContent, tc.name).toBe(tc.expectedPill);
+      expect(pillEl.classList.contains(tc.expectedLevelClass), tc.name).toBe(true);
+      if (tc.gate.cci !== null) {
+        expect(footer!.getAttribute("title"), tc.name).toContain(tc.gate.cci.toFixed(2));
+      }
+      // Verify footer sits strictly below </table>
+      const tableEl = container.querySelector("table.tm-mtf-table")!;
+      expect(tableEl.nextElementSibling).toBe(footer);
+    }
+
+    // Verify Dark/Light CSS rules and width constraint without table bloat + zero raw timers
+    const fsSpec = ["node", "fs/promises"].join(":");
+    const fsPromises = (await import(/* @vite-ignore */ fsSpec)) as {
+      readFile: (path: string, encoding: "utf-8") => Promise<string>;
+    };
+    const cssText = await fsPromises.readFile("src/styles/app.css", "utf-8");
+    expect(cssText).toContain(".tm-mtf-gate");
+    expect(cssText).toMatch(/\.tm-mtf-table-wrap\s*\{[^}]*width:\s*min-content/);
+    expect(cssText).toMatch(/\.tm-mtf-gate\s*\{[^}]*width:\s*0;\s*min-width:\s*100%/);
+    expect(cssText).toContain('[data-theme="light"] .tm-mtf-gate');
+    expect(cssText).toContain("prefers-color-scheme: light");
+
+    const tsxText = await fsPromises.readFile("src/chart/TrendMagicMtfTable.tsx", "utf-8");
+    expect(tsxText).toContain("TrendMagicMtfTable");
+    expect(tsxText).not.toMatch(/\b(setTimeout|setInterval)\b/);
   });
 });

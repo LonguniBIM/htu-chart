@@ -1130,6 +1130,7 @@ def _assert_test_alert_preview_format(
         f"NY: {format_ny_timestamp(utc_sec)}",
         f"VN: {format_vn_timestamp(utc_sec)}",
         "⚠️ <code>bt7h-evt-sample-test</code>",
+        "🟢 OK (LONG Allowed · Age 4, CCI -64)",
     ]
     assert text.splitlines() == expected_lines
     assert "· Case 1" not in text

@@ -26,8 +26,11 @@ from app.engine.bt7h_signals import (
     classify_ny_research_session_bucket,
     compute_bt7h_event_id,
     format_bt7h_telegram_message,
+    format_bt7h_test_telegram_message,
     format_ny_timestamp,
 )
+from app.engine.indicators import TrendMagic405mAgeCertainty, evaluate_trend_magic_405m_gate
+from app.engine.instruments import INSTRUMENTS, InstrumentSpec, infer_asset_class
 from app.engine.ohlcv import OHLCVBar
 from app.engine.session_calendar import bucket_bounds, first_bucket_open_at_or_after
 
@@ -890,6 +893,7 @@ def test_format_bt7h_telegram_message_emojis_and_missing_tfs() -> None:
         f"NY: {format_ny_timestamp(trigger_close_utc)}",
         f"VN: {format_vn_timestamp(trigger_close_utc)}",
         "⚠️ <code>bt7h-evt-sample-test</code>",
+        "⚪ 405m GATE [FUT]: N/A",
     ]
     assert msg_mixed.splitlines() == expected_lines
     assert "· Case 1" not in msg_mixed
@@ -1453,3 +1457,422 @@ def test_format_bt7h_telegram_message_case5_and_case6_formatting() -> None:
         snapshot=snap,
     )
     assert msg_c1.splitlines()[1] == "🔴 CASE_1_SUPER_REVERSE · <code>CON.F.US.MES.Z26</code>"
+
+
+def test_405m_gate_telegram_10_row_truth_table_and_boundary_cci_escaping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: DR-004 full 10-row FUT/FX Telegram truth table, precedence, and HTML escaping
+    for >130 / <-130 spike boundaries (130.0, 130.01, 130.049, 130.1 both signs).
+
+    Defect caught: Wrong precedence across age/CCI, unescaped '<-130' breaking Telegram HTML,
+    inverted LONG/SHORT advisory lines, or missing FX/FUT truth-table rows.
+    """
+    assert infer_asset_class("MES") == "FUT"
+    assert infer_asset_class("UNKNOWN_ROOT", "CON.F.US.EURUSD.H26") == "FUT"
+
+    monkeypatch.setitem(
+        INSTRUMENTS,
+        "EURUSD",
+        InstrumentSpec(
+            root_symbol="EURUSD",
+            name="EUR/USD",
+            exchange="FX",
+            tick_size=0.0001,
+            tick_value=10.0,
+            asset_class="FX",
+        ),
+    )
+    assert infer_asset_class("EURUSD") == "FX"
+
+    trigger_close_utc = _et_ts(2025, 1, 14, 11, 45)
+    curr = _bar(trigger_close_utc - 8_100, 5992.0, 5999.0, 5991.0, 5998.0)
+    low_zone = _sample_zone("LOW", mid=6000.0)  # CASE_1 -> LONG
+    high_zone = _sample_zone("HIGH", mid=6000.0)  # CASE_1 -> SHORT
+
+    def _mk_snap(
+        tm_dir: Literal["BULL", "BEAR"] | None,
+        cci: float | None,
+        tm_age: int | None,
+        age_certainty: TrendMagic405mAgeCertainty,
+    ) -> BT7HMtfSnapshot:
+        tf_405 = BT7HTfSnapshot(
+            timeframe="405m",
+            tm_value=6010.0 if tm_dir else None,
+            tm_dir=tm_dir,
+            tm_dist_ticks=None,
+            tm_bars_since_flip=None,
+            cci_20=cci,
+            atr_5=5.0,
+            volume=100.0,
+            vol_sma20=100.0,
+            vol_ratio=1.0,
+            bar_dir=tm_dir,
+            source_bar_close_utc=trigger_close_utc,
+            tm_age=tm_age,
+            age_certainty=age_certainty,
+        )
+        return BT7HMtfSnapshot(
+            by_timeframe={"405m": tf_405},
+            zone_width_ticks=80.0,
+            sweep_depth_ticks=8.0,
+            wick_ratio=0.4,
+            body_ratio=0.5,
+            ny_session_bucket="NY_RTH",
+            session_bucket_version=BT7H_SESSION_BUCKET_VERSION,
+            quality_flags={},
+            quality_flags_json="{}",
+        )
+
+    def _last_line(
+        *,
+        symbol: str,
+        contract_id: str,
+        zone: BT7HZone,
+        snap: BT7HMtfSnapshot,
+        gate_405m_closed_corrupted: bool = False,
+    ) -> str:
+        msg = format_bt7h_telegram_message(
+            event_id="bt7h-evt-tt",
+            symbol=symbol,
+            contract_id=contract_id,
+            live_mode=True,
+            zone=zone,
+            case_type="CASE_1_SUPER_REVERSE",
+            curr_135m=curr,
+            trigger_close_utc=trigger_close_utc,
+            snapshot=snap,
+            gate_405m_closed_corrupted=gate_405m_closed_corrupted,
+        )
+        return msg.splitlines()[-1]
+
+    # Row 1: FUT not cci_valid (and gate_405m_closed_corrupted=True)
+    assert (
+        _last_line(
+            symbol="MES",
+            contract_id="CON.F.US.MES.Z26",
+            zone=low_zone,
+            snap=_mk_snap(None, None, None, "unavailable"),
+        )
+        == "⚪ 405m GATE [FUT]: N/A"
+    )
+    assert (
+        _last_line(
+            symbol="MES",
+            contract_id="CON.F.US.MES.Z26",
+            zone=low_zone,
+            snap=_mk_snap("BULL", 50.0, 3, "exact"),
+            gate_405m_closed_corrupted=True,
+        )
+        == "⚪ 405m GATE [FUT]: N/A"
+    )
+
+    # Row 2: FUT bull signed_cci > 130 (even with lower_bound age<8, spike wins)
+    bull_spike = _mk_snap("BULL", 142.0, 2, "lower_bound")
+    assert (
+        _last_line(
+            symbol="MES", contract_id="CON.F.US.MES.Z26", zone=low_zone, snap=bull_spike
+        )
+        == "🔴 NO LONG (Spike · CCI +142) — Avoid"
+    )
+    assert (
+        _last_line(
+            symbol="MES", contract_id="CON.F.US.MES.Z26", zone=high_zone, snap=bull_spike
+        )
+        == "🟢 OK (SHORT Allowed · Age ≥2, CCI +142)"
+    )
+
+    # Row 3: FUT bear signed_cci > 130
+    bear_spike = _mk_snap("BEAR", -142.0, 5, "exact")
+    assert (
+        _last_line(
+            symbol="MES", contract_id="CON.F.US.MES.Z26", zone=high_zone, snap=bear_spike
+        )
+        == "🔴 NO SHORT (Spike · CCI -142) — Avoid"
+    )
+    assert (
+        _last_line(
+            symbol="MES", contract_id="CON.F.US.MES.Z26", zone=low_zone, snap=bear_spike
+        )
+        == "🟢 OK (LONG Allowed · Age 5, CCI -142)"
+    )
+
+    # Row 4: FUT bull <=130 age>=8
+    bull_late = _mk_snap("BULL", 85.0, 8, "lower_bound")
+    assert (
+        _last_line(
+            symbol="MES", contract_id="CON.F.US.MES.Z26", zone=low_zone, snap=bull_late
+        )
+        == "🟡 CAUTION LONG (Late · Age ≥8, CCI +85)"
+    )
+    assert (
+        _last_line(
+            symbol="MES", contract_id="CON.F.US.MES.Z26", zone=high_zone, snap=bull_late
+        )
+        == "🟢 OK (SHORT Allowed · Age ≥8, CCI +85)"
+    )
+
+    # Row 5: FUT bear <=130 age>=8
+    bear_late = _mk_snap("BEAR", -85.0, 9, "exact")
+    assert (
+        _last_line(
+            symbol="MES", contract_id="CON.F.US.MES.Z26", zone=high_zone, snap=bear_late
+        )
+        == "🟡 CAUTION SHORT (Late · Age 9, CCI -85)"
+    )
+    assert (
+        _last_line(
+            symbol="MES", contract_id="CON.F.US.MES.Z26", zone=low_zone, snap=bear_late
+        )
+        == "🟢 OK (LONG Allowed · Age 9, CCI -85)"
+    )
+
+    # Row 6: FUT <=130 lower_bound age<8
+    unproven = _mk_snap("BULL", 55.0, 7, "lower_bound")
+    assert (
+        _last_line(
+            symbol="MES", contract_id="CON.F.US.MES.Z26", zone=low_zone, snap=unproven
+        )
+        == "⚪ 405m GATE [FUT]: N/A (Age ≥7 unproven · CCI +55)"
+    )
+    assert (
+        _last_line(
+            symbol="MES", contract_id="CON.F.US.MES.Z26", zone=high_zone, snap=unproven
+        )
+        == "⚪ 405m GATE [FUT]: N/A (Age ≥7 unproven · CCI +55)"
+    )
+
+    # Row 7: FUT <=130 exact age<8
+    ok_2way = _mk_snap("BEAR", -64.0, 4, "exact")
+    assert (
+        _last_line(
+            symbol="MES", contract_id="CON.F.US.MES.Z26", zone=low_zone, snap=ok_2way
+        )
+        == "🟢 OK (LONG Allowed · Age 4, CCI -64)"
+    )
+    assert (
+        _last_line(
+            symbol="MES", contract_id="CON.F.US.MES.Z26", zone=high_zone, snap=ok_2way
+        )
+        == "🟢 OK (SHORT Allowed · Age 4, CCI -64)"
+    )
+
+    # Row 8: FX cci_valid bull
+    fx_bull = _mk_snap("BULL", 20.0, 3, "exact")
+    assert (
+        _last_line(
+            symbol="EURUSD", contract_id="CON.FX.EURUSD", zone=low_zone, snap=fx_bull
+        )
+        == "🟢 OK (Aligned TM405)"
+    )
+    assert (
+        _last_line(
+            symbol="EURUSD", contract_id="CON.FX.EURUSD", zone=high_zone, snap=fx_bull
+        )
+        == "🔴 COUNTER-TM405 — Avoid"
+    )
+
+    # Row 9: FX cci_valid bear
+    fx_bear = _mk_snap("BEAR", -20.0, 3, "exact")
+    assert (
+        _last_line(
+            symbol="EURUSD", contract_id="CON.FX.EURUSD", zone=high_zone, snap=fx_bear
+        )
+        == "🟢 OK (Aligned TM405)"
+    )
+    assert (
+        _last_line(
+            symbol="EURUSD", contract_id="CON.FX.EURUSD", zone=low_zone, snap=fx_bear
+        )
+        == "🔴 COUNTER-TM405 — Avoid"
+    )
+
+    # Row 10: FX not cci_valid
+    assert (
+        _last_line(
+            symbol="EURUSD",
+            contract_id="CON.FX.EURUSD",
+            zone=low_zone,
+            snap=_mk_snap(None, None, None, "unavailable"),
+        )
+        == "⚪ 405m GATE [FX]: N/A"
+    )
+
+    # Boundary CCI values (130.0, 130.01, 130.049, 130.1) on both signs + HTML escaping
+    assert (
+        _last_line(
+            symbol="MES",
+            contract_id="CON.F.US.MES.Z26",
+            zone=low_zone,
+            snap=_mk_snap("BULL", 130.0, 4, "exact"),
+        )
+        == "🟢 OK (LONG Allowed · Age 4, CCI +130)"
+    )
+    assert (
+        _last_line(
+            symbol="MES",
+            contract_id="CON.F.US.MES.Z26",
+            zone=high_zone,
+            snap=_mk_snap("BEAR", -130.0, 4, "exact"),
+        )
+        == "🟢 OK (SHORT Allowed · Age 4, CCI -130)"
+    )
+    for boundary_val in (130.01, 130.049, 130.1):
+        bull_line = _last_line(
+            symbol="MES",
+            contract_id="CON.F.US.MES.Z26",
+            zone=low_zone,
+            snap=_mk_snap("BULL", boundary_val, 4, "exact"),
+        )
+        assert bull_line == "🔴 NO LONG (Spike · CCI &gt;130) — Avoid"
+        bear_line = _last_line(
+            symbol="MES",
+            contract_id="CON.F.US.MES.Z26",
+            zone=high_zone,
+            snap=_mk_snap("BEAR", -boundary_val, 4, "exact"),
+        )
+        assert bear_line == "🔴 NO SHORT (Spike · CCI &lt;-130) — Avoid"
+
+    # Direct gate truth check on 130.0 vs 130.01
+    g_not_spike = evaluate_trend_magic_405m_gate(
+        asset_class="FUT",
+        cci_valid=True,
+        tm_dir="bear",
+        tm_age=4,
+        age_certainty="exact",
+        cci=-130.0,
+        source_status="ok",
+        source_bar_time=100,
+        source_bar_close_utc=200,
+    )
+    assert g_not_spike.level == "ok" and g_not_spike.reason_code == "ok"
+    g_spike = evaluate_trend_magic_405m_gate(
+        asset_class="FUT",
+        cci_valid=True,
+        tm_dir="bear",
+        tm_age=4,
+        age_certainty="exact",
+        cci=-130.01,
+        source_status="ok",
+        source_bar_time=100,
+        source_bar_close_utc=200,
+    )
+    assert g_spike.level == "block" and g_spike.reason_code == "cci_spike"
+
+
+def test_405m_gate_non_blocking_fallback_4096_and_test_tg(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Contract: DR-003 non-blocking snapshot derivation & formatter boundaries, >4096 fallback
+    to exact legacy base_message, and active + N/A Test TG coverage.
+
+    Defect caught: Gate error crashing Telegram formatting, overflowing 4096-char Telegram limit,
+    altering legacy quality_flags_json, or Test TG missing active 405m Gate sample.
+    """
+    import app.engine.bt7h_signals as bt7h_sig_mod
+
+    trigger_close_utc = _et_ts(2025, 1, 14, 11, 45)
+    start_ts = trigger_close_utc - 40 * 24_300
+    bars_405 = _closed_series(
+        start_ts=start_ts,
+        tf="405m",
+        count=30,
+        base_price=6000.0,
+        root_symbol="MES",
+    )
+    # Build bars_135m ending cleanly at trigger_close_utc
+    bars_135 = _closed_series(
+        start_ts=trigger_close_utc - 2 * 8_100,
+        tf="135m",
+        count=2,
+        base_price=6000.0,
+        root_symbol="MES",
+    )
+    low_zone = _sample_zone("LOW", mid=6000.0)
+
+    baseline_snap = build_mtf_feature_snapshot(
+        bars_by_tf={"405m": bars_405, "135m": bars_135},
+        zone=low_zone,
+        prev_135m=bars_135[-2],
+        curr_135m=bars_135[-1],
+        trigger_close_utc=trigger_close_utc,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+
+    # Fault (a): optional 405m derivation raises -> fallback with identical quality_flags_json
+    def _boom_derive(**_kwargs: Any) -> Any:
+        raise RuntimeError("injected optional 405m derivation error")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bt7h_sig_mod, "_derive_optional_405m_gate_fields", _boom_derive)
+        with caplog.at_level("WARNING"):
+            degraded_snap = build_mtf_feature_snapshot(
+                bars_by_tf={"405m": bars_405, "135m": bars_135},
+                zone=low_zone,
+                prev_135m=bars_135[-2],
+                curr_135m=bars_135[-1],
+                trigger_close_utc=trigger_close_utc,
+                tick_size=0.25,
+                root_symbol="MES",
+            )
+        assert degraded_snap.quality_flags_json == baseline_snap.quality_flags_json
+        assert degraded_snap.quality_flags == baseline_snap.quality_flags
+        assert degraded_snap.by_timeframe["405m"].tm_age is None
+        assert degraded_snap.by_timeframe["405m"].age_certainty == "unavailable"
+        degraded_msg = format_bt7h_telegram_message(
+            event_id="bt7h-evt-derive-fail",
+            symbol="MES",
+            contract_id="CON.F.US.MES.Z26",
+            live_mode=True,
+            zone=low_zone,
+            case_type="CASE_1_SUPER_REVERSE",
+            curr_135m=bars_135[-1],
+            trigger_close_utc=trigger_close_utc,
+            snapshot=degraded_snap,
+        )
+        assert degraded_msg.endswith("\n⚪ 405m GATE [FUT]: N/A")
+
+    # Fault (b): formatter raises -> exact legacy base_message returned
+    def _boom_fmt(*_args: Any, **_kwargs: Any) -> str:
+        raise RuntimeError("injected formatter error")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bt7h_sig_mod, "_format_405m_gate_telegram_line", _boom_fmt)
+        fallback_msg = format_bt7h_telegram_message(
+            event_id="bt7h-evt-fmt-fail",
+            symbol="MES",
+            contract_id="CON.F.US.MES.Z26",
+            live_mode=True,
+            zone=low_zone,
+            case_type="CASE_1_SUPER_REVERSE",
+            curr_135m=bars_135[-1],
+            trigger_close_utc=trigger_close_utc,
+            snapshot=baseline_snap,
+        )
+    assert "405m GATE" not in fallback_msg
+    assert fallback_msg.endswith("⚠️ <code>bt7h-evt-fmt-fail</code>")
+
+    # > 4096 char limit guard -> falls back to exact legacy base_message
+    huge_id = "e" * 3565
+    near_limit_msg = format_bt7h_telegram_message(
+        event_id=huge_id,
+        symbol="MES",
+        contract_id="CON.F.US.MES.Z26",
+        live_mode=True,
+        zone=low_zone,
+        case_type="CASE_1_SUPER_REVERSE",
+        curr_135m=bars_135[-1],
+        trigger_close_utc=trigger_close_utc,
+        snapshot=baseline_snap,
+    )
+    assert len(near_limit_msg) <= 4096
+    assert near_limit_msg.endswith(f"⚠️ <code>{huge_id}</code>")
+    assert "405m GATE" not in near_limit_msg
+
+    # Offline Test TG active sample vs N/A snapshot
+    test_tg_msg = format_bt7h_test_telegram_message(live_mode=True, now_utc=trigger_close_utc)
+    assert "🧪 <b>[TEST FORMAT]</b>" in test_tg_msg
+    assert test_tg_msg.splitlines()[-1] == "🟢 OK (LONG Allowed · Age 4, CCI -64)"
+

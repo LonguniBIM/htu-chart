@@ -188,6 +188,21 @@ class DispatchCycleStats:
     failed: int = 0
 
 
+def compute_scanner_405m_closed_corrupted(
+    bars_405m: Sequence[OHLCVBar],
+    trigger_close_utc: int,
+    defective_405: Sequence[tuple[int, int]],
+) -> bool:
+    """Return True if closed 405m [bars[0].time, trigger_close_utc) intersects defective_405."""
+    if bars_405m:
+        return bar_intersects_ranges(
+            bars_405m[0].time,
+            trigger_close_utc,
+            defective_405,
+        )
+    return any(start_ts < trigger_close_utc for start_ts, _ in defective_405)
+
+
 class AlertService:
     """Coordinates AlertEngine, SQLite transactional outbox, TelegramClient, and key reminders."""
 
@@ -876,6 +891,11 @@ class AlertService:
         )
         if len(bars_405m) < 2:
             return []
+        closed_corrupted_405m = compute_scanner_405m_closed_corrupted(
+            bars_405m,
+            trigger_close_utc,
+            defective_405,
+        )
 
         horizon_405_end = latest_closed_bucket_end_utc(
             trigger_close_utc,
@@ -1046,6 +1066,7 @@ class AlertService:
                 curr_135m=curr_135m,
                 trigger_close_utc=trigger_close_utc,
                 snapshot=snapshot,
+                gate_405m_closed_corrupted=closed_corrupted_405m,
             )
             created_at_utc = self._clock()
             effective_ttl = max(1, int(self._settings.alert_ttl_seconds))

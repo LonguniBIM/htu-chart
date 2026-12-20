@@ -5,17 +5,27 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import logging
 import math
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 from app.engine.alert_engine import format_vn_timestamp
 from app.engine.bt7h import BT7H_CALCULATION_VERSION, BT7HZone
-from app.engine.indicators import TrendMagicPoint, TrendMagicState, step_trend_magic
-from app.engine.instruments import infer_root_symbol
+from app.engine.indicators import (
+    TrendMagic405mAgeCertainty,
+    TrendMagic405mGate,
+    TrendMagicPoint,
+    TrendMagicState,
+    compute_canonical_405m_gate_from_bars,
+    evaluate_trend_magic_405m_gate,
+    format_gate_405m_cci_display,
+    step_trend_magic,
+)
+from app.engine.instruments import infer_asset_class, infer_root_symbol
 from app.engine.ohlcv import DEFAULT_MAX_FUTURE_SKEW_SEC, OHLCVBar, validate_ohlcv_bar
 from app.engine.session_calendar import (
     NY_TZ,
@@ -75,6 +85,8 @@ _TM_DIR_CELLS: dict[str, str] = {
     "BULL": "  🟢",
     "BEAR": "  🔴",
 }
+_TELEGRAM_HTML_MAX_CHARS = 4096
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -93,6 +105,10 @@ class BT7HTfSnapshot:
     vol_ratio: float | None
     bar_dir: Literal["BULL", "BEAR"] | None
     source_bar_close_utc: int | None
+    tm_age: int | None = None
+    age_certainty: TrendMagic405mAgeCertainty = "unavailable"
+    gate_cci: float | None = None
+    gate_tm_dir: Literal["bull", "bear"] | None = None
 
 
 @dataclass(frozen=True)
@@ -486,6 +502,36 @@ def _compute_single_tf_snapshot(
     )
 
 
+def _derive_optional_405m_gate_fields(
+    *,
+    bars_405m: Sequence[OHLCVBar],
+    trigger_close_utc: int,
+    root_symbol: str | None,
+    contract_id: str,
+) -> tuple[int | None, TrendMagic405mAgeCertainty, float | None, Literal["bull", "bear"] | None]:
+    expected_405_close = latest_closed_bucket_end_utc(
+        trigger_close_utc,
+        "405m",
+        root_symbol=root_symbol,
+    )
+    gate = compute_canonical_405m_gate_from_bars(
+        bars_405m,
+        root_symbol=root_symbol,
+        asset_class=infer_asset_class(root_symbol, contract_id),
+        effective_as_of_utc=trigger_close_utc,
+        expected_closed_end_utc=expected_405_close,
+        closed_corrupted=False,
+    )
+    if (
+        gate.age_certainty in {"exact", "lower_bound"}
+        and gate.tm_age is not None
+        and gate.cci is not None
+        and gate.tm_dir in {"bull", "bear"}
+    ):
+        return gate.tm_age, gate.age_certainty, gate.cci, gate.tm_dir
+    return None, "unavailable", None, None
+
+
 def build_mtf_feature_snapshot(
     *,
     bars_by_tf: Mapping[str, Sequence[OHLCVBar]],
@@ -561,6 +607,28 @@ def build_mtf_feature_snapshot(
         allow_nan=False,
     )
 
+    if "405m" in by_timeframe:
+        try:
+            tm_age, age_certainty, gate_cci, gate_tm_dir = _derive_optional_405m_gate_fields(
+                bars_405m=normalized_bars.get("405m", ()),
+                trigger_close_utc=safe_trigger_close,
+                root_symbol=eff_root,
+                contract_id=zone.contract_id,
+            )
+            by_timeframe["405m"] = replace(
+                by_timeframe["405m"],
+                tm_age=tm_age,
+                age_certainty=age_certainty,
+                gate_cci=gate_cci,
+                gate_tm_dir=gate_tm_dir,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Optional 405m Gate age/certainty derivation failed for contract=%s: %s",
+                zone.contract_id,
+                exc,
+            )
+
     return BT7HMtfSnapshot(
         by_timeframe=by_timeframe,
         zone_width_ticks=zone_width_ticks,
@@ -617,6 +685,128 @@ def _build_tm_table(snapshot: BT7HMtfSnapshot) -> str:
     return "\n".join([header_row, mid_border, *body_rows])
 
 
+def _format_405m_gate_telegram_line(
+    gate: TrendMagic405mGate,
+    *,
+    signal_direction: str,
+) -> str:
+    if gate.level == "unavailable":
+        if gate.asset_class == "FX":
+            return "⚪ 405m GATE [FX]: N/A"
+        if (
+            gate.reason_code == "age_unproven"
+            and gate.tm_age is not None
+            and gate.cci is not None
+        ):
+            cci_disp = format_gate_405m_cci_display(gate.cci, level=gate.level)
+            return f"⚪ 405m GATE [FUT]: N/A (Age ≥{gate.tm_age} unproven · CCI {cci_disp})"
+        return "⚪ 405m GATE [FUT]: N/A"
+
+    if signal_direction not in {"LONG", "SHORT"}:
+        return f"⚪ 405m GATE [{gate.asset_class}]: N/A"
+
+    if gate.asset_class == "FX":
+        if signal_direction == gate.blocked_direction:
+            return "🔴 COUNTER-TM405 — Avoid"
+        return "🟢 OK (Aligned TM405)"
+
+    age_disp = (
+        f"≥{gate.tm_age}"
+        if gate.age_certainty == "lower_bound"
+        else f"{gate.tm_age}"
+    )
+    cci_disp = format_gate_405m_cci_display(gate.cci, level=gate.level)
+    if gate.level == "block":
+        if signal_direction == gate.blocked_direction:
+            return f"🔴 NO {signal_direction} (Spike · CCI {cci_disp}) — Avoid"
+        return f"🟢 OK ({signal_direction} Allowed · Age {age_disp}, CCI {cci_disp})"
+    if gate.level == "caution":
+        if signal_direction == gate.affected_direction:
+            return f"🟡 CAUTION {signal_direction} (Late · Age {age_disp}, CCI {cci_disp})"
+        return f"🟢 OK ({signal_direction} Allowed · Age {age_disp}, CCI {cci_disp})"
+    return f"🟢 OK ({signal_direction} Allowed · Age {age_disp}, CCI {cci_disp})"
+
+
+def _try_append_405m_gate_line(
+    *,
+    base_message: str,
+    symbol: str | None,
+    contract_id: str,
+    zone: BT7HZone,
+    case_type: BT7HCaseType,
+    snapshot: BT7HMtfSnapshot,
+    gate_405m_closed_corrupted: bool = False,
+) -> str:
+    try:
+        asset_class = infer_asset_class(symbol, contract_id)
+        signal_direction = bt7h_direction_for_case(zone.kind, case_type)
+        snap_405 = snapshot.by_timeframe.get("405m")
+
+        eff_cci: float | None = None
+        eff_dir: Literal["bull", "bear"] | None = None
+        eff_age: int | None = None
+        eff_certainty: TrendMagic405mAgeCertainty = "unavailable"
+        if snap_405 is not None:
+            eff_cci = snap_405.gate_cci if snap_405.gate_cci is not None else snap_405.cci_20
+            if snap_405.gate_tm_dir in {"bull", "bear"}:
+                eff_dir = snap_405.gate_tm_dir
+            elif snap_405.tm_dir in {"BULL", "BEAR"}:
+                eff_dir = "bull" if snap_405.tm_dir == "BULL" else "bear"
+            eff_age = snap_405.tm_age
+            eff_certainty = snap_405.age_certainty
+
+        cci_valid = (
+            not gate_405m_closed_corrupted
+            and snap_405 is not None
+            and eff_certainty in {"exact", "lower_bound"}
+            and eff_age is not None
+            and not isinstance(eff_age, bool)
+            and eff_age >= 1
+            and eff_cci is not None
+            and not isinstance(eff_cci, bool)
+            and math.isfinite(eff_cci)
+            and eff_dir in {"bull", "bear"}
+        )
+
+        gate = evaluate_trend_magic_405m_gate(
+            asset_class=asset_class,
+            cci_valid=cci_valid,
+            tm_dir=eff_dir if cci_valid else None,
+            tm_age=eff_age if cci_valid else None,
+            age_certainty=eff_certainty if cci_valid else "unavailable",
+            cci=float(eff_cci) if (cci_valid and eff_cci is not None) else None,
+            source_status=(
+                "corrupted"
+                if gate_405m_closed_corrupted
+                else ("ok" if cci_valid else "no_data")
+            ),
+            source_bar_time=None,
+            source_bar_close_utc=(
+                None
+                if gate_405m_closed_corrupted or snap_405 is None
+                else snap_405.source_bar_close_utc
+            ),
+        )
+        gate_line = _format_405m_gate_telegram_line(gate, signal_direction=signal_direction)
+        safe_gate_line = html.escape(gate_line, quote=False)
+        enriched = f"{base_message}\n{safe_gate_line}"
+        if len(enriched) > _TELEGRAM_HTML_MAX_CHARS:
+            logger.warning(
+                "405m Gate Telegram enrichment exceeded %d chars (%d); "
+                "falling back to legacy message",
+                _TELEGRAM_HTML_MAX_CHARS,
+                len(enriched),
+            )
+            return base_message
+        return enriched
+    except Exception as exc:
+        logger.warning(
+            "405m Gate Telegram enrichment failed; falling back to legacy message: %s",
+            exc,
+        )
+        return base_message
+
+
 def format_bt7h_telegram_message(
     *,
     event_id: str,
@@ -628,6 +818,7 @@ def format_bt7h_telegram_message(
     curr_135m: OHLCVBar,
     trigger_close_utc: int,
     snapshot: BT7HMtfSnapshot,
+    gate_405m_closed_corrupted: bool = False,
 ) -> str:
     """Format a secret-free BT_7H 135m revert Telegram HTML grid notification (D-01)."""
     clean_contract = contract_id.strip().upper()
@@ -665,7 +856,7 @@ def format_bt7h_telegram_message(
     else:
         case_line = f"{case_icon} {safe_case_type} · <code>{safe_contract}</code>"
 
-    return "\n".join(
+    base_message = "\n".join(
         [
             f"🤖 <b>[{mode_label}] {safe_header_symbol} · {safe_zone_label}</b>",
             case_line,
@@ -681,6 +872,15 @@ def format_bt7h_telegram_message(
             f"VN: {safe_vn}",
             f"⚠️ <code>{safe_event_id}</code>",
         ]
+    )
+    return _try_append_405m_gate_line(
+        base_message=base_message,
+        symbol=clean_symbol,
+        contract_id=clean_contract,
+        zone=zone,
+        case_type=case_type,
+        snapshot=snapshot,
+        gate_405m_closed_corrupted=gate_405m_closed_corrupted,
     )
 
 
@@ -713,20 +913,30 @@ def format_bt7h_test_telegram_message(*, live_mode: bool, now_utc: int) -> str:
         is_closed=True,
     )
 
-    def _sample_tf(tf: str, tm_dir: Literal["BULL", "BEAR"], tm_value: float) -> BT7HTfSnapshot:
+    def _sample_tf(
+        tf: str,
+        tm_dir: Literal["BULL", "BEAR"],
+        tm_value: float,
+        *,
+        cci_20: float | None = None,
+        tm_age: int | None = None,
+        age_certainty: TrendMagic405mAgeCertainty = "unavailable",
+    ) -> BT7HTfSnapshot:
         return BT7HTfSnapshot(
             timeframe=tf,
             tm_value=tm_value,
             tm_dir=tm_dir,
             tm_dist_ticks=None,
             tm_bars_since_flip=None,
-            cci_20=None,
+            cci_20=cci_20,
             atr_5=None,
             volume=None,
             vol_sma20=None,
             vol_ratio=None,
             bar_dir=None,
             source_bar_close_utc=None,
+            tm_age=tm_age,
+            age_certainty=age_certainty,
         )
 
     sample_snapshot = BT7HMtfSnapshot(
@@ -734,7 +944,14 @@ def format_bt7h_test_telegram_message(*, live_mode: bool, now_utc: int) -> str:
             "15m": _sample_tf("15m", "BULL", 7388.5),
             "45m": _sample_tf("45m", "BULL", 7385.25),
             "135m": _sample_tf("135m", "BULL", 7379.0),
-            "405m": _sample_tf("405m", "BEAR", 7412.5),
+            "405m": _sample_tf(
+                "405m",
+                "BEAR",
+                7412.5,
+                cci_20=-64.0,
+                tm_age=4,
+                age_certainty="exact",
+            ),
         },
         zone_width_ticks=185.0,
         sweep_depth_ticks=12.0,

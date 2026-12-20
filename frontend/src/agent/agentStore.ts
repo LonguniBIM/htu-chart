@@ -45,6 +45,7 @@ import {
   type StatusResponse,
   type TableSnapshotToken,
   type Timeframe,
+  type TrendMagic405mGate,
   type TrendMagicMtfTableRowStatus,
   type WsAgentContextUpdateMessage,
   type WsAgentIndicatorsUpdateMessage,
@@ -709,6 +710,94 @@ function isValidMtfTableAtCursor(
   return true;
 }
 
+const VALID_GATE_LEVELS = new Set(["ok", "caution", "block", "unavailable"]);
+const VALID_GATE_REASON_CODES = new Set([
+  "ok",
+  "cci_spike",
+  "late_trend",
+  "age_unproven",
+  "fx_tm405_align",
+  "unavailable",
+]);
+const VALID_GATE_AGE_CERTAINTIES = new Set(["exact", "lower_bound", "unavailable"]);
+const VALID_GATE_DIRECTIONS = new Set(["LONG", "SHORT"]);
+
+function sanitizeGate405mAtCursor(
+  rawGate: unknown,
+  cursorTime: number | null,
+  expectedCutoff: number | null,
+): TrendMagic405mGate | undefined {
+  if (typeof rawGate !== "object" || rawGate === null) {
+    return undefined;
+  }
+  const g = rawGate as Record<string, unknown>;
+  if (
+    (g.asset_class !== "FUT" && g.asset_class !== "FX") ||
+    typeof g.rule_profile !== "string" ||
+    !g.rule_profile.trim() ||
+    typeof g.level !== "string" ||
+    !VALID_GATE_LEVELS.has(g.level) ||
+    typeof g.reason_code !== "string" ||
+    !VALID_GATE_REASON_CODES.has(g.reason_code) ||
+    typeof g.action_label !== "string" ||
+    !g.action_label.trim() ||
+    !Array.isArray(g.allowed_directions) ||
+    g.allowed_directions.some((d) => typeof d !== "string" || !VALID_GATE_DIRECTIONS.has(d)) ||
+    (g.blocked_direction !== null &&
+      (typeof g.blocked_direction !== "string" || !VALID_GATE_DIRECTIONS.has(g.blocked_direction))) ||
+    (g.affected_direction !== null &&
+      (typeof g.affected_direction !== "string" || !VALID_GATE_DIRECTIONS.has(g.affected_direction))) ||
+    (g.tm_dir !== null && g.tm_dir !== "bull" && g.tm_dir !== "bear") ||
+    (g.tm_age !== null &&
+      (typeof g.tm_age !== "number" || !Number.isInteger(g.tm_age) || g.tm_age < 1)) ||
+    typeof g.age_certainty !== "string" ||
+    !VALID_GATE_AGE_CERTAINTIES.has(g.age_certainty) ||
+    (g.cci !== null && (typeof g.cci !== "number" || !Number.isFinite(g.cci))) ||
+    typeof g.show_exhaustion_metrics !== "boolean" ||
+    typeof g.source_status !== "string" ||
+    !VALID_MTF_ROW_STATUSES.has(g.source_status as TrendMagicMtfTableRowStatus)
+  ) {
+    return undefined;
+  }
+
+  const sourceStatus = g.source_status as TrendMagicMtfTableRowStatus;
+  const sourceBarTime = g.source_bar_time;
+  const sourceBarCloseUtc = g.source_bar_close_utc;
+
+  if (sourceStatus === "no_data" || sourceStatus === "corrupted") {
+    if (sourceBarTime !== null || sourceBarCloseUtc !== null || g.level !== "unavailable") {
+      return undefined;
+    }
+  } else {
+    if (
+      typeof sourceBarTime !== "number" ||
+      !Number.isInteger(sourceBarTime) ||
+      typeof sourceBarCloseUtc !== "number" ||
+      !Number.isInteger(sourceBarCloseUtc) ||
+      sourceBarTime >= sourceBarCloseUtc
+    ) {
+      return undefined;
+    }
+    if (sourceStatus === "ok") {
+      if (g.level === "unavailable" && g.reason_code !== "age_unproven") {
+        return undefined;
+      }
+    } else if (g.level !== "unavailable") {
+      return undefined;
+    }
+    if (cursorTime !== null) {
+      if (expectedCutoff === null || !Number.isInteger(expectedCutoff) || sourceBarCloseUtc > expectedCutoff) {
+        return undefined;
+      }
+    }
+  }
+
+  return {
+    ...(g as unknown as TrendMagic405mGate),
+    allowed_directions: [...(g.allowed_directions as TrendMagic405mGate["allowed_directions"])],
+  };
+}
+
 function filterTablesAtReplayCursor(
   rawTables: readonly AgentIndicatorTable[] | undefined,
   cursorTime: number | null,
@@ -717,12 +806,29 @@ function filterTablesAtReplayCursor(
   if (rawTables === undefined) {
     return undefined;
   }
+  const expectedCutoff =
+    cursorTime !== null &&
+    meta?.expectedReplayCutoffUtc !== undefined &&
+    meta.expectedReplayCutoffUtc !== null &&
+    Number.isInteger(meta.expectedReplayCutoffUtc)
+      ? meta.expectedReplayCutoffUtc
+      : null;
+
   return rawTables
     .filter((tbl) => isValidMtfTableAtCursor(tbl, cursorTime, meta))
-    .map((tbl) => ({
-      ...tbl,
-      rows: tbl.rows.map((row) => ({ ...row })),
-    }));
+    .map((tbl) => {
+      const sanitizedGate = sanitizeGate405mAtCursor(tbl.gate_405m, cursorTime, expectedCutoff);
+      const nextTable: AgentIndicatorTable = {
+        ...tbl,
+        rows: tbl.rows.map((row) => ({ ...row })),
+      };
+      if (sanitizedGate !== undefined) {
+        nextTable.gate_405m = sanitizedGate;
+      } else {
+        delete nextTable.gate_405m;
+      }
+      return nextTable;
+    });
 }
 
 export function filterAgentOutputsByReplayCursor(

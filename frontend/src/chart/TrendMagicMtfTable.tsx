@@ -2,6 +2,8 @@ import type { CSSProperties } from "react";
 import type {
   AgentIndicatorTable,
   MtfTablePosition,
+  TrendMagic405mGate,
+  TrendMagic405mGateLevel,
   TrendMagicMtfTableRow,
   TrendMagicMtfTableRowStatus,
 } from "../api/types";
@@ -65,6 +67,50 @@ function formatMtfLevel(level: number | null, precisionDigits: number): string {
 
 function stopPointerPropagation(event: { stopPropagation: () => void }): void {
   event.stopPropagation();
+}
+
+function formatGateCci(cci: number | null, level: TrendMagic405mGateLevel): string {
+  if (cci === null || !Number.isFinite(cci)) {
+    return "—";
+  }
+  if (level === "block" && Math.abs(cci) < 130.5) {
+    return cci > 0 ? ">130" : "<-130";
+  }
+  const rounded = Math.round(cci);
+  if (rounded === 0) {
+    return "+0";
+  }
+  return rounded > 0 ? `+${rounded}` : `${rounded}`;
+}
+
+function formatGateMetricsLine(gate: TrendMagic405mGate): string {
+  if (gate.asset_class === "FX" || !gate.show_exhaustion_metrics) {
+    const arrow = gate.tm_dir === "bull" ? "↑" : gate.tm_dir === "bear" ? "↓" : "—";
+    return `405m FX · TM405 ${arrow}`;
+  }
+  if (
+    gate.tm_age === null ||
+    gate.cci === null ||
+    gate.age_certainty === "unavailable"
+  ) {
+    return "405m FUT · Age — · CCI —";
+  }
+  const ageText = gate.age_certainty === "lower_bound" ? `≥${gate.tm_age}` : `${gate.tm_age}`;
+  const cciText = formatGateCci(gate.cci, gate.level);
+  return `405m FUT · Age ${ageText} · CCI ${cciText}`;
+}
+
+function formatGateTooltip(gate: TrendMagic405mGate): string {
+  if (gate.cci === null || !Number.isFinite(gate.cci)) {
+    return `405m Gate [${gate.asset_class}] · ${gate.source_status}`;
+  }
+  const ageText =
+    gate.tm_age === null
+      ? "—"
+      : gate.age_certainty === "lower_bound"
+        ? `≥${gate.tm_age}`
+        : `${gate.tm_age}`;
+  return `405m Gate [${gate.asset_class}] · CCI ${gate.cci.toFixed(2)} · Age ${ageText} (${gate.age_certainty}) · ${gate.reason_code}`;
 }
 
 export function TrendMagicMtfTable({
@@ -152,6 +198,19 @@ export function TrendMagicMtfTable({
           })}
         </tbody>
       </table>
+      {table.gate_405m && (
+        <div
+          className="tm-mtf-gate"
+          data-level={table.gate_405m.level}
+          data-reason={table.gate_405m.reason_code}
+          title={formatGateTooltip(table.gate_405m)}
+        >
+          <div className="tm-mtf-gate__metrics">{formatGateMetricsLine(table.gate_405m)}</div>
+          <div className={`tm-mtf-gate__pill tm-mtf-gate__pill--${table.gate_405m.level}`}>
+            {table.gate_405m.action_label}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

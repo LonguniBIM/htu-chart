@@ -34,7 +34,7 @@ from app.engine.session_calendar import (
 )
 from app.main import create_app
 from app.notify.telegram import TelegramClient
-from app.services.alert_service import AlertService
+from app.services.alert_service import AlertService, compute_scanner_405m_closed_corrupted
 from app.services.live_feed_service import LiveFeedService
 from app.services.ws_broadcaster import WsBroadcaster
 from app.storage.parquet_store import ParquetStore
@@ -6412,3 +6412,426 @@ async def test_sqlite_bt7h_historical_refresh_clears_recoverable_mtf_flags_prese
         assert flags_after["defective_135m_bar"] is True
     finally:
         store.close()
+
+
+def test_405m_gate_scanner_empty_bars_pure_adapter_predicate() -> None:
+    """Contract: DR-001 pure scanner closed_corrupted predicate handles empty and non-empty
+    bars_405m with strict half-open [start, end) boundary semantics.
+
+    Defect caught: Off-by-one boundary on trigger_close_utc or bars_405m[0].time, or crashing
+    when bars_405m is empty.
+    """
+    assert compute_scanner_405m_closed_corrupted([], 200, [(200, 230)]) is False
+    assert compute_scanner_405m_closed_corrupted([], 200, [(199, 230)]) is True
+    assert compute_scanner_405m_closed_corrupted([], 200, []) is False
+
+    b1 = OHLCVBar(100, 6000.0, 6002.0, 5998.0, 6001.0, 10.0, is_closed=True)
+    b2 = OHLCVBar(150, 6001.0, 6003.0, 5999.0, 6002.0, 10.0, is_closed=True)
+    assert compute_scanner_405m_closed_corrupted([b1, b2], 200, [(50, 100), (200, 230)]) is False
+    assert compute_scanner_405m_closed_corrupted([b1, b2], 200, [(120, 140)]) is True
+    assert compute_scanner_405m_closed_corrupted([b1, b2], 200, [(199, 230)]) is True
+
+
+async def _run_scanner_gate_scenario(
+    tmp_path: Path,
+    *,
+    scenario: str,
+    fault_mode: str = "none",
+    retry_once: bool = False,
+    monkeypatch: pytest.MonkeyPatch | None = None,
+) -> dict[str, Any]:
+    """Run AlertService live scanner over 23 tradable 405m bars yielding both REVERSE & BREAK."""
+    import app.engine.bt7h_signals as bt7h_sig_mod
+
+    cid = "CON.F.US.MES.Z26"
+    bars_405_rev: list[OHLCVBar] = []
+    cur_r = first_bucket_open_at_or_after(_et_ts(2026, 11, 1, 18, 0), "405m")
+    while len(bars_405_rev) < 24:
+        b_open, b_end = bucket_bounds(cur_r, "405m", root_symbol="MES")
+        if has_open_session_in_range(b_open, b_end, root_symbol="MES"):
+            idx = len(bars_405_rev)
+            if idx < 20:
+                op = 5989.5 + (idx % 2) * 0.5
+                cl = op + 0.5
+                bars_405_rev.append(
+                    OHLCVBar(b_open, op, cl + 1.0, op - 1.0, cl, 100.0, is_closed=True)
+                )
+            elif idx == 20:
+                # Green anchor for HIGH zone: mid_body = 6010
+                bars_405_rev.append(
+                    OHLCVBar(b_open, 6000.0, 6021.0, 5999.0, 6020.0, 120.0, is_closed=True)
+                )
+            elif idx == 21:
+                # Red confirms HIGH zone [5990, 6018], mid = 6004 (< 6010), flips TM to BEAR
+                bars_405_rev.append(
+                    OHLCVBar(b_open, 6018.0, 6019.0, 5989.0, 5990.0, 120.0, is_closed=True)
+                )
+            elif idx == 22:
+                # Red anchor for LOW zone: mid_body = 5985
+                bars_405_rev.append(
+                    OHLCVBar(b_open, 5990.0, 5991.0, 5979.0, 5980.0, 120.0, is_closed=True)
+                )
+            else:
+                # idx == 23 (closes 17:00 ET before maintenance gap): LOW zone [5980, 6002], BULL
+                bars_405_rev.append(
+                    OHLCVBar(b_open, 5980.0, 6003.0, 5979.0, 6002.0, 120.0, is_closed=True)
+                )
+        cur_r = first_bucket_open_at_or_after(b_end, "405m")
+
+    # Bar 24 (opens 18:00 ET after maintenance break): closes at 6006 (> HIGH mid 6004)
+    prev_405_close = bucket_bounds(bars_405_rev[-1].time, "405m", root_symbol="MES")[1]
+    next_open = first_bucket_open_at_or_after(prev_405_close, "405m")
+    while True:
+        b_open, b_end = bucket_bounds(next_open, "405m", root_symbol="MES")
+        if has_open_session_in_range(b_open, b_end, root_symbol="MES"):
+            bar_405_22 = OHLCVBar(b_open, 5995.0, 6008.0, 5992.0, 6006.0, 150.0, is_closed=True)
+            break
+        next_open = first_bucket_open_at_or_after(b_end, "405m")
+
+    # 135m bars inside & after bar_405_22:
+    # 135m[1] (s1) triggers CASE_1 REVERSE on LOW; 135m[3] (s3) triggers CASE_5 POST_BREAK on HIGH.
+    s0 = bar_405_22.time
+    _, s1 = bucket_bounds(s0, "135m", root_symbol="MES")
+    _, s2 = bucket_bounds(s1, "135m", root_symbol="MES")
+    _, s1_end = bucket_bounds(s1, "135m", root_symbol="MES")
+    _, s2_end = bucket_bounds(s2, "135m", root_symbol="MES")
+    assert s2_end == bucket_bounds(bar_405_22.time, "405m", root_symbol="MES")[1]
+    s3, s3_end = bucket_bounds(
+        first_bucket_open_at_or_after(s2_end, "135m"), "135m", root_symbol="MES"
+    )
+
+    bar_135_0 = OHLCVBar(s0, 5995.0, 5997.0, 5992.0, 5994.0, 80.0, is_closed=True)
+    bar_135_rev = OHLCVBar(s1, 5993.0, 6007.0, 5990.0, 6006.0, 90.0, is_closed=True)
+    bar_135_mid = OHLCVBar(s2, 6005.0, 6007.0, 6004.5, 6006.5, 85.0, is_closed=True)
+    # 135m[3]: prev=6006.5 (>6004), open=6007, low=6004.5 (<=6018), close=6005 (<open, >=6004)
+    bar_135_brk = OHLCVBar(s3, 6007.0, 6008.0, 6004.5, 6005.0, 95.0, is_closed=True)
+
+    clock = _MutableClock(s1_end + 5)
+    run_dir = tmp_path / f"{scenario}_{fault_mode}_{int(retry_once)}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    settings = Settings(
+        data_dir=run_dir / "data",
+        app_password_hash=TEST_PASSWORD_HASH,
+        telegram_bot_token="123456:tg-gate-secret",
+        telegram_chat_id="-100999888777",
+        alert_retry_backoff_sec=[0.01],
+        alert_max_retries=2,
+    )
+    sqlite_store = SqliteStore(run_dir / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+    sent_texts: list[str] = []
+    send_attempts = 0
+
+    async def tg_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal send_attempts
+        send_attempts += 1
+        if retry_once and send_attempts in (1, 3):
+            return httpx.Response(500, json={"ok": False, "description": "transient 500"})
+        payload = json.loads(request.content.decode("utf-8"))
+        sent_texts.append(payload["text"])
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": send_attempts}})
+
+    try:
+        key_405 = StorageDatasetKey("topstepx", True, cid, "405m")
+        await parquet_store.upsert_bars(
+            key_405,
+            [*bars_405_rev, bar_405_22],
+            root_symbol="MES",
+            now_utc=s3_end + 60,
+        )
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", True, cid, "135m"),
+            [bar_135_0, bar_135_rev, bar_135_mid, bar_135_brk],
+            root_symbol="MES",
+            now_utc=s3_end + 60,
+        )
+
+        # Configure coverage defects for 405m
+        start_405 = bars_405_rev[0].time
+        if scenario == "external_exact_touch":
+            # Strictly outside [start_405, trigger_close_utc) for BOTH triggers (s1_end, s3_end)
+            await sqlite_store.record_coverage(
+                key_405, start_405 - 50, start_405, status="CORRUPTED"
+            )
+            await sqlite_store.record_coverage(key_405, s3_end, s3_end + 30, status="CORRUPTED")
+        elif scenario == "repaired_pgap":
+            # Repaired PROVIDER_GAP inside [start_405, s1_end) covered by COMPLETE 15m spans
+            gap_s = bars_405_rev[3].time
+            gap_e = bucket_bounds(gap_s, "405m", root_symbol="MES")[1]
+            await sqlite_store.record_coverage(key_405, gap_s, gap_e, status="PROVIDER_GAP")
+            await sqlite_store.record_coverage(
+                StorageDatasetKey("topstepx", True, cid, "15m"),
+                gap_s,
+                gap_e,
+                status="COMPLETE",
+            )
+            b3 = bars_405_rev[3]
+            sub_15s: list[OHLCVBar] = []
+            c15 = gap_s
+            while c15 < gap_e:
+                sub_15s.append(
+                    OHLCVBar(
+                        c15,
+                        b3.open,
+                        b3.high,
+                        b3.low,
+                        b3.close,
+                        b3.volume / 27.0,
+                        is_closed=True,
+                    )
+                )
+                c15 += 900
+            await parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", True, cid, "15m"),
+                sub_15s,
+                root_symbol="MES",
+                now_utc=s3_end + 60,
+            )
+        elif scenario == "interior_defect":
+            # Maintenance-break defect between bar 3 and bar 4 touches zero 405m bars
+            day1_close = bucket_bounds(bars_405_rev[3].time, "405m", root_symbol="MES")[1]
+            await sqlite_store.record_coverage(
+                key_405, day1_close + 60, day1_close + 120, status="CORRUPTED"
+            )
+        elif scenario == "crossing_defect":
+            # Defect crossing s3_end [s3_end - 1, s3_end + 30) touches zero closed 405m bars
+            await sqlite_store.record_coverage(
+                key_405, s3_end - 1, s3_end + 30, status="CORRUPTED"
+            )
+        elif scenario == "interior_bar_defect":
+            # Interior defect touching an early closed bar [bars_405_rev[2].time, +60)
+            await sqlite_store.record_coverage(
+                key_405, bars_405_rev[2].time, bars_405_rev[2].time + 60, status="CORRUPTED"
+            )
+
+        up_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"success": True}))
+        )
+        tg_http = httpx.AsyncClient(transport=httpx.MockTransport(tg_handler))
+        try:
+            auth = TopstepAuthService(settings, up_http)
+            engine = AlertEngine(scanner_enabled=True)
+            tg_client = TelegramClient(settings, tg_http)
+            alert_svc = AlertService(
+                settings,
+                engine,
+                sqlite_store,
+                tg_client,
+                auth,
+                parquet_store=parquet_store,
+                clock=clock,
+            )
+
+            ctx_mp = monkeypatch.context() if monkeypatch is not None else None
+            if ctx_mp is not None:
+                ctx_mp.__enter__()
+            try:
+                if fault_mode == "derive_fail" and monkeypatch is not None:
+                    def _boom_derive(**_kw: Any) -> Any:
+                        raise RuntimeError("injected derive fail")
+
+                    monkeypatch.setattr(
+                        bt7h_sig_mod, "_derive_optional_405m_gate_fields", _boom_derive
+                    )
+                elif fault_mode == "format_fail" and monkeypatch is not None:
+                    def _boom_fmt(*_a: Any, **_kw: Any) -> str:
+                        raise RuntimeError("injected format fail")
+
+                    monkeypatch.setattr(
+                        bt7h_sig_mod, "_format_405m_gate_telegram_line", _boom_fmt
+                    )
+
+                # Trigger 1: REVERSE (CASE_1_SUPER_REVERSE) at s1_end
+                res_rev = await alert_svc.handle_bar_signal(
+                    AggregatedBarEvent(cid, True, "135m", bar_135_rev, root_symbol="MES"),
+                    tag=None,
+                )
+                assert len(res_rev) == 1
+                await alert_svc.process_once()
+                if retry_once:
+                    clock.now += 2
+                    await alert_svc.process_once()
+
+                # Trigger 2: BREAK (CASE_5_POST_BREAK) at s3_end
+                clock.now = s3_end + 5
+                res_brk = await alert_svc.handle_bar_signal(
+                    AggregatedBarEvent(cid, True, "135m", bar_135_brk, root_symbol="MES"),
+                    tag=None,
+                )
+                assert len(res_brk) == 1
+                await alert_svc.process_once()
+                if retry_once:
+                    clock.now += 2
+                    await alert_svc.process_once()
+            finally:
+                if ctx_mp is not None:
+                    ctx_mp.__exit__(None, None, None)
+
+            events = await sqlite_store.list_bt7h_signal_events(contract_id=cid)
+            events_by_case = {e.case_type: e for e in events}
+            with sqlite3.connect(run_dir / "meta.db") as conn:
+                claims = conn.execute(
+                    "SELECT zone_id, claim_group, first_event_id "
+                    "FROM bt7h_zone_alert_claims ORDER BY claim_group"
+                ).fetchall()
+                outbox_rows = conn.execute(
+                    "SELECT strategy_version, status, attempt_count, payload_text "
+                    "FROM alert_outbox ORDER BY id"
+                ).fetchall()
+
+            return {
+                "events_by_case": events_by_case,
+                "claims": claims,
+                "outbox_rows": outbox_rows,
+                "sent_texts": sent_texts,
+                "send_attempts": send_attempts,
+            }
+        finally:
+            await tg_http.aclose()
+            await up_http.aclose()
+    finally:
+        sqlite_store.close()
+
+
+async def test_405m_gate_dr001_dr_new_01_scanner_scoping_and_legacy_sqlite_parity(
+    tmp_path: Path,
+) -> None:
+    """Contract: DR-001 & DR-NEW-01 scanner cutoff/window scoping keeps usable non-N/A Gate on
+    exact-touch external defects and repaired provider gaps, degrades to N/A on interior/crossing
+    defects, and preserves 100% legacy bt7h_signal_events.quality_flags_json and semantic
+    event/claim parity across REVERSE and BREAK with zero ephemeral Gate keys in SQLite.
+
+    Defect caught: Transient closed_405m_corrupted leaking into quality_flags_json/SQLite,
+    dataset-wide defective_405m_coverage corrupting Gate on external/repaired spans, or missing
+    degradation on interior/crossing defects.
+    """
+    baseline = await _run_scanner_gate_scenario(tmp_path, scenario="baseline_clean")
+    ext_touch = await _run_scanner_gate_scenario(tmp_path, scenario="external_exact_touch")
+    repaired = await _run_scanner_gate_scenario(tmp_path, scenario="repaired_pgap")
+    interior = await _run_scanner_gate_scenario(tmp_path, scenario="interior_defect")
+    crossing = await _run_scanner_gate_scenario(tmp_path, scenario="crossing_defect")
+    interior_bar = await _run_scanner_gate_scenario(tmp_path, scenario="interior_bar_defect")
+
+    # Baseline, exact-touch, and repaired gap emit usable non-N/A Gate on REVERSE & BREAK
+    for name, res in (("baseline", baseline), ("ext_touch", ext_touch), ("repaired", repaired)):
+        assert len(res["sent_texts"]) == 2, name
+        assert "🟢 OK (LONG Allowed ·" in res["sent_texts"][0], name
+        assert "🔴 NO LONG (Spike ·" in res["sent_texts"][1], name
+        assert "405m GATE [FUT]: N/A" not in res["sent_texts"][0], name
+        assert "405m GATE [FUT]: N/A" not in res["sent_texts"][1], name
+
+    # Interior non-bar & interior bar defects degrade Gate to N/A on both REVERSE & BREAK
+    for name, res in (("interior", interior), ("interior_bar", interior_bar)):
+        assert len(res["sent_texts"]) == 2, name
+        assert res["sent_texts"][0].endswith("\n⚪ 405m GATE [FUT]: N/A"), name
+        assert res["sent_texts"][1].endswith("\n⚪ 405m GATE [FUT]: N/A"), name
+
+    # Crossing defect [s3_end - 1, s3_end + 30) leaves REVERSE at s1_end OK and degrades BREAK
+    assert len(crossing["sent_texts"]) == 2
+    assert "🟢 OK (LONG Allowed ·" in crossing["sent_texts"][0]
+    assert crossing["sent_texts"][1].endswith("\n⚪ 405m GATE [FUT]: N/A")
+
+    # Exact SQLite quality_flags_json and semantic parity on identical underlying coverage
+    assert ext_touch["claims"] == crossing["claims"]
+    assert baseline["claims"] == repaired["claims"]
+    assert len(ext_touch["claims"]) == 2  # 1 BREAK + 1 REVERSE
+
+    for case_name in ("CASE_1_SUPER_REVERSE", "CASE_5_POST_BREAK"):
+        ev_ext = ext_touch["events_by_case"][case_name]
+        ev_int = interior["events_by_case"][case_name]
+        ev_cross = crossing["events_by_case"][case_name]
+        assert ev_ext.event_id == ev_cross.event_id
+        assert ev_ext.zone_kind == ev_cross.zone_kind
+        assert ev_ext.case_type == ev_cross.case_type
+        assert ev_ext.is_first_in_zone == ev_cross.is_first_in_zone
+        assert ev_ext.telegram_sent == ev_cross.telegram_sent
+        assert json.loads(ev_ext.quality_flags_json) == json.loads(ev_cross.quality_flags_json)
+        assert ev_ext.tm_405m_value == ev_cross.tm_405m_value
+        assert ev_ext.tm_405m_dir == ev_cross.tm_405m_dir
+        assert ev_ext.cci_405m == ev_cross.cci_405m
+        assert ev_ext.tm_405m_bars_since_flip == ev_cross.tm_405m_bars_since_flip
+
+        ev_base = baseline["events_by_case"][case_name]
+        ev_rep = repaired["events_by_case"][case_name]
+        assert ev_base.event_id == ev_rep.event_id
+        assert ev_base.tm_405m_value == ev_rep.tm_405m_value
+        assert ev_base.tm_405m_dir == ev_rep.tm_405m_dir
+        assert ev_base.cci_405m == ev_rep.cci_405m
+        assert ev_base.tm_405m_bars_since_flip == ev_rep.tm_405m_bars_since_flip
+        assert "defective_405m_coverage" not in json.loads(ev_rep.quality_flags_json)
+
+        # No ephemeral Gate key may ever enter SQLite quality_flags_json
+        for ev in (
+            ev_base,
+            ev_rep,
+            ev_ext,
+            ev_int,
+            ev_cross,
+            interior_bar["events_by_case"][case_name],
+        ):
+            parsed_flags = json.loads(ev.quality_flags_json)
+            for forbidden_key in (
+                "closed_405m_corrupted",
+                "gate_405m",
+                "gate_405m_closed_corrupted",
+            ):
+                assert forbidden_key not in parsed_flags
+
+
+async def test_405m_gate_dr003_service_fault_injection_reverse_and_break_and_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: DR-003 injected failures in optional 405m derivation or Gate formatter never
+    block alert emission, alter event_id/claims/quality_flags_json, or break outbox dedup/retries
+    across both REVERSE and BREAK.
+
+    Defect caught: Gate enrichment exception aborting scanner persistence or breaking outbox retry.
+    """
+    baseline = await _run_scanner_gate_scenario(
+        tmp_path, scenario="baseline_clean", fault_mode="none", retry_once=True
+    )
+    derive_fail = await _run_scanner_gate_scenario(
+        tmp_path,
+        scenario="baseline_clean",
+        fault_mode="derive_fail",
+        retry_once=True,
+        monkeypatch=monkeypatch,
+    )
+    format_fail = await _run_scanner_gate_scenario(
+        tmp_path,
+        scenario="baseline_clean",
+        fault_mode="format_fail",
+        retry_once=True,
+        monkeypatch=monkeypatch,
+    )
+
+    assert baseline["claims"] == derive_fail["claims"] == format_fail["claims"]
+    for res in (baseline, derive_fail, format_fail):
+        assert res["send_attempts"] == 4  # 2 events x (1 failed 500 + 1 retry 200)
+        assert len(res["sent_texts"]) == 2
+        assert all(row[1] == "DELIVERED" and row[2] == 2 for row in res["outbox_rows"])
+        assert [row[0] for row in res["outbox_rows"]] == [row[0] for row in baseline["outbox_rows"]]
+
+    for case_name in ("CASE_1_SUPER_REVERSE", "CASE_5_POST_BREAK"):
+        ev_b = baseline["events_by_case"][case_name]
+        ev_d = derive_fail["events_by_case"][case_name]
+        ev_f = format_fail["events_by_case"][case_name]
+        assert ev_b.event_id == ev_d.event_id == ev_f.event_id
+        assert (
+            json.loads(ev_b.quality_flags_json)
+            == json.loads(ev_d.quality_flags_json)
+            == json.loads(ev_f.quality_flags_json)
+        )
+
+    assert derive_fail["sent_texts"][0].endswith("\n⚪ 405m GATE [FUT]: N/A")
+    assert derive_fail["sent_texts"][1].endswith("\n⚪ 405m GATE [FUT]: N/A")
+    assert "405m GATE" not in format_fail["sent_texts"][0]
+    assert "405m GATE" not in format_fail["sent_texts"][1]
+    assert format_fail["sent_texts"][0].endswith(
+        f"⚠️ <code>{format_fail['events_by_case']['CASE_1_SUPER_REVERSE'].event_id}</code>"
+    )
+    assert format_fail["sent_texts"][1].endswith(
+        f"⚠️ <code>{format_fail['events_by_case']['CASE_5_POST_BREAK'].event_id}</code>"
+    )
