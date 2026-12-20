@@ -264,14 +264,16 @@ def _route_two_question_ablation(
         and decisions.c_route >= thresholds.ambiguous_confidence_floor
     ):
         return ("NEEDS_REPLAN", None, 2)
+    selected_low = next((m for m in sg.LOW_TIER_MODELS if m in eligible), None)
+    selected_high = next((m for m in sg.HIGH_TIER_MODELS if m in eligible), None)
     if (
-        sg.LOW_MODEL in eligible
+        selected_low is not None
         and decisions.local_choice == "hydrogen_low"
         and decisions.c_route >= thresholds.min_confidence_for_low_peer
     ):
-        return ("DISPATCH_PEER_HYDROGEN_LOW", sg.LOW_MODEL, 3)
-    if sg.HIGH_MODEL in eligible:
-        return ("DISPATCH_PEER_HYDROGEN_HIGH", sg.HIGH_MODEL, 4)
+        return ("DISPATCH_PEER_HYDROGEN_LOW", selected_low, 3)
+    if selected_high is not None:
+        return ("DISPATCH_PEER_HYDROGEN_HIGH", selected_high, 4)
     return ("NEEDS_REPLAN", None, 5)
 
 

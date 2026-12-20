@@ -229,7 +229,7 @@ def test_git_blob_path_mode_mismatch_returns_needs_replan(tmp_path: Path) -> Non
 
 
 def test_layer2_risk_contracts_and_model_eligibility(tmp_path: Path) -> None:
-    """Risk-flagged packets require contracts and exclude gemini-4-hydrogen-low."""
+    """Risk-flagged packets require contracts and exclude gemini-helium-low."""
     base_sha = _init_git_repo(
         tmp_path,
         extra_files={
@@ -253,8 +253,8 @@ def test_layer2_risk_contracts_and_model_eligibility(tmp_path: Path) -> None:
     assert rc_ws == 1
     assert res_ws["status"] == "NEEDS_REPLAN"
     assert res_ws["risk_flags"]["touches_concurrency_or_ws"] is True
-    assert "gemini-4-hydrogen-low" not in res_ws["eligible_peer_models"]
-    assert "gemini-4-hydrogen-high" in res_ws["eligible_peer_models"]
+    assert "gemini-helium-low" not in res_ws["eligible_peer_models"]
+    assert "gemini-helium-high" in res_ws["eligible_peer_models"]
 
     # Bugfix without Pre-Fix RED section
     p_bug = tmp_path / "p_bug.md"
@@ -262,7 +262,7 @@ def test_layer2_risk_contracts_and_model_eligibility(tmp_path: Path) -> None:
     res_bug = brief_gate.validate_brief(p_bug, repo_root=tmp_path)
     assert res_bug["status"] == "NEEDS_REPLAN"
     assert res_bug["risk_flags"]["is_bugfix"] is True
-    assert "gemini-4-hydrogen-low" not in res_bug["eligible_peer_models"]
+    assert "gemini-helium-low" not in res_bug["eligible_peer_models"]
 
     # Security + Session Calendar missing contracts
     p_sec_cal = tmp_path / "p_sec_cal.md"
@@ -280,7 +280,7 @@ def test_layer2_risk_contracts_and_model_eligibility(tmp_path: Path) -> None:
     assert res_sc["status"] == "NEEDS_REPLAN"
     assert res_sc["risk_flags"]["touches_security_or_auth"] is True
     assert res_sc["risk_flags"]["touches_session_calendar"] is True
-    assert "gemini-4-hydrogen-low" not in res_sc["eligible_peer_models"]
+    assert "gemini-helium-low" not in res_sc["eligible_peer_models"]
 
     # Adding all required contracts + 5-col matrix turns status VALID while blocking hydrogen-low
     contracts = (
@@ -316,7 +316,7 @@ def test_layer2_risk_contracts_and_model_eligibility(tmp_path: Path) -> None:
     )
     res_full = brief_gate.validate_brief(p_full, repo_root=tmp_path)
     assert res_full["status"] == "VALID"
-    assert res_full["eligible_peer_models"] == ["gemini-4-hydrogen-high"]
+    assert res_full["eligible_peer_models"] == ["gemini-helium-high"]
 
 
 def test_pure_domain_valid_write_once_and_receipt_manifest_compat(tmp_path: Path) -> None:
@@ -350,8 +350,8 @@ def test_pure_domain_valid_write_once_and_receipt_manifest_compat(tmp_path: Path
     assert payload["status"] == "VALID"
     assert payload["is_bugfix"] is False
     assert all(flag is False for flag in payload["risk_flags"].values())
-    assert "gemini-4-hydrogen-high" in payload["eligible_peer_models"]
-    assert "gemini-4-hydrogen-low" in payload["eligible_peer_models"]
+    assert "gemini-helium-high" in payload["eligible_peer_models"]
+    assert "gemini-helium-low" in payload["eligible_peer_models"]
 
     # Write-once refusal must fail with exit 2 and not overwrite existing file
     original_bytes = out_path.read_bytes()
@@ -435,7 +435,7 @@ def test_self_validate_r2_brief_gate_runner_schema_and_cli(tmp_path: Path) -> No
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout)
     assert data["status"] == "VALID"
-    assert data["eligible_peer_models"] == ["gemini-4-hydrogen-high"]
+    assert data["eligible_peer_models"] == ["gemini-helium-high"]
 
 
 def test_p2_004_glob_dot_env_and_case_insensitive_overlap_block(tmp_path: Path) -> None:
@@ -686,7 +686,7 @@ def test_boundary_failure_matrix_risk_scoping_validation_and_policy_guard(tmp_pa
     p_t0.write_text(_render_packet(base_sha), encoding="utf-8")
     res_t0 = brief_gate.validate_brief(p_t0, repo_root=tmp_path)
     assert res_t0["status"] == "VALID"
-    assert "gemini-4-hydrogen-low" in res_t0["eligible_peer_models"]
+    assert "gemini-helium-low" in res_t0["eligible_peer_models"]
 
     # 2. Pure-domain bugfix (with Pre-Fix RED) needs no matrix but blocks hydrogen-low
     p_bug_pure = tmp_path / "p_bug_pure.md"
@@ -703,7 +703,7 @@ def test_boundary_failure_matrix_risk_scoping_validation_and_policy_guard(tmp_pa
     )
     res_bug_pure = brief_gate.validate_brief(p_bug_pure, repo_root=tmp_path)
     assert res_bug_pure["status"] == "VALID"
-    assert res_bug_pure["eligible_peer_models"] == ["gemini-4-hydrogen-high"]
+    assert res_bug_pure["eligible_peer_models"] == ["gemini-helium-high"]
 
     # 3. Persistence packet missing Boundary & Failure Matrix -> NEEDS_REPLAN
     p_no_matrix = tmp_path / "p_no_matrix.md"
@@ -845,8 +845,8 @@ def test_boundary_failure_matrix_risk_scoping_validation_and_policy_guard(tmp_pa
     assert res_v3["status"] == "VALID"
     assert "gemini-4-neon-medium" not in res_v3["eligible_peer_models"]
     assert set(res_v3["eligible_peer_models"]) == {
-        "gemini-4-hydrogen-high",
-        "gemini-4-hydrogen-low",
+        "gemini-helium-high",
+        "gemini-helium-low",
     }
 
     # 8. Malformed escalation_only_peer_models in policy fails closed (BLOCKED_BRIEF)

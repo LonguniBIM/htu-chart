@@ -521,6 +521,8 @@ def _ensure_ledger_defaults(
 DEFAULT_PRICING_PER_1M: dict[str, dict[str, float]] = {
     "gemini-4-neon-": {"input": 3.00, "output": 15.00, "cache_read": 0.30},
     "gemini-4-carbon-": {"input": 2.50, "output": 15.00, "cache_read": 0.25},
+    # Provisional API-equivalent estimate matching Hydrogen tier until official Helium list pricing is published.
+    "gemini-helium-": {"input": 0.50, "output": 3.00, "cache_read": 0.05},
     "gemini-4-hydrogen-": {"input": 0.50, "output": 3.00, "cache_read": 0.05},
     "claude-opus-5-5-": {"input": 5.00, "output": 25.00, "cache_read": 0.50},
     "gpt-6.1-sol": {"input": 2.50, "output": 12.00, "cache_read": 0.25},

@@ -454,7 +454,7 @@ def _evaluate_file_tool(
             "S-L-P Role Separation Violation: Coordinator cannot directly edit Peer-owned "
             "product code (backend/, frontend/, research/). Load "
             ".agents/skills/slp-orchestrator/SKILL.md and dispatch a Peer via "
-            "swarm(action='add', model='gemini-4-hydrogen-high', workspace='share')."
+            "swarm(action='add', model='gemini-helium-high', workspace='share')."
         )
 
     is_harness_runs = (

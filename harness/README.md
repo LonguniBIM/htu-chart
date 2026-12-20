@@ -3,7 +3,7 @@
 The harness synthesizes three engineering control systems:
 1. **Small-Codebase S-L-P Topology (`harness/model-policy.json` `v3.0.0`)**:
    - **Coordinator** (`gemini-4-neon-medium` CLI primary and sole recommended Coordinator across `T0`–`T3`; `gemini-4-neon-high` not promoted after `0/3` timeout / `2.01x` cost in `T3` benchmark; App `Orchestrator` `deprecated/optional` with `required: false`, Internal Executor forbidden from editing Peer-owned product files): Guards scope & Prop Firm Read-Only compliance, authors Task Packets, runs `brief_gate.py` (`G0.5`), debates Peer signals as equal colleagues, verifies commit reachability before `swarm(action="kill")`, runs `build_verifier.py` (`G3`), dispatches Independent Review (`G4`), and issues write-once receipts (`G5`).
-   - **Peer** (`swarm(action="add", model="gemini-4-hydrogen-high", workspace="share")` default `T1` Peer at `~$0.10/task`; `gemini-4-hydrogen-low` constrained to `G0.5` zero-risk pure domain packets; `gemini-4-neon-medium` escalation Peer active strictly via Option 1 single-use HMAC grant `mint-escalation-grant` after `failed_candidates >= 2`, keeping unbound `swarm(action="add")` and `swarm(action="model")` denied per `R2 §4B`): Implements the scoped Task Packet in an isolated `share` worktree, writes value-first tests per `test-required.md`, challenges flawed specs (`REOPEN_REQUEST`, `DEPENDENCY_REQUEST`, `BLOCKED`) via `post_message`, and delivers an immutable `CANDIDATE_READY` commit SHA. Legacy `peer-coder` subagents and `flash` tiers are discontinued (`MOD-001`).
+   - **Peer** (`swarm(action="add", model="gemini-helium-high", workspace="share")` default `T1` Peer since `2026-12-20`, replacing `gemini-4-hydrogen-high` with live performance tracking; `gemini-helium-low` constrained to `G0.5` zero-risk pure domain packets; `gemini-4-neon-medium` escalation Peer active strictly via Option 1 single-use HMAC grant `mint-escalation-grant` after `failed_candidates >= 2`, keeping unbound `swarm(action="add")` and `swarm(action="model")` denied per `R2 §4B`): Implements the scoped Task Packet in an isolated `share` worktree, writes value-first tests per `test-required.md`, challenges flawed specs (`REOPEN_REQUEST`, `DEPENDENCY_REQUEST`, `BLOCKED`) via `post_message`, and delivers an immutable `CANDIDATE_READY` commit SHA. Legacy `peer-coder` subagents and `flash` tiers are discontinued (`MOD-001`).
    - **Independent Reviewer** (`codex-room`: parallel `topstep-review-pass1` & `topstep-review-pass2` on `gpt-6.2-sol` `medium` primary; sequential `gemini-4-neon-medium` `agy` fallback only per `v3.0.0`, with `gemini-4-carbon-high` removed and `claude-opus-5-5-medium` not promoted): Executes 2 independent **read-only** passes against a materialized `frozen-src` snapshot of the exact candidate SHA.
 2. **Lauren Tan Inverted Pyramid**: Enforces invariants mechanically via `.agents/hooks.json`, `safety_hook.py` (including Option 1 single-use HMAC grant guard for Neon Peer escalation), `arch_check.py`, `brief_gate.py` (including 5-column `Boundary & Failure Matrix` for `persistence`, `concurrency`/`websocket`, and `session_calendar` packets), `task_runner.py` (dual-axis `usage_schema_version = 2` accounting and `route_plan` execution), `build_verifier.py`, `verify_app.py`, statecharts, and the feature map.
 3. **`test-required.md`**: Value-first tests protecting observable behavior, zero self-confirming mocks/tautologies, mandatory pre-fix **RED → GREEN** evidence for bug fixes, 2-pass consolidated review on identical SHAs, and write-once receipts (`VERIFIED` / `FAILED` / `BLOCKED`).
@@ -77,7 +77,7 @@ python topstep-chart-app/harness/scripts/semantic_gate.py `
   --post-launch `
   --dispatch-attempt-id <ATTEMPT_ID> `
   --worker-handle <WORKER_HANDLE> `
-  --selected-peer-model gemini-4-hydrogen-high
+  --selected-peer-model gemini-helium-high
 
 # Report-only shadow aggregation & offline eval comparison (target checkpoint 2026-12-13):
 python topstep-chart-app/harness/scripts/semantic_gate_report.py --repo-root topstep-chart-app
@@ -108,9 +108,25 @@ python topstep-chart-app/harness/scripts/semantic_gate_report.py --repo-root top
 ```
 *(G4.5 uses standalone `harness/semantic-gate-g4-policy.json`, preserving `harness/model-policy.json` and G0.5b parity untouched. Enabling paid grants via `provision_paid_binding.py --enable-g4-synthetic` / `--enable-g4-triage` unconditionally requires interactive TTY confirmation under the `trusted_local_operator_v1` boundary regardless of `--state-dir`; `--revoke-g4-synthetic` / `--revoke-g4-triage` linearize under `paid-deployment-binding.lock`, and `TOPSTEP_SEMANTIC_GATE_DISABLE=1` provides an instant kill switch. Supervisor and child worker share one absolute `time.monotonic()` cutoff (`QueryPerformanceCounter`/`QueryPerformanceFrequency` on Windows, `CLOCK_MONOTONIC` on POSIX). All Phase 1 real-shadow observations unconditionally record `exposure_cohort = "visibility_unverified"` and yield `INSUFFICIENT_EVIDENCE` for promotion.)*
 
+### 8. Peer Model Performance Tracking (Hydrogen vs Helium)
+```powershell
+# Compare live Helium runs against the frozen pre-cutover Hydrogen baseline:
+python topstep-chart-app/harness/scripts/peer_model_benchmark_report.py `
+  --repo-root topstep-chart-app `
+  --baseline topstep-chart-app/harness/evidence/peer-model-tracking/baseline-hydrogen.json `
+  --format markdown
+
+# Export updated JSON + Markdown comparison report:
+python topstep-chart-app/harness/scripts/peer_model_benchmark_report.py `
+  --repo-root topstep-chart-app `
+  --baseline topstep-chart-app/harness/evidence/peer-model-tracking/baseline-hydrogen.json `
+  --out-json topstep-chart-app/harness/evidence/peer-model-tracking/latest-comparison.json `
+  --out-md topstep-chart-app/harness/evidence/peer-model-tracking/comparison-report.md
+```
+
 ---
 
 ## Starting Phase 1 with Coordinator (S-L-P)
 1. Confirm `verify_app.py doctor --json` reports `ok=true`, `hooks.ok=true`, and `model_policy.ok=true`, and `codex_room_sync.py --role all --verify-only` passes.
 2. Prompt Coordinator (`gemini-4-neon-medium`) to start the target task from [task.md](../task.md) using the `slp-orchestrator` skill.
-3. Coordinator authors the Task Packet, validates it through `brief_gate.py` (`G0.5`), dispatches Peer via `swarm(action="add", model="gemini-4-hydrogen-high", workspace="share")`, verifies commit reachability and lands `<candidate_sha>` before `swarm(action="kill")`, runs `build_verifier.py` (`G3`) and `codex_room_review.py` (`G4`), and only marks [task.md](../task.md) complete when `receipt.py` (`G5`) exits `0` (`VERIFIED`).
+3. Coordinator authors the Task Packet, validates it through `brief_gate.py` (`G0.5`), dispatches Peer via `swarm(action="add", model="gemini-helium-high", workspace="share")`, verifies commit reachability and lands `<candidate_sha>` before `swarm(action="kill")`, runs `build_verifier.py` (`G3`) and `codex_room_review.py` (`G4`), and only marks [task.md](../task.md) complete when `receipt.py` (`G5`) exits `0` (`VERIFIED`).

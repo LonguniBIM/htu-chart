@@ -94,7 +94,7 @@ stateDiagram-v2
     [*] --> INTAKE_G0: Coordinator writes self-contained Task Packet
     INTAKE_G0 --> BRIEF_GATE_G05: Run brief_gate.py (write-once readiness.json)
     BRIEF_GATE_G05 --> BLOCKED_BRIEF: Missing anchor, overlapping scope, or excluded model
-    BRIEF_GATE_G05 --> ACTIVE_PEER_G1: Dispatch Peer via swarm(workspace="share", gemini-4-hydrogen-high)
+    BRIEF_GATE_G05 --> ACTIVE_PEER_G1: Dispatch Peer via swarm(workspace="share", gemini-helium-high)
     ACTIVE_PEER_G1 --> DEBATE: "Peer posts REOPEN_REQUEST / DEPENDENCY_REQUEST"
     DEBATE --> ACTIVE_PEER_G1: Coordinator sends REJECT_WITH_RATIONALE
     DEBATE --> NEEDS_REPLAN: Coordinator accepts amendment (Packet Version + 1)

@@ -1,0 +1,107 @@
+{
+  "schema_version": "1.0.0",
+  "captured_at_utc": "2026-12-20T10:35:27.769715+00:00",
+  "cohort": "hydrogen",
+  "total_ledgers_scanned": 58,
+  "metrics": {
+    "cohort": "hydrogen",
+    "tasks_total": 49,
+    "tasks_verified": 25,
+    "verified_rate": {
+      "k": 25,
+      "n": 49,
+      "rate": 0.510204,
+      "ci_low": 0.363378,
+      "ci_high": 0.655753
+    },
+    "peer_dispatches_total": 87,
+    "candidates_total": 121,
+    "candidates_per_verified_task": {
+      "n": 18,
+      "mean": 3.556,
+      "median": 2.0,
+      "p90": 7.0
+    },
+    "g3_passed": 115,
+    "g3_failed": 5,
+    "g3_pass_rate": {
+      "k": 115,
+      "n": 120,
+      "rate": 0.958333,
+      "ci_low": 0.905441,
+      "ci_high": 0.986335
+    },
+    "g4_passed": 22,
+    "g4_changes_requested": 109,
+    "g4_blocked": 6,
+    "g4_pass_rate": {
+      "k": 22,
+      "n": 131,
+      "rate": 0.167939,
+      "ci_low": 0.108341,
+      "ci_high": 0.243148
+    },
+    "g4_first_pass_rate": {
+      "k": 7,
+      "n": 47,
+      "rate": 0.148936,
+      "ci_low": 0.062044,
+      "ci_high": 0.283058
+    },
+    "g4_rounds_per_verified_task": {
+      "n": 25,
+      "mean": 2.96,
+      "median": 2.0,
+      "p90": 5.0
+    },
+    "peer_round_wall_sec": {
+      "n": 84,
+      "mean": 786.301,
+      "median": 664.327,
+      "p90": 1237.812
+    },
+    "task_wall_sec_verified": {
+      "n": 25,
+      "mean": 5770.685,
+      "median": 2567.242,
+      "p90": 8100.382
+    },
+    "reopen_requests_total": 5,
+    "replans_total": 55,
+    "peer_round_failed_total": 1,
+    "wall_clock_exceeded_total": 5,
+    "spent_api_equiv_usd_total": 307.0218,
+    "spent_api_equiv_usd_per_task": {
+      "n": 49,
+      "mean": 6.266,
+      "median": 4.026,
+      "p90": 13.793
+    },
+    "spent_api_equiv_usd_per_verified_task": {
+      "n": 25,
+      "mean": 6.757,
+      "median": 3.862,
+      "p90": 15.66
+    },
+    "attribution_breakdown": {
+      "readiness_family": 16,
+      "ledger_dispatch": 33
+    },
+    "model_breakdown": {
+      "gemini-4-hydrogen-high": 49
+    },
+    "state_breakdown": {
+      "NEEDS_REPLAN": 10,
+      "VERIFIED": 25,
+      "BLOCKED": 2,
+      "ACTIVE_PEER_G1": 5,
+      "PAUSED_BUDGET": 5,
+      "REVIEW_FROZEN_G4": 1,
+      "BLOCKED_BRIEF": 1
+    },
+    "date_range_utc": [
+      "2026-11-24T10:39:18.503942+00:00",
+      "2026-12-17T08:31:16.722348+00:00"
+    ]
+  }
+}

@@ -44,8 +44,8 @@ DEFAULT_EXCLUDED_MODEL_PREFIXES = (
     "gemini-3.7-flash",
     "gemini-2.5-pro",
 )
-ALLOWED_PEER_HIGH = "gemini-4-hydrogen-high"
-ALLOWED_PEER_LOW = "gemini-4-hydrogen-low"
+ALLOWED_PEER_HIGH = "gemini-helium-high"
+ALLOWED_PEER_LOW = "gemini-helium-low"
 ESCALATION_ONLY_PEER_MODELS = ("gemini-4-neon-medium",)
 MATRIX_HEADER_LABELS = (
     "Input / State Class",
@@ -537,6 +537,38 @@ def _find_section_body(sections: dict[str, str], patterns: tuple[str, ...]) -> s
             if stripped:
                 matched.append(stripped)
     return "\n".join(matched) if matched else None
+
+
+def _load_policy_peer_models(
+    repo_root: Path,
+    policy_path: Path | None,
+) -> tuple[str, str]:
+    """Read peer_default and peer_low_risk selected_model from model-policy.json."""
+    target = policy_path.resolve() if policy_path is not None else (repo_root / DEFAULT_POLICY_REL)
+    if not target.is_file():
+        return ALLOWED_PEER_HIGH, ALLOWED_PEER_LOW
+    try:
+        data = json.loads(target.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return ALLOWED_PEER_HIGH, ALLOWED_PEER_LOW
+    if not isinstance(data, dict):
+        return ALLOWED_PEER_HIGH, ALLOWED_PEER_LOW
+    roles = data.get("roles")
+    if not isinstance(roles, dict):
+        return ALLOWED_PEER_HIGH, ALLOWED_PEER_LOW
+    high_model = ALLOWED_PEER_HIGH
+    low_model = ALLOWED_PEER_LOW
+    peer_default = roles.get("peer_default")
+    if isinstance(peer_default, dict):
+        cand = peer_default.get("selected_model")
+        if isinstance(cand, str) and cand.strip():
+            high_model = cand.strip()
+    peer_low = roles.get("peer_low_risk")
+    if isinstance(peer_low, dict):
+        cand = peer_low.get("selected_model")
+        if isinstance(cand, str) and cand.strip():
+            low_model = cand.strip()
+    return high_model, low_model
 
 
 def _load_policy(
@@ -1363,10 +1395,11 @@ def validate_brief(
         else:
             replan_errors.extend(_validate_boundary_failure_matrix(matrix_body, risk_flags))
 
+    peer_high_model, peer_low_model = _load_policy_peer_models(resolved_root, policy_path)
     all_flags_false = not any(risk_flags.values())
-    raw_candidates = [ALLOWED_PEER_HIGH]
+    raw_candidates = [peer_high_model]
     if all_flags_false:
-        raw_candidates.append(ALLOWED_PEER_LOW)
+        raw_candidates.append(peer_low_model)
 
     lower_prefixes = tuple(p.lower() for p in excluded_prefixes)
     eligible_peer_models = [

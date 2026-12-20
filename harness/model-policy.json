@@ -1,6 +1,6 @@
 {
   "schema_version": "3.0.0",
-  "effective_date": "2026-12-07",
+  "effective_date": "2026-12-20",
   "excluded_model_prefixes": [
     "gemini-3.8-flash",
     "gemini-4-argon",
@@ -29,20 +29,24 @@
       "deprecated": true,
       "selected_mode": "Orchestrator",
       "planner_label": "Gemini 4 Neon Medium",
-      "internal_executor_label": "Gemini 4 Hydrogen High",
+      "internal_executor_label": "Gemini Helium High",
       "qualification_status": "deprecated_optional",
       "forbid_internal_executor_product_writes": true
     },
     "peer_default": {
       "dispatch_tool": "swarm",
       "workspace_mode": "share",
-      "selected_model": "gemini-4-hydrogen-high",
-      "qualification_status": "benchmark_pilot_qualified"
+      "selected_model": "gemini-helium-high",
+      "previous_default_model": "gemini-4-hydrogen-high",
+      "cutover_date": "2026-12-20",
+      "qualification_status": "active_performance_tracking",
+      "baseline_evidence": "harness/evidence/peer-model-tracking/baseline-hydrogen.json"
     },
     "peer_low_risk": {
       "dispatch_tool": "swarm",
       "workspace_mode": "share",
-      "selected_model": "gemini-4-hydrogen-low",
+      "selected_model": "gemini-helium-low",
+      "previous_default_model": "gemini-4-hydrogen-low",
       "qualification_status": "constrained_candidate",
       "require_pure_domain_classification": true
     },

@@ -733,7 +733,7 @@ def _scan_model_policy_compliance(root: Path, today: date) -> list[Violation]:
     )
     fix_msg = (
         "Replace excluded models and discontinued peer-coder/flash dispatch with "
-        "qualified models from harness/model-policy.json (e.g. swarm with gemini-4-hydrogen-high)."
+        "qualified models from harness/model-policy.json (e.g. swarm with gemini-helium-high)."
     )
 
     for path in _collect_mod001_targets(root):

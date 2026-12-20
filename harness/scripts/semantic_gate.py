@@ -46,9 +46,13 @@ APPROVED_SYNTHETIC_MANIFEST_SHA256 = (
 DEFAULT_MODEL = "gemini-decision-1"
 PROVIDER_NAME = "google_genai"
 
-HIGH_MODEL = "gemini-4-hydrogen-high"
-LOW_MODEL = "gemini-4-hydrogen-low"
-ELIGIBLE_SUPPORTED_MODELS = frozenset({HIGH_MODEL, LOW_MODEL})
+HIGH_MODEL = "gemini-helium-high"
+LOW_MODEL = "gemini-helium-low"
+LEGACY_HIGH_MODEL = "gemini-4-hydrogen-high"
+LEGACY_LOW_MODEL = "gemini-4-hydrogen-low"
+HIGH_TIER_MODELS: tuple[str, ...] = (HIGH_MODEL, LEGACY_HIGH_MODEL)
+LOW_TIER_MODELS: tuple[str, ...] = (LOW_MODEL, LEGACY_LOW_MODEL)
+ELIGIBLE_SUPPORTED_MODELS = frozenset((*HIGH_TIER_MODELS, *LOW_TIER_MODELS))
 
 DISABLE_ENV_VAR = "TOPSTEP_SEMANTIC_GATE_DISABLE"
 STATE_DIR_ENV_VAR = "TOPSTEP_HARNESS_STATE_DIR"
@@ -875,9 +879,12 @@ def route_semantic_decisions(
     ):
         return ("NEEDS_REPLAN", None, 2)
 
+    selected_low = next((m for m in LOW_TIER_MODELS if m in eligible), None)
+    selected_high = next((m for m in HIGH_TIER_MODELS if m in eligible), None)
+
     # Row 3: High-confidence pure-domain low-risk Peer
     if (
-        LOW_MODEL in eligible
+        selected_low is not None
         and decisions.local_choice == "hydrogen_low"
         and decisions.c_route >= thresholds.min_confidence_for_low_peer
         and decisions.complexity_expected_score < thresholds.max_complexity_for_low_peer
@@ -885,11 +892,11 @@ def route_semantic_decisions(
         and decisions.semantic_risk_concurrency_prob < thresholds.max_semantic_risk_for_low_peer
         and decisions.semantic_risk_calendar_prob < thresholds.max_semantic_risk_for_low_peer
     ):
-        return ("DISPATCH_PEER_HYDROGEN_LOW", LOW_MODEL, 3)
+        return ("DISPATCH_PEER_HYDROGEN_LOW", selected_low, 3)
 
     # Row 4: Standard / fail-safe High Peer
-    if HIGH_MODEL in eligible:
-        return ("DISPATCH_PEER_HYDROGEN_HIGH", HIGH_MODEL, 4)
+    if selected_high is not None:
+        return ("DISPATCH_PEER_HYDROGEN_HIGH", selected_high, 4)
 
     # Row 5: Low-only packet that failed Row 3's criteria (never recommends ineligible HIGH)
     return ("NEEDS_REPLAN", None, 5)

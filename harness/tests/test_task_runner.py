@@ -174,7 +174,7 @@ def test_check_dispatch_blocks_stale_packet_and_excluded_models(tmp_path: Path) 
             "--packet",
             str(pkt),
             "--peer-model",
-            "gemini-4-hydrogen-high",
+            "gemini-helium-high",
             "--repo-root",
             str(tmp_path),
         ]
@@ -199,7 +199,7 @@ def test_peer_escalations_route_to_needs_replan_without_candidate_increment(
         budget_usd=6.0,
     )
     ok, _, rc, _ = task_runner.check_dispatch(
-        ledger_path, readiness, pkt, "gemini-4-hydrogen-high", repo_root=tmp_path
+        ledger_path, readiness, pkt, "gemini-helium-high", repo_root=tmp_path
     )
     assert ok and rc == 0
 
@@ -218,7 +218,7 @@ def test_peer_escalations_route_to_needs_replan_without_candidate_increment(
 
     # Automatic Peer retry is forbidden from NEEDS_REPLAN until Coordinator replans
     ok_retry, _, rc_retry, _ = task_runner.check_dispatch(
-        ledger_path, readiness, pkt, "gemini-4-hydrogen-high", repo_root=tmp_path
+        ledger_path, readiness, pkt, "gemini-helium-high", repo_root=tmp_path
     )
     assert not ok_retry and rc_retry == 2
 
@@ -234,7 +234,7 @@ def test_zero_token_startup_error_allows_one_retry_then_blocks_infra(tmp_path: P
         budget_usd=6.0,
     )
     ok, _, _, _ = task_runner.check_dispatch(
-        ledger_path, readiness, pkt, "gemini-4-hydrogen-high", repo_root=tmp_path
+        ledger_path, readiness, pkt, "gemini-helium-high", repo_root=tmp_path
     )
     assert ok
 
@@ -279,7 +279,7 @@ def test_scope_violation_circuit_breakers_and_replan_durability(tmp_path: Path) 
 
     # Candidate 1: touches denied file -> SCOPE_VIOLATION (1st failure, still ACTIVE_PEER_G1)
     ok_d1, _, _, _ = task_runner.check_dispatch(
-        ledger_path, readiness1, pkt1, "gemini-4-hydrogen-high", repo_root=tmp_path
+        ledger_path, readiness1, pkt1, "gemini-helium-high", repo_root=tmp_path
     )
     assert ok_d1
     (tmp_path / "backend" / "app" / "protected.py").write_text("SECRET = 2\n", encoding="utf-8")
@@ -493,7 +493,7 @@ def test_wall_clock_deadline_and_managed_subprocess_timeout(tmp_path: Path) -> N
     task_runner.save_ledger(ledger_path, ledger)
 
     ok, l_exp, rc_exp, _ = task_runner.check_dispatch(
-        ledger_path, readiness, pkt, "gemini-4-hydrogen-high", repo_root=tmp_path
+        ledger_path, readiness, pkt, "gemini-helium-high", repo_root=tmp_path
     )
     assert not ok and rc_exp == 2
     assert l_exp["state"] == "PAUSED_BUDGET"
@@ -545,7 +545,7 @@ def test_p2_001_002_003_state_preconditions_and_path_normalization(tmp_path: Pat
 
     # Dispatch -> CANDIDATE_READY -> G3 PASSED -> G4 PASSED -> G5 VERIFIED
     ok, _, rc_d, _ = task_runner.check_dispatch(
-        ledger_path, readiness, pkt, "gemini-4-hydrogen-high", repo_root=tmp_path
+        ledger_path, readiness, pkt, "gemini-helium-high", repo_root=tmp_path
     )
     assert ok and rc_d == 0
 
@@ -698,7 +698,7 @@ def test_p1_001_003_004_005_006_007_hardening(
         ledger_path,
         readiness,
         pkt,
-        "gemini-4-hydrogen-high",
+        "gemini-helium-high",
         repo_root=tmp_path,
         reserve_usd=2.0,
         reservation_id="peer-r1",
@@ -709,7 +709,7 @@ def test_p1_001_003_004_005_006_007_hardening(
         ledger_path,
         readiness,
         pkt,
-        "gemini-4-hydrogen-high",
+        "gemini-helium-high",
         repo_root=tmp_path,
         reserve_usd=2.0,
         reservation_id="peer-r1",
@@ -788,7 +788,7 @@ def test_p1_001_003_004_005_006_007_hardening(
     pol_file.parent.mkdir(parents=True, exist_ok=True)
     pol_file.write_text("{invalid", encoding="utf-8")
     ok_pol, l_pol, rc_pol, _ = task_runner.check_dispatch(
-        ledger_pol, readiness, pkt, "gemini-4-hydrogen-high", repo_root=tmp_path
+        ledger_pol, readiness, pkt, "gemini-helium-high", repo_root=tmp_path
     )
     assert not ok_pol and rc_pol == 2 and l_pol["state"] == "BLOCKED"
 
@@ -881,7 +881,7 @@ def test_a4_redos_crash_renames_policy_e2e_and_missing_ledger_cli(tmp_path: Path
         ledger_path, root_task_id="T-RUN-01", base_sha=base_sha, budget_usd=5.0
     )
     ok_d, _, rc_d, _ = task_runner.check_dispatch(
-        ledger_path, r_pol, pkt1, "gemini-4-hydrogen-high", repo_root=tmp_path
+        ledger_path, r_pol, pkt1, "gemini-helium-high", repo_root=tmp_path
     )
     assert ok_d and rc_d == 0
 
@@ -989,7 +989,7 @@ def test_g4_circuit_breakers_ledger_backfill_replan_and_idempotent_gates(
     backfilled["g4_rounds_in_packet"] = 3
     task_runner.save_ledger(ledger_path, backfilled)
     ok_pkt, l_pkt, rc_pkt, _ = task_runner.check_dispatch(
-        ledger_path, r1, pkt1, "gemini-4-hydrogen-high", repo_root=tmp_path
+        ledger_path, r1, pkt1, "gemini-helium-high", repo_root=tmp_path
     )
     assert not ok_pkt and rc_pkt == 2 and l_pkt["state"] == "NEEDS_REPLAN"
 
@@ -1005,7 +1005,7 @@ def test_g4_circuit_breakers_ledger_backfill_replan_and_idempotent_gates(
     l_rep["g4_rounds_total"] = 6
     task_runner.save_ledger(ledger_path, l_rep)
     ok_root, l_root, rc_root, _ = task_runner.check_dispatch(
-        ledger_path, r2, pkt2, "gemini-4-hydrogen-high", repo_root=tmp_path
+        ledger_path, r2, pkt2, "gemini-helium-high", repo_root=tmp_path
     )
     assert not ok_root and rc_root == 2 and l_root["state"] == "PAUSED_BUDGET"
 
@@ -4513,7 +4513,7 @@ def test_h5_escalate_to_human_is_terminal_and_corrupt_fields_rejected(
     task_runner.save_ledger(ledger_path, loaded)
 
     ok_disp, led_disp, rc_disp, _ = task_runner.check_dispatch(
-        ledger_path, r_a, pkt_a, "gemini-4-hydrogen-high", repo_root=tmp_path
+        ledger_path, r_a, pkt_a, "gemini-helium-high", repo_root=tmp_path
     )
     assert ok_disp is False and rc_disp == 2
     assert led_disp["state"] == "ESCALATE_TO_HUMAN"
@@ -5049,7 +5049,7 @@ def test_h5_wall_clock_extension_ceiling_headroom_split_cycle_and_task_id_mismat
         tmp_path, pkt1, root_task_id="ROOT-WC", task_id="ROOT-WC", packet_version=1
     )
     ok_w1, led_w1, rc_w1, _ = task_runner.check_dispatch(
-        ledger_wc, r_wc1, pkt_wc1, "gemini-4-hydrogen-high", repo_root=tmp_path
+        ledger_wc, r_wc1, pkt_wc1, "gemini-helium-high", repo_root=tmp_path
     )
     assert not ok_w1 and rc_w1 == 2 and led_w1["state"] == "PAUSED_BUDGET"
 
@@ -5064,7 +5064,7 @@ def test_h5_wall_clock_extension_ceiling_headroom_split_cycle_and_task_id_mismat
     assert led_wc_ok["deadlines_sec"]["root_task_wall_clock"] > 6000
 
     ok_w2, led_w2, rc_w2, msg_w2 = task_runner.check_dispatch(
-        ledger_wc, r_wc2, pkt_wc2, "gemini-4-hydrogen-high", repo_root=tmp_path
+        ledger_wc, r_wc2, pkt_wc2, "gemini-helium-high", repo_root=tmp_path
     )
     assert ok_w2 is True and rc_w2 == 0, msg_w2
 
@@ -5075,7 +5075,7 @@ def test_h5_wall_clock_extension_ceiling_headroom_split_cycle_and_task_id_mismat
     ).isoformat()
     task_runner.save_ledger(ledger_wc, led_w2)
     ok_w3, led_w3, rc_w3, _ = task_runner.check_dispatch(
-        ledger_wc, r_wc2, pkt_wc2, "gemini-4-hydrogen-high", repo_root=tmp_path
+        ledger_wc, r_wc2, pkt_wc2, "gemini-helium-high", repo_root=tmp_path
     )
     assert not ok_w3 and rc_w3 == 2 and led_w3["state"] == "PAUSED_BUDGET"
 
@@ -5188,7 +5188,7 @@ def test_h5_wall_clock_extension_ceiling_headroom_split_cycle_and_task_id_mismat
         tmp_path, pkt1, root_task_id="ROOT-MIS", task_id="ROOT-PART-B", packet_version=1
     )
     ok_mis, led_mis_after, rc_mis, msg_mis = task_runner.check_dispatch(
-        ledger_mis, r_sib_b, pkt_sib_b, "gemini-4-hydrogen-high", repo_root=tmp_path
+        ledger_mis, r_sib_b, pkt_sib_b, "gemini-helium-high", repo_root=tmp_path
     )
     assert not ok_mis and rc_mis == 2
     assert led_mis_after["state"] == "BLOCKED_BRIEF"
@@ -5858,7 +5858,7 @@ def _write_escalation_policy(
                     "gemini-2.5-pro",
                 ],
                 "roles": {
-                    "peer_default": {"selected_model": "gemini-4-hydrogen-high"},
+                    "peer_default": {"selected_model": "gemini-helium-high"},
                     "peer_low_risk": {"selected_model": "gemini-4-hydrogen-low"},
                     "peer_escalation": {
                         "enable_escalated_peer": enable_escalated_peer,
@@ -6152,7 +6152,7 @@ def test_mint_escalation_grant_preconditions_fail_closed_without_mutation(
         assert ok is False and rc == 2 and led_out["active_reservations"] == {}
 
     # 6. Non-escalation or excluded peer_model
-    for bad_model in ("gemini-4-hydrogen-high", "gemini-3.8-flash"):
+    for bad_model in ("gemini-helium-high", "gemini-3.8-flash"):
         ok, led_out, rc, _ = task_runner.mint_escalation_grant(
             ledger_path,
             readiness,

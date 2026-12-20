@@ -773,7 +773,7 @@ def test_task_runner_check_dispatch_rejects_neon_peer_before_ledger_mutation(
 
     # Even if readiness.json is tampered to include gemini-4-neon-medium, check_dispatch rejects
     tampered = json.loads(readiness.read_text(encoding="utf-8"))
-    tampered["eligible_peer_models"] = ["gemini-4-hydrogen-high", "gemini-4-neon-medium"]
+    tampered["eligible_peer_models"] = ["gemini-helium-high", "gemini-4-neon-medium"]
     readiness.write_text(json.dumps(tampered), encoding="utf-8")
 
     ledger_path = tmp_path / "harness" / "runs" / "T-ESC-01" / "ledger.json"
@@ -838,7 +838,7 @@ def test_task_runner_check_dispatch_rejects_neon_peer_before_ledger_mutation(
         ledger_path,
         readiness_v2,
         pkt,
-        "gemini-4-hydrogen-high",
+        "gemini-helium-high",
         repo_root=tmp_path,
         policy_path=pol_path,
         reserve_usd=1.5,
