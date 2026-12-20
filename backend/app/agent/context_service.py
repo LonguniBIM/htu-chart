@@ -4529,24 +4529,30 @@ class ChartContextService:
             closed_corrupted = has_resample_issues or target_closed_corrupted
             has_live_source_corrupted = target_overall_corrupted and not target_closed_corrupted
             corrupted = has_resample_issues or target_overall_corrupted
-            if used_source_key is not None and not corrupted:
-                q_source = await self._compute_quality_metadata(
-                    key=used_source_key,
-                    start_ts=q_start,
-                    end_ts=horizon_utc,
-                    half_open=True,
-                    include_next_corrupted_start=replay_cutoff_utc is None,
-                    closed_end_ts=closed_quality_end,
-                )
-                if q_source.get("next_corrupted_start_ts") is not None:
-                    next_corrupted_candidates.append(int(q_source["next_corrupted_start_ts"]))
-                source_closed_corrupted = bool(q_source["closed_has_corrupted"])
-                source_overall_corrupted = bool(q_source["has_corrupted_coverage"])
-                if source_closed_corrupted:
+            if used_source_key is not None:
+                if not corrupted:
+                    q_source = await self._compute_quality_metadata(
+                        key=used_source_key,
+                        start_ts=q_start,
+                        end_ts=horizon_utc,
+                        half_open=True,
+                        include_next_corrupted_start=replay_cutoff_utc is None,
+                        closed_end_ts=closed_quality_end,
+                    )
+                    if q_source.get("next_corrupted_start_ts") is not None:
+                        next_corrupted_candidates.append(int(q_source["next_corrupted_start_ts"]))
+                    source_closed_corrupted = bool(q_source["closed_has_corrupted"])
+                    source_overall_corrupted = bool(q_source["has_corrupted_coverage"])
+                    if source_closed_corrupted:
+                        closed_corrupted = True
+                    if source_overall_corrupted and not source_closed_corrupted:
+                        has_live_source_corrupted = True
+                    corrupted = corrupted or source_overall_corrupted
+                else:
+                    # Target is already overall-corrupted, so q_source is skipped to guarantee
+                    # zero extra SQLite reads vs baseline; fail closed for closed_corrupted
+                    # because the resample source's closed coverage was not verified.
                     closed_corrupted = True
-                if source_overall_corrupted and not source_closed_corrupted:
-                    has_live_source_corrupted = True
-                corrupted = corrupted or source_overall_corrupted
 
             missing_bucket_count = (
                 0
