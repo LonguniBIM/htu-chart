@@ -1963,3 +1963,55 @@ def test_405m_gate_non_blocking_fallback_4096_and_test_tg(
         assert len(captured_gates) == 1, label
         assert captured_gates[0] == expected_gate, label
 
+    # P2-001 (Round 6): Custom exception whose __str__ raises RuntimeError never aborts
+    # optional 405m derivation or Telegram Gate enrichment fallback.
+    class _BrokenStrError(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("broken __str__")
+
+    def _boom_broken_str_derive(**_kwargs: Any) -> Any:
+        raise _BrokenStrError("hidden")
+
+    def _boom_broken_str_fmt(*_args: Any, **_kwargs: Any) -> str:
+        raise _BrokenStrError("hidden")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bt7h_sig_mod, "_derive_optional_405m_gate_fields", _boom_broken_str_derive)
+        broken_snap = build_mtf_feature_snapshot(
+            bars_by_tf={"405m": bars_405, "135m": bars_135},
+            zone=low_zone,
+            prev_135m=bars_135[-2],
+            curr_135m=bars_135[-1],
+            trigger_close_utc=trigger_close_utc,
+            tick_size=0.25,
+            root_symbol="MES",
+        )
+        assert broken_snap.gate_405m_derivation_failed is True
+        broken_derive_msg = format_bt7h_telegram_message(
+            event_id="bt7h-evt-broken-str",
+            symbol="MES",
+            contract_id="CON.F.US.MES.Z26",
+            live_mode=True,
+            zone=low_zone,
+            case_type="CASE_1_SUPER_REVERSE",
+            curr_135m=bars_135[-1],
+            trigger_close_utc=trigger_close_utc,
+            snapshot=broken_snap,
+        )
+        assert "405m GATE" not in broken_derive_msg
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bt7h_sig_mod, "_format_405m_gate_telegram_line", _boom_broken_str_fmt)
+        broken_fmt_msg = format_bt7h_telegram_message(
+            event_id="bt7h-evt-broken-str",
+            symbol="MES",
+            contract_id="CON.F.US.MES.Z26",
+            live_mode=True,
+            zone=low_zone,
+            case_type="CASE_1_SUPER_REVERSE",
+            curr_135m=bars_135[-1],
+            trigger_close_utc=trigger_close_utc,
+            snapshot=baseline_snap,
+        )
+        assert broken_fmt_msg == broken_derive_msg
+
