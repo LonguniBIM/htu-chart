@@ -11783,6 +11783,31 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       expect(tbl.gate_405m?.level).toBe("unavailable");
     }
 
+    // Valid warmup/stale/incomplete Gates with valid timestamp pair <= expectedCutoff preserved
+    for (const status of ["warmup", "stale", "incomplete"] as const) {
+      const tbl = runCase({
+        asset_class: "FUT",
+        rule_profile: "fut_exhaustion",
+        level: "unavailable",
+        reason_code: "unavailable",
+        action_label: "GATE N/A",
+        allowed_directions: ["LONG", "SHORT"],
+        blocked_direction: null,
+        affected_direction: null,
+        tm_dir: null,
+        tm_age: null,
+        age_certainty: "unavailable",
+        cci: null,
+        show_exhaustion_metrics: true,
+        source_status: status,
+        source_bar_time: 1700000000,
+        source_bar_close_utc: expectedCutoff,
+      });
+      expect(tbl.rows).toHaveLength(1);
+      expect(tbl.gate_405m?.source_status).toBe(status);
+      expect(tbl.gate_405m?.level).toBe("unavailable");
+    }
+
     // Valid ok Gate <= expectedCutoff preserved
     const validTbl = runCase({
       asset_class: "FUT",
@@ -11880,6 +11905,82 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
         show_exhaustion_metrics: true,
         source_status: "no_data",
         source_bar_time: 1700000000,
+        source_bar_close_utc: expectedCutoff,
+      },
+      // sourceless no_data smuggling non-null metrics (tm_age/cci/age_certainty)
+      {
+        asset_class: "FUT",
+        rule_profile: "fut_exhaustion",
+        level: "unavailable",
+        reason_code: "unavailable",
+        action_label: "GATE N/A",
+        allowed_directions: ["LONG", "SHORT"],
+        blocked_direction: null,
+        affected_direction: null,
+        tm_dir: "bull",
+        tm_age: 3,
+        age_certainty: "exact",
+        cci: 45.0,
+        show_exhaustion_metrics: true,
+        source_status: "no_data",
+        source_bar_time: null,
+        source_bar_close_utc: null,
+      },
+      // sourceless corrupted smuggling non-unavailable reason_code/metrics
+      {
+        asset_class: "FUT",
+        rule_profile: "fut_exhaustion",
+        level: "unavailable",
+        reason_code: "age_unproven",
+        action_label: "GATE N/A",
+        allowed_directions: ["LONG", "SHORT"],
+        blocked_direction: null,
+        affected_direction: null,
+        tm_dir: null,
+        tm_age: 2,
+        age_certainty: "lower_bound",
+        cci: -15.0,
+        show_exhaustion_metrics: true,
+        source_status: "corrupted",
+        source_bar_time: null,
+        source_bar_close_utc: null,
+      },
+      // inverted timestamp pair (source_bar_time > source_bar_close_utc)
+      {
+        asset_class: "FUT",
+        rule_profile: "fut_exhaustion",
+        level: "ok",
+        reason_code: "ok",
+        action_label: "OK (2-Way)",
+        allowed_directions: ["LONG", "SHORT"],
+        blocked_direction: null,
+        affected_direction: null,
+        tm_dir: "bull",
+        tm_age: 3,
+        age_certainty: "exact",
+        cci: 40.0,
+        show_exhaustion_metrics: true,
+        source_status: "ok",
+        source_bar_time: expectedCutoff,
+        source_bar_close_utc: expectedCutoff - 1,
+      },
+      // equal timestamp pair (source_bar_time === source_bar_close_utc)
+      {
+        asset_class: "FUT",
+        rule_profile: "fut_exhaustion",
+        level: "unavailable",
+        reason_code: "unavailable",
+        action_label: "GATE N/A",
+        allowed_directions: ["LONG", "SHORT"],
+        blocked_direction: null,
+        affected_direction: null,
+        tm_dir: null,
+        tm_age: null,
+        age_certainty: "unavailable",
+        cci: null,
+        show_exhaustion_metrics: true,
+        source_status: "stale",
+        source_bar_time: expectedCutoff,
         source_bar_close_utc: expectedCutoff,
       },
     ];

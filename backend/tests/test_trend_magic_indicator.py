@@ -6184,6 +6184,23 @@ async def test_405m_gate_dr001_chart_forming_isolation_cold_and_cached_and_omitt
             assert replay_tbl["gate_405m"] == cold_tbl["gate_405m"]
             assert sorted(cov_calls) == ["15m", "15m", "405m"]
             assert sorted(fence_calls) == ["15m", "15m", "405m"]
+
+            # Target 405m forming-only corruption skips used_source_key (15m) SQLite fetch
+            await app.state.sqlite_store.record_coverage(
+                StorageDatasetKey("topstepx", False, cid, "405m"),
+                next_405_open,
+                now_utc,
+                status="CORRUPTED",
+            )
+            ctx._mtf_closed_bar_cache.clear()
+            cov_calls.clear()
+            fence_calls.clear()
+            t405_resp = await ctx.get_mtf_table(workspace_id="default", pane_id="pane-1")
+            t405_tbl = t405_resp["tables_by_indicator_id"]["tm-gate-intrabar"][0]
+            assert t405_tbl["rows"][0]["status"] == "corrupted"
+            assert t405_tbl["gate_405m"] == cold_tbl["gate_405m"]
+            assert sorted(cov_calls) == ["15m", "405m"]
+            assert sorted(fence_calls) == ["15m", "405m"]
     finally:
         await tg_client.aclose()
         await upstream.aclose()

@@ -765,7 +765,16 @@ function sanitizeGate405mAtCursor(
   const sourceBarCloseUtc = g.source_bar_close_utc;
 
   if (sourceStatus === "no_data" || sourceStatus === "corrupted") {
-    if (sourceBarTime !== null || sourceBarCloseUtc !== null || g.level !== "unavailable") {
+    if (
+      sourceBarTime !== null ||
+      sourceBarCloseUtc !== null ||
+      g.level !== "unavailable" ||
+      g.reason_code !== "unavailable" ||
+      g.tm_dir !== null ||
+      g.tm_age !== null ||
+      g.age_certainty !== "unavailable" ||
+      g.cci !== null
+    ) {
       return undefined;
     }
   } else {

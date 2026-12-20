@@ -92,7 +92,7 @@ function formatGateCci(cci: number | null, level: TrendMagic405mGateLevel): stri
   }
   const rounded = roundHalfToEven(cci);
   if (rounded === 0) {
-    return "+0";
+    return cci < 0 || Object.is(cci, -0) ? "-0" : "+0";
   }
   return rounded > 0 ? `+${rounded}` : `${rounded}`;
 }
