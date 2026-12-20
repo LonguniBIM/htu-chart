@@ -27,13 +27,23 @@ from app.engine.bt7h import (
     bt7h_zones_to_overlay_boxes,
     compute_bt7h_zones,
 )
+from app.engine.instruments import AssetClass, infer_asset_class, infer_root_symbol
 from app.engine.ohlcv import OHLCVBar
 from app.engine.session_calendar import (
     bucket_bounds,
+    has_open_session_in_range,
+    latest_closed_bucket_end_utc,
     normalize_timeframe,
     timeframe_seconds,
     vwap_session_open_utc,
 )
+
+CANONICAL_405M_CCI_PERIOD: int = 20
+CANONICAL_405M_ATR_PERIOD: int = 5
+CANONICAL_405M_ATR_MULT: float = 1.0
+CANONICAL_405M_WARMUP: int = 20  # max(20, 5)
+TREND_MAGIC_405M_CCI_SPIKE_THRESHOLD: float = 130.0
+TREND_MAGIC_405M_AGE_CAUTION_THRESHOLD: int = 8
 
 
 @dataclass(frozen=True)
@@ -123,6 +133,8 @@ class TrendMagicPoint:
     up_t: float
     down_t: float
     flipped: bool
+    regime_bars: int = 1
+    regime_flip_observed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize TrendMagicPoint to a JSON-safe dictionary."""
@@ -150,6 +162,8 @@ class TrendMagicState:
     prev_trend: float | None = None
     prev_is_bull: bool | None = None
     last_bar_time: int | None = None
+    regime_bars: int = 0
+    regime_flip_observed: bool = False
 
 
 def _validate_positive_int(value: int, name: str) -> int:
@@ -332,6 +346,8 @@ def step_trend_magic(
     point: TrendMagicPoint | None = None
     next_trend = cur.prev_trend
     next_is_bull = cur.prev_is_bull
+    next_regime_bars = cur.regime_bars
+    next_regime_flip_observed = cur.regime_flip_observed
 
     if atr_t is not None and cci_t is not None:
         up_t = low - atr_t * mult
@@ -341,6 +357,8 @@ def step_trend_magic(
         if cur.prev_trend is None or cur.prev_is_bull is None:
             magic = up_t if is_bull else down_t
             flipped = False
+            next_regime_bars = 1
+            next_regime_flip_observed = False
         else:
             flipped = is_bull != cur.prev_is_bull
             if flipped and reset_on_flip:
@@ -349,6 +367,13 @@ def step_trend_magic(
                 magic = max(up_t, cur.prev_trend)
             else:
                 magic = min(down_t, cur.prev_trend)
+
+            if flipped:
+                next_regime_bars = 1
+                next_regime_flip_observed = True
+            else:
+                next_regime_bars = max(1, cur.regime_bars) + 1
+                next_regime_flip_observed = cur.regime_flip_observed
 
         point = TrendMagicPoint(
             time=bar.time,
@@ -359,6 +384,8 @@ def step_trend_magic(
             up_t=up_t,
             down_t=down_t,
             flipped=flipped,
+            regime_bars=next_regime_bars,
+            regime_flip_observed=next_regime_flip_observed,
         )
         next_trend = magic
         next_is_bull = is_bull
@@ -372,6 +399,8 @@ def step_trend_magic(
         prev_trend=next_trend,
         prev_is_bull=next_is_bull,
         last_bar_time=bar.time,
+        regime_bars=next_regime_bars,
+        regime_flip_observed=next_regime_flip_observed,
     )
     return next_state, point
 
@@ -423,6 +452,17 @@ TrendMagicMtfRowStatus = Literal[
     "no_data",
     "corrupted",
 ]
+TrendMagic405mGateLevel = Literal["ok", "caution", "block", "unavailable"]
+TrendMagic405mAgeCertainty = Literal["exact", "lower_bound", "unavailable"]
+TrendMagic405mDirection = Literal["LONG", "SHORT"]
+TrendMagic405mReasonCode = Literal[
+    "ok",
+    "cci_spike",
+    "late_trend",
+    "age_unproven",
+    "fx_tm405_align",
+    "unavailable",
+]
 
 
 @dataclass(frozen=True)
@@ -435,7 +475,474 @@ class TrendMagicMtfTimeframeInput:
     expected_closed_end_utc: int | None = None
     missing_bucket_count: int = 0
     corrupted: bool = False
+    closed_corrupted: bool | None = None
     root_symbol: str | None = None
+
+
+@dataclass(frozen=True)
+class Canonical405mGateNormalized:
+    """Result of strict bucket-aligned, closed-only 405m Gate normalization."""
+
+    canonical_status: TrendMagicMtfRowStatus
+    valid_bars: tuple[OHLCVBar, ...]
+    source_bar_time: int | None
+    source_bar_close_utc: int | None
+
+
+@dataclass(frozen=True)
+class TrendMagic405mGate:
+    """Canonical 405m Gate advisory verdict shared by Chart UI and Telegram."""
+
+    asset_class: AssetClass
+    rule_profile: str
+    level: TrendMagic405mGateLevel
+    reason_code: TrendMagic405mReasonCode
+    action_label: str
+    allowed_directions: tuple[TrendMagic405mDirection, ...]
+    blocked_direction: TrendMagic405mDirection | None
+    affected_direction: TrendMagic405mDirection | None
+    tm_dir: Literal["bull", "bear"] | None
+    tm_age: int | None
+    age_certainty: TrendMagic405mAgeCertainty
+    cci: float | None
+    show_exhaustion_metrics: bool
+    source_status: TrendMagicMtfRowStatus
+    source_bar_time: int | None
+    source_bar_close_utc: int | None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize TrendMagic405mGate to a JSON-safe dictionary."""
+        return {
+            "asset_class": self.asset_class,
+            "rule_profile": self.rule_profile,
+            "level": self.level,
+            "reason_code": self.reason_code,
+            "action_label": self.action_label,
+            "allowed_directions": list(self.allowed_directions),
+            "blocked_direction": self.blocked_direction,
+            "affected_direction": self.affected_direction,
+            "tm_dir": self.tm_dir,
+            "tm_age": self.tm_age,
+            "age_certainty": self.age_certainty,
+            "cci": self.cci,
+            "show_exhaustion_metrics": self.show_exhaustion_metrics,
+            "source_status": self.source_status,
+            "source_bar_time": self.source_bar_time,
+            "source_bar_close_utc": self.source_bar_close_utc,
+        }
+
+
+def format_gate_405m_cci_display(
+    cci: float | None,
+    *,
+    level: TrendMagic405mGateLevel,
+) -> str:
+    """Format canonical 405m Gate CCI display string (handles >130 / <-130 spike boundary)."""
+    if cci is None or not math.isfinite(cci):
+        return "—"
+    if level == "block" and abs(cci) < 130.5:
+        return ">130" if cci > 0.0 else "<-130"
+    rounded = round(cci)
+    if rounded == 0:
+        return "+0"
+    return f"{cci:+.0f}"
+
+
+def normalize_canonical_405m_gate_input(
+    closed_bars: Sequence[OHLCVBar],
+    *,
+    root_symbol: str | None = None,
+    effective_as_of_utc: int | None = None,
+    expected_closed_end_utc: int | None = None,
+    closed_corrupted: bool = False,
+) -> Canonical405mGateNormalized:
+    """Normalize closed 405m bars into distinct aligned tradable buckets <= effective_as_of_utc."""
+    if closed_corrupted:
+        return Canonical405mGateNormalized(
+            canonical_status="corrupted",
+            valid_bars=(),
+            source_bar_time=None,
+            source_bar_close_utc=None,
+        )
+
+    eff_expected_end = expected_closed_end_utc
+    if eff_expected_end is None and effective_as_of_utc is not None:
+        eff_expected_end = latest_closed_bucket_end_utc(
+            effective_as_of_utc,
+            "405m",
+            root_symbol=root_symbol,
+        )
+
+    by_open: dict[int, OHLCVBar] = {}
+    for bar in closed_bars:
+        if not isinstance(bar, OHLCVBar) or not bar.is_closed:
+            continue
+        b_open, b_close = bucket_bounds(bar.time, "405m", root_symbol=root_symbol)
+        if bar.time != b_open:
+            continue
+        if not has_open_session_in_range(b_open, b_close, root_symbol=root_symbol):
+            continue
+        if effective_as_of_utc is not None and b_close > effective_as_of_utc:
+            continue
+
+        ohlc = (float(bar.open), float(bar.high), float(bar.low), float(bar.close))
+        existing = by_open.get(b_open)
+        if existing is not None:
+            existing_ohlc = (
+                float(existing.open),
+                float(existing.high),
+                float(existing.low),
+                float(existing.close),
+            )
+            if ohlc != existing_ohlc:
+                return Canonical405mGateNormalized(
+                    canonical_status="corrupted",
+                    valid_bars=(),
+                    source_bar_time=None,
+                    source_bar_close_utc=None,
+                )
+            continue
+        by_open[b_open] = bar
+
+    if not by_open:
+        return Canonical405mGateNormalized(
+            canonical_status="no_data",
+            valid_bars=(),
+            source_bar_time=None,
+            source_bar_close_utc=None,
+        )
+
+    valid_bars = tuple(by_open[ts] for ts in sorted(by_open))
+    last_open = valid_bars[-1].time
+    _, last_close = bucket_bounds(last_open, "405m", root_symbol=root_symbol)
+
+    if (
+        eff_expected_end is not None
+        and last_close < eff_expected_end
+        and has_open_session_in_range(last_close, eff_expected_end, root_symbol=root_symbol)
+    ):
+        canonical_status: TrendMagicMtfRowStatus = "stale"
+    elif len(valid_bars) < CANONICAL_405M_WARMUP:
+        canonical_status = "warmup"
+    else:
+        canonical_status = "ok"
+
+    return Canonical405mGateNormalized(
+        canonical_status=canonical_status,
+        valid_bars=valid_bars,
+        source_bar_time=last_open,
+        source_bar_close_utc=last_close,
+    )
+
+
+def evaluate_trend_magic_405m_gate(
+    *,
+    asset_class: AssetClass,
+    cci_valid: bool,
+    tm_dir: Literal["bull", "bear"] | None,
+    tm_age: int | None,
+    age_certainty: TrendMagic405mAgeCertainty,
+    cci: float | None,
+    source_status: TrendMagicMtfRowStatus,
+    source_bar_time: int | None,
+    source_bar_close_utc: int | None,
+) -> TrendMagic405mGate:
+    """Evaluate pure 10-row FUT/FX 405m Gate truth table."""
+    show_exhaustion = asset_class == "FUT"
+    rule_profile = "fut_exhaustion" if asset_class == "FUT" else "fx_tm405_align"
+
+    valid_inputs = (
+        cci_valid
+        and tm_dir in {"bull", "bear"}
+        and tm_age is not None
+        and not isinstance(tm_age, bool)
+        and tm_age >= 1
+        and age_certainty in {"exact", "lower_bound"}
+        and cci is not None
+        and not isinstance(cci, bool)
+        and math.isfinite(cci)
+    )
+
+    if (
+        not valid_inputs
+        or tm_dir not in {"bull", "bear"}
+        or tm_age is None
+        or cci is None
+    ):
+        return TrendMagic405mGate(
+            asset_class=asset_class,
+            rule_profile=rule_profile,
+            level="unavailable",
+            reason_code="unavailable",
+            action_label="GATE N/A",
+            allowed_directions=("LONG", "SHORT"),
+            blocked_direction=None,
+            affected_direction=None,
+            tm_dir=None,
+            tm_age=None,
+            age_certainty="unavailable",
+            cci=None,
+            show_exhaustion_metrics=show_exhaustion,
+            source_status=source_status,
+            source_bar_time=source_bar_time,
+            source_bar_close_utc=source_bar_close_utc,
+        )
+
+    cci_val = float(cci)
+
+    if asset_class == "FX":
+        if tm_dir == "bull":
+            return TrendMagic405mGate(
+                asset_class="FX",
+                rule_profile=rule_profile,
+                level="ok",
+                reason_code="fx_tm405_align",
+                action_label="ONLY LONG (TM405 ↑)",
+                allowed_directions=("LONG",),
+                blocked_direction="SHORT",
+                affected_direction="SHORT",
+                tm_dir=tm_dir,
+                tm_age=tm_age,
+                age_certainty=age_certainty,
+                cci=cci_val,
+                show_exhaustion_metrics=False,
+                source_status=source_status,
+                source_bar_time=source_bar_time,
+                source_bar_close_utc=source_bar_close_utc,
+            )
+        return TrendMagic405mGate(
+            asset_class="FX",
+            rule_profile=rule_profile,
+            level="ok",
+            reason_code="fx_tm405_align",
+            action_label="ONLY SHORT (TM405 ↓)",
+            allowed_directions=("SHORT",),
+            blocked_direction="LONG",
+            affected_direction="LONG",
+            tm_dir=tm_dir,
+            tm_age=tm_age,
+            age_certainty=age_certainty,
+            cci=cci_val,
+            show_exhaustion_metrics=False,
+            source_status=source_status,
+            source_bar_time=source_bar_time,
+            source_bar_close_utc=source_bar_close_utc,
+        )
+
+    signed_cci = cci_val if tm_dir == "bull" else -cci_val
+    if signed_cci > TREND_MAGIC_405M_CCI_SPIKE_THRESHOLD:
+        if tm_dir == "bull":
+            return TrendMagic405mGate(
+                asset_class="FUT",
+                rule_profile=rule_profile,
+                level="block",
+                reason_code="cci_spike",
+                action_label="NO LONG (Spike)",
+                allowed_directions=("SHORT",),
+                blocked_direction="LONG",
+                affected_direction="LONG",
+                tm_dir=tm_dir,
+                tm_age=tm_age,
+                age_certainty=age_certainty,
+                cci=cci_val,
+                show_exhaustion_metrics=True,
+                source_status=source_status,
+                source_bar_time=source_bar_time,
+                source_bar_close_utc=source_bar_close_utc,
+            )
+        return TrendMagic405mGate(
+            asset_class="FUT",
+            rule_profile=rule_profile,
+            level="block",
+            reason_code="cci_spike",
+            action_label="NO SHORT (Spike)",
+            allowed_directions=("LONG",),
+            blocked_direction="SHORT",
+            affected_direction="SHORT",
+            tm_dir=tm_dir,
+            tm_age=tm_age,
+            age_certainty=age_certainty,
+            cci=cci_val,
+            show_exhaustion_metrics=True,
+            source_status=source_status,
+            source_bar_time=source_bar_time,
+            source_bar_close_utc=source_bar_close_utc,
+        )
+
+    if tm_age >= TREND_MAGIC_405M_AGE_CAUTION_THRESHOLD:
+        if tm_dir == "bull":
+            return TrendMagic405mGate(
+                asset_class="FUT",
+                rule_profile=rule_profile,
+                level="caution",
+                reason_code="late_trend",
+                action_label="CAUTION LONG (Late)",
+                allowed_directions=("LONG", "SHORT"),
+                blocked_direction=None,
+                affected_direction="LONG",
+                tm_dir=tm_dir,
+                tm_age=tm_age,
+                age_certainty=age_certainty,
+                cci=cci_val,
+                show_exhaustion_metrics=True,
+                source_status=source_status,
+                source_bar_time=source_bar_time,
+                source_bar_close_utc=source_bar_close_utc,
+            )
+        return TrendMagic405mGate(
+            asset_class="FUT",
+            rule_profile=rule_profile,
+            level="caution",
+            reason_code="late_trend",
+            action_label="CAUTION SHORT (Late)",
+            allowed_directions=("LONG", "SHORT"),
+            blocked_direction=None,
+            affected_direction="SHORT",
+            tm_dir=tm_dir,
+            tm_age=tm_age,
+            age_certainty=age_certainty,
+            cci=cci_val,
+            show_exhaustion_metrics=True,
+            source_status=source_status,
+            source_bar_time=source_bar_time,
+            source_bar_close_utc=source_bar_close_utc,
+        )
+
+    if age_certainty == "lower_bound":
+        return TrendMagic405mGate(
+            asset_class="FUT",
+            rule_profile=rule_profile,
+            level="unavailable",
+            reason_code="age_unproven",
+            action_label="GATE N/A (Age?)",
+            allowed_directions=("LONG", "SHORT"),
+            blocked_direction=None,
+            affected_direction=None,
+            tm_dir=tm_dir,
+            tm_age=tm_age,
+            age_certainty=age_certainty,
+            cci=cci_val,
+            show_exhaustion_metrics=True,
+            source_status=source_status,
+            source_bar_time=source_bar_time,
+            source_bar_close_utc=source_bar_close_utc,
+        )
+
+    return TrendMagic405mGate(
+        asset_class="FUT",
+        rule_profile=rule_profile,
+        level="ok",
+        reason_code="ok",
+        action_label="OK (2-Way)",
+        allowed_directions=("LONG", "SHORT"),
+        blocked_direction=None,
+        affected_direction=None,
+        tm_dir=tm_dir,
+        tm_age=tm_age,
+        age_certainty=age_certainty,
+        cci=cci_val,
+        show_exhaustion_metrics=True,
+        source_status=source_status,
+        source_bar_time=source_bar_time,
+        source_bar_close_utc=source_bar_close_utc,
+    )
+
+
+def compute_canonical_405m_gate_from_bars(
+    closed_bars: Sequence[OHLCVBar],
+    *,
+    root_symbol: str | None = None,
+    asset_class: AssetClass = "FUT",
+    effective_as_of_utc: int | None = None,
+    expected_closed_end_utc: int | None = None,
+    closed_corrupted: bool = False,
+) -> TrendMagic405mGate:
+    """Compute canonical closed-only TrendMagic405mGate from 405m bars."""
+    norm = normalize_canonical_405m_gate_input(
+        closed_bars,
+        root_symbol=root_symbol,
+        effective_as_of_utc=effective_as_of_utc,
+        expected_closed_end_utc=expected_closed_end_utc,
+        closed_corrupted=closed_corrupted,
+    )
+    if norm.canonical_status != "ok":
+        return evaluate_trend_magic_405m_gate(
+            asset_class=asset_class,
+            cci_valid=False,
+            tm_dir=None,
+            tm_age=None,
+            age_certainty="unavailable",
+            cci=None,
+            source_status=norm.canonical_status,
+            source_bar_time=norm.source_bar_time,
+            source_bar_close_utc=norm.source_bar_close_utc,
+        )
+
+    valid_bars = norm.valid_bars
+    last_gap_idx = 0
+    for idx in range(1, len(valid_bars)):
+        _, prev_close = bucket_bounds(valid_bars[idx - 1].time, "405m", root_symbol=root_symbol)
+        if has_open_session_in_range(prev_close, valid_bars[idx].time, root_symbol=root_symbol):
+            last_gap_idx = idx
+
+    clean_suffix = valid_bars[last_gap_idx:]
+    if len(clean_suffix) < CANONICAL_405M_WARMUP:
+        return evaluate_trend_magic_405m_gate(
+            asset_class=asset_class,
+            cci_valid=False,
+            tm_dir=None,
+            tm_age=None,
+            age_certainty="unavailable",
+            cci=None,
+            source_status="incomplete",
+            source_bar_time=norm.source_bar_time,
+            source_bar_close_utc=norm.source_bar_close_utc,
+        )
+
+    state: TrendMagicState | None = None
+    last_point: TrendMagicPoint | None = None
+    for bar in clean_suffix:
+        state, pt = step_trend_magic(
+            state,
+            bar,
+            cci_period=CANONICAL_405M_CCI_PERIOD,
+            atr_period=CANONICAL_405M_ATR_PERIOD,
+            atr_multiplier=CANONICAL_405M_ATR_MULT,
+            use_typical_price=True,
+            atr_smoothing="sma",
+            reset_on_flip=False,
+        )
+        if pt is not None:
+            last_point = pt
+
+    if last_point is None or not math.isfinite(last_point.cci):
+        return evaluate_trend_magic_405m_gate(
+            asset_class=asset_class,
+            cci_valid=False,
+            tm_dir=None,
+            tm_age=None,
+            age_certainty="unavailable",
+            cci=None,
+            source_status="corrupted",
+            source_bar_time=None,
+            source_bar_close_utc=None,
+        )
+
+    tm_dir: Literal["bull", "bear"] = "bull" if last_point.is_bull else "bear"
+    age_certainty: TrendMagic405mAgeCertainty = (
+        "exact" if last_point.regime_flip_observed else "lower_bound"
+    )
+    return evaluate_trend_magic_405m_gate(
+        asset_class=asset_class,
+        cci_valid=True,
+        tm_dir=tm_dir,
+        tm_age=last_point.regime_bars,
+        age_certainty=age_certainty,
+        cci=float(last_point.cci),
+        source_status="ok",
+        source_bar_time=norm.source_bar_time,
+        source_bar_close_utc=norm.source_bar_close_utc,
+    )
 
 
 def _coerce_mtf_tf_input(
@@ -457,6 +964,7 @@ def _coerce_mtf_tf_input(
     raw_tf = raw.get("timeframe", tf_key)
     if raw_tf is None:
         raise ValueError("MTF timeframe input requires 'timeframe'")
+    raw_closed_corrupted = raw.get("closed_corrupted")
     return TrendMagicMtfTimeframeInput(
         timeframe=normalize_timeframe(str(raw_tf)),
         closed_bars=raw.get("closed_bars", ()),
@@ -464,6 +972,9 @@ def _coerce_mtf_tf_input(
         expected_closed_end_utc=raw.get("expected_closed_end_utc"),
         missing_bucket_count=int(raw.get("missing_bucket_count", 0)),
         corrupted=bool(raw.get("corrupted", False)),
+        closed_corrupted=(
+            None if raw_closed_corrupted is None else bool(raw_closed_corrupted)
+        ),
         root_symbol=raw.get("root_symbol"),
     )
 
@@ -668,6 +1179,36 @@ def compute_trend_magic_mtf_table(
             replay_cutoff_utc if replay_cutoff_utc is not None else replay_cursor_time
         )
 
+    norm_tfs = [normalize_timeframe(tf) for tf in rule.mtf_timeframes]
+    gate_405m_dict: dict[str, Any] | None = None
+    if "405m" in norm_tfs:
+        item_405m = by_tf.get("405m") or TrendMagicMtfTimeframeInput(timeframe="405m")
+        gate_root = item_405m.root_symbol if item_405m.root_symbol is not None else root_symbol
+        if gate_root is None and contract_id:
+            gate_root = infer_root_symbol(contract_id)
+        gate_asset_class = infer_asset_class(gate_root, contract_id)
+        gate_closed_corrupted = (
+            item_405m.closed_corrupted
+            if item_405m.closed_corrupted is not None
+            else bool(item_405m.corrupted)
+        )
+        gate_as_of_utc = (
+            replay_cutoff_utc if replay_cutoff_utc is not None else eff_as_of_time
+        )
+        gate_expected_closed_end_utc = (
+            latest_closed_bucket_end_utc(gate_as_of_utc, "405m", root_symbol=gate_root)
+            if gate_as_of_utc is not None
+            else item_405m.expected_closed_end_utc
+        )
+        gate_405m_dict = compute_canonical_405m_gate_from_bars(
+            item_405m.closed_bars,
+            root_symbol=gate_root,
+            asset_class=gate_asset_class,
+            effective_as_of_utc=gate_as_of_utc,
+            expected_closed_end_utc=gate_expected_closed_end_utc,
+            closed_corrupted=gate_closed_corrupted,
+        ).to_dict()
+
     return {
         "id": f"{eff_base_id}-mtf-table",
         "indicator_id": eff_base_id,
@@ -681,6 +1222,7 @@ def compute_trend_magic_mtf_table(
         "replay_cutoff_utc": replay_cutoff_utc,
         "as_of_time": eff_as_of_time,
         "rows": rows,
+        "gate_405m": gate_405m_dict,
     }
 
 

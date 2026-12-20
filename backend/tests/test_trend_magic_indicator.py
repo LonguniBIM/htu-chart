@@ -27,12 +27,15 @@ from app.agent.sandbox import SandboxValidationError, validate_and_normalize_san
 from app.config import Settings
 from app.engine.bar_aggregator import NormalizedTick
 from app.engine.indicators import (
+    CANONICAL_405M_WARMUP,
     TrendMagicDetectionRule,
     TrendMagicMtfTimeframeInput,
     TrendMagicPoint,
     TrendMagicState,
+    compute_canonical_405m_gate_from_bars,
     compute_trend_magic_mtf_table,
     evaluate_rule_spec,
+    normalize_canonical_405m_gate_input,
     step_trend_magic,
     trend_magic,
     validate_rule_spec,
@@ -5669,6 +5672,539 @@ async def test_trend_magic_mtf_ignores_intrabar_show_mtf_table_false_for_forming
     finally:
         await tg_client.aclose()
         await upstream.aclose()
+
+
+def _tradable_405m_series(
+    start_ts: int,
+    count: int,
+    *,
+    root_symbol: str = "MES",
+    prices: Callable[[int], tuple[float, float, float, float]] | None = None,
+) -> list[OHLCVBar]:
+    """Build `count` contiguous tradable closed 405m bars across CME breaks/weekends/holidays."""
+    bars: list[OHLCVBar] = []
+    cur = first_bucket_open_at_or_after(start_ts, "405m")
+    while len(bars) < count:
+        b_open, b_end = bucket_bounds(cur, "405m", root_symbol=root_symbol)
+        if has_open_session_in_range(b_open, b_end, root_symbol=root_symbol):
+            idx = len(bars)
+            if prices is not None:
+                op, hi, lo, cl = prices(idx)
+            else:
+                op = 6000.0 + idx * 1.5
+                cl = op + 1.0
+                hi = cl + 1.0
+                lo = op - 1.0
+            bars.append(_make_bar(b_open, op, hi, lo, cl, volume=100.0 + idx))
+        cur = first_bucket_open_at_or_after(b_end, "405m")
+    return bars
+
+
+def test_405m_gate_dr002_bucket_alignment_conflict_gap_suffix_and_state_immutability() -> None:
+    """Contract: DR-002 normalizer collapses identical duplicates, rejects off-grid/closed-session
+    bars, fails closed on OHLC conflicts, isolates trailing clean suffix after positional gaps
+    (across daily/weekend/holiday breaks), separates cci_valid from age_certainty, and preserves
+    immutable committed TrendMagicState under repeated forming updates.
+
+    Defect caught: Off-grid/duplicate bars falsely satisfying 20-bar warmup or triggering Block,
+    conflicting OHLC silently picked, gap-corrupted CCI treated as valid, or forming ticks mutating
+    committed regime_bars/regime_flip_observed.
+    """
+    assert CANONICAL_405M_WARMUP == 20
+    # Start across MLK Day early close + weekend + daily 17:00-18:00 ET breaks (2026-01-16..23)
+    start_ts = _ny_ts(2026, 1, 15, 18, 0)
+    # 19 bars flat @ 100 + 20th bar huge spike -> would trigger >130 CCI if 20 bars counted
+    aligned_20 = _tradable_405m_series(
+        start_ts,
+        20,
+        prices=lambda idx: (
+            (100.0, 101.0, 99.0, 100.0) if idx < 19 else (100.0, 125.0, 100.0, 124.0)
+        ),
+    )
+    last_open, last_close = bucket_bounds(aligned_20[-1].time, "405m", root_symbol="MES")
+
+    # Control: 20 aligned tradable buckets -> ok + Spike Block
+    gate_20 = compute_canonical_405m_gate_from_bars(
+        aligned_20,
+        root_symbol="MES",
+        asset_class="FUT",
+        effective_as_of_utc=last_close,
+        expected_closed_end_utc=last_close,
+    )
+    assert gate_20.source_status == "ok"
+    assert gate_20.level == "block"
+    assert gate_20.reason_code == "cci_spike"
+    assert gate_20.age_certainty == "lower_bound"
+    assert gate_20.tm_age == 1
+
+    # 19 distinct + duplicate + off-grid + closed-session bar -> stays warmup (NO Block)
+    dup_bar = copy.copy(aligned_20[5])
+    off_grid_bar = _make_bar(aligned_20[0].time + 60, 100.0, 101.0, 99.0, 100.0)
+    sat_closed_open = _ny_ts(2026, 1, 17, 12, 0)
+    sat_b_open, _ = bucket_bounds(sat_closed_open, "405m", root_symbol="MES")
+    closed_session_bar = _make_bar(sat_b_open, 100.0, 101.0, 99.0, 100.0)
+
+    bars_19_plus_noise = [*aligned_20[:19], dup_bar, off_grid_bar, closed_session_bar]
+    end_19 = bucket_bounds(aligned_20[18].time, "405m", root_symbol="MES")[1]
+    norm_19 = normalize_canonical_405m_gate_input(
+        bars_19_plus_noise,
+        root_symbol="MES",
+        effective_as_of_utc=end_19,
+        expected_closed_end_utc=end_19,
+    )
+    assert norm_19.canonical_status == "warmup"
+    assert len(norm_19.valid_bars) == 19
+    gate_19 = compute_canonical_405m_gate_from_bars(
+        bars_19_plus_noise,
+        root_symbol="MES",
+        asset_class="FUT",
+        effective_as_of_utc=end_19,
+        expected_closed_end_utc=end_19,
+    )
+    assert gate_19.source_status == "warmup"
+    assert gate_19.level == "unavailable"
+    assert gate_19.cci is None
+    assert gate_19.source_bar_time == aligned_20[18].time
+    assert gate_19.source_bar_close_utc == end_19
+
+    # Conflicting OHLC on same b_open -> fails closed to corrupted (null, null)
+    conflicting_bar = _make_bar(aligned_20[5].time, 100.0, 105.0, 99.0, 102.0)
+    gate_conflict = compute_canonical_405m_gate_from_bars(
+        [*aligned_20, conflicting_bar],
+        root_symbol="MES",
+        asset_class="FUT",
+        effective_as_of_utc=last_close,
+        expected_closed_end_utc=last_close,
+    )
+    assert gate_conflict.source_status == "corrupted"
+    assert gate_conflict.level == "unavailable"
+    assert gate_conflict.source_bar_time is None
+    assert gate_conflict.source_bar_close_utc is None
+
+    # Missing recent bucket inside latest 20 buckets (19*100 + 101 with missing bar at index 19)
+    series_25 = _tradable_405m_series(
+        start_ts,
+        25,
+        prices=lambda idx: (
+            (100.0, 101.0, 99.0, 100.0) if idx < 24 else (100.0, 125.0, 100.0, 124.0)
+        ),
+    )
+    end_25 = bucket_bounds(series_25[-1].time, "405m", root_symbol="MES")[1]
+    gapped_recent = [*series_25[:19], *series_25[20:]]  # only 5 clean suffix bars after gap
+    gate_incomplete = compute_canonical_405m_gate_from_bars(
+        gapped_recent,
+        root_symbol="MES",
+        asset_class="FUT",
+        effective_as_of_utc=end_25,
+        expected_closed_end_utc=end_25,
+    )
+    assert gate_incomplete.source_status == "incomplete"
+    assert gate_incomplete.level == "unavailable"
+    assert gate_incomplete.cci is None
+    assert gate_incomplete.tm_age is None
+    assert gate_incomplete.age_certainty == "unavailable"
+    assert gate_incomplete.source_bar_time == series_25[-1].time
+    assert gate_incomplete.source_bar_close_utc == end_25
+
+    # Gap BEFORE regime (>= 20 clean suffix bars, no flip in suffix) -> lower_bound
+    series_30 = _tradable_405m_series(start_ts, 30)
+    end_30 = bucket_bounds(series_30[-1].time, "405m", root_symbol="MES")[1]
+    gap_before = [*series_30[:5], *series_30[6:]]  # 24 clean suffix bars -> 5 TM points
+    gate_gap_before = compute_canonical_405m_gate_from_bars(
+        gap_before,
+        root_symbol="MES",
+        asset_class="FUT",
+        effective_as_of_utc=end_30,
+        expected_closed_end_utc=end_30,
+    )
+    assert gate_gap_before.source_status == "ok"
+    assert gate_gap_before.age_certainty == "lower_bound"
+    assert gate_gap_before.tm_age == 5
+    assert gate_gap_before.reason_code == "age_unproven"
+
+    # Flip AFTER gap -> exact age (drop gently so signed_cci <= 130 -> ok, not block)
+    series_flip = _tradable_405m_series(
+        start_ts,
+        30,
+        prices=lambda idx: (
+            (100.0 + idx * 0.25, 101.0 + idx * 0.25, 99.0 + idx * 0.25, 100.5 + idx * 0.25)
+            if idx < 27
+            else (
+                104.0 - (idx - 27) * 0.3,
+                105.0 - (idx - 27) * 0.3,
+                102.0 - (idx - 27) * 0.3,
+                103.0 - (idx - 27) * 0.3,
+            )
+        ),
+    )
+    end_flip = bucket_bounds(series_flip[-1].time, "405m", root_symbol="MES")[1]
+    gap_then_flip = [*series_flip[:4], *series_flip[5:]]  # gap at index 4; suffix length 25
+    gate_flip = compute_canonical_405m_gate_from_bars(
+        gap_then_flip,
+        root_symbol="MES",
+        asset_class="FUT",
+        effective_as_of_utc=end_flip,
+        expected_closed_end_utc=end_flip,
+    )
+    assert gate_flip.source_status == "ok"
+    assert gate_flip.age_certainty == "exact"
+    assert gate_flip.tm_dir == "bear"
+    assert gate_flip.tm_age == 3
+    assert gate_flip.level == "ok"
+    assert gate_flip.action_label == "OK (2-Way)"
+
+    # Repeated forming updates fold from committed state without mutating it
+    committed: TrendMagicState | None = None
+    for bar in series_flip[:26]:
+        committed, _ = step_trend_magic(committed, bar)
+    assert committed is not None
+    snapshot_before = dataclasses.asdict(committed)
+    forming_1 = _make_bar(series_flip[26].time, 112.0, 114.0, 90.0, 91.0, is_closed=False)
+    forming_2 = _make_bar(series_flip[26].time, 112.0, 116.0, 110.0, 115.0, is_closed=False)
+    _, pt_f1 = step_trend_magic(committed, forming_1)
+    _, pt_f2 = step_trend_magic(committed, forming_2)
+    assert dataclasses.asdict(committed) == snapshot_before
+    assert pt_f1 is not None and pt_f2 is not None
+    assert pt_f1.flipped is True and pt_f1.regime_bars == 1 and pt_f1.regime_flip_observed is True
+    assert (
+        pt_f2.flipped is False
+        and pt_f2.regime_bars == committed.regime_bars + 1
+        and pt_f2.regime_flip_observed is False
+    )
+
+
+async def test_405m_gate_dr001_chart_forming_isolation_cold_and_cached_and_omitted_405m(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: DR-001 Chart adapter preserves usable gate_405m when forming-only 15m live
+    source is corrupted (closed_corrupted=False, corrupted=True) on BOTH cold and cached reads,
+    issues zero extra Parquet reads for Gate, and sets gate_405m=None when '405m' is omitted.
+
+    Defect caught: Forming-bar corruption leaking into closed_corrupted and breaking Gate on cold
+    or cached read, extra storage I/O for Gate, or omitting '405m' still fetching/rendering Gate.
+    """
+    start_ts = _ny_ts(2026, 11, 2, 18, 0)
+    bars_405 = _tradable_405m_series(
+        start_ts,
+        25,
+        prices=lambda idx: (
+            (5990.0 + idx * 0.5, 5992.0 + idx * 0.5, 5989.0 + idx * 0.5, 5991.0 + idx * 0.5)
+            if idx < 22
+            else (
+                5980.0 - (idx - 22),
+                5981.0 - (idx - 22),
+                5975.0 - (idx - 22),
+                5976.0 - (idx - 22),
+            )
+        ),
+    )
+    _, last_405_close = bucket_bounds(bars_405[-1].time, "405m", root_symbol="MES")
+    next_405_open = first_bucket_open_at_or_after(last_405_close, "405m")
+    now_utc = next_405_open + 300
+
+    app, upstream, tg_client = _new_test_app(tmp_path, clock=lambda: now_utc)
+    try:
+        async with app.router.lifespan_context(app):
+            cid = "CON.F.US.MES.Z26"
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "405m"),
+                bars_405,
+                root_symbol="MES",
+                now_utc=now_utc,
+            )
+            await app.state.sqlite_store.record_coverage(
+                StorageDatasetKey("topstepx", False, cid, "405m"),
+                bars_405[0].time,
+                last_405_close,
+                status="COMPLETE",
+            )
+            await app.state.sqlite_store.record_coverage(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                next_405_open,
+                now_utc,
+                status="CORRUPTED",
+            )
+            # Seed complete 15m source bars covering all 25 405m bars (up to last_405_close)
+            # so 15m -> 405m resampling has 25 closed 405m bars while forming 15m is CORRUPTED
+            bars_15: list[OHLCVBar] = []
+            for b405 in bars_405:
+                b405_open, b405_end = bucket_bounds(b405.time, "405m", root_symbol="MES")
+                c15 = b405_open
+                while c15 < b405_end:
+                    if has_open_session_in_range(c15, c15 + 900, root_symbol="MES"):
+                        bars_15.append(
+                            _make_bar(
+                                c15,
+                                b405.open,
+                                b405.high,
+                                b405.low,
+                                b405.close,
+                                b405.volume / 27.0,
+                            )
+                        )
+                    c15 += 900
+            await app.state.parquet_store.upsert_bars(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                bars_15,
+                root_symbol="MES",
+                now_utc=now_utc,
+            )
+            await app.state.sqlite_store.record_coverage(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                bars_15[0].time,
+                last_405_close,
+                status="COMPLETE",
+            )
+
+            ctx = app.state.chart_context_service
+            await ctx.update_context(
+                workspace_id="default",
+                active_pane_id="pane-1",
+                panes=[
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": cid,
+                        "timeframe": "15m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                    }
+                ],
+            )
+
+            read_calls: list[str] = []
+            orig_read = app.state.parquet_store.read_bars
+
+            async def _counting_read(key: StorageDatasetKey, *args: Any, **kwargs: Any) -> Any:
+                read_calls.append(key.timeframe)
+                return await orig_read(key, *args, **kwargs)
+
+            monkeypatch.setattr(app.state.parquet_store, "read_bars", _counting_read)
+
+            spec = {
+                "spec_version": "1.0",
+                "indicator_id": "tm-gate-intrabar",
+                "name": "TM Gate Intrabar",
+                "mode": "live_indicator",
+                "confirmation_timing": "intrabar",
+                "repaint_allowed": True,
+                "detection_rule": {
+                    "kind": "trend_magic",
+                    "cci_period": 20,
+                    "atr_period": 5,
+                    "show_mtf_table": True,
+                    "mtf_timeframes": ["405m", "15m"],
+                },
+            }
+            val = await ctx.validate_indicator(tier="rule_spec", rule_spec=spec)
+            prev = await ctx.run_indicator_preview(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=spec,
+                spec_digest=val["spec_digest"],
+            )
+            await ctx.apply_indicator(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=spec,
+                spec_digest=val["spec_digest"],
+                preview_token=prev["preview_token"],
+            )
+
+            # Cold read via get_mtf_table (clear MTF cache populated by apply_indicator)
+            ctx._mtf_closed_bar_cache.clear()
+            read_calls.clear()
+            cold_resp = await ctx.get_mtf_table(workspace_id="default", pane_id="pane-1")
+            cold_tbl = cold_resp["tables_by_indicator_id"]["tm-gate-intrabar"][0]
+            assert cold_tbl["rows"][0]["timeframe"] == "405m"
+            assert cold_tbl["rows"][0]["status"] == "corrupted"
+            assert cold_tbl["gate_405m"] is not None
+            assert cold_tbl["gate_405m"]["source_status"] == "ok"
+            assert cold_tbl["gate_405m"]["level"] == "block"
+            assert cold_tbl["gate_405m"]["action_label"] == "NO SHORT (Spike)"
+            assert read_calls == ["15m"]  # shared source fetch only, zero extra Gate read
+
+            # Cached read via get_mtf_table
+            read_calls.clear()
+            cached_resp = await ctx.get_mtf_table(workspace_id="default", pane_id="pane-1")
+            cached_tbl = cached_resp["tables_by_indicator_id"]["tm-gate-intrabar"][0]
+            assert cached_tbl["rows"][0]["status"] == "corrupted"
+            assert cached_tbl["gate_405m"] == cold_tbl["gate_405m"]
+            assert read_calls == []
+
+            # Omitting '405m' from mtf_timeframes sets gate_405m=None with zero 405m fetches
+            no_405_spec = {
+                "spec_version": "1.0",
+                "indicator_id": "tm-no-405",
+                "name": "TM No 405",
+                "mode": "live_indicator",
+                "confirmation_timing": "on_bar_close",
+                "detection_rule": {
+                    "kind": "trend_magic",
+                    "cci_period": 20,
+                    "atr_period": 5,
+                    "show_mtf_table": True,
+                    "mtf_timeframes": ["15m"],
+                },
+            }
+            v_no = await ctx.validate_indicator(tier="rule_spec", rule_spec=no_405_spec)
+            read_calls.clear()
+            p_no = await ctx.run_indicator_preview(
+                workspace_id="default",
+                pane_id="pane-1",
+                tier="rule_spec",
+                rule_spec=no_405_spec,
+                spec_digest=v_no["spec_digest"],
+            )
+            no_405_tbl = p_no["tables"][0]
+            assert no_405_tbl["gate_405m"] is None
+            assert "405m" not in read_calls
+    finally:
+        await tg_client.aclose()
+        await upstream.aclose()
+
+
+def test_405m_gate_dr001_shared_cutoff_parity_stale_holiday_and_age_7_vs_8_divergence() -> None:
+    """Contract: DR-001 shared-cutoff parity between Chart and Telegram, stale close detection,
+    holiday/weekend closed-horizon non-staleness, and bounded-window age=7 vs age=8 divergence.
+
+    Defect caught: Chart/Telegram Gate mismatch on identical closed bars, false staleness over
+    weekends/holidays, or failure to detect genuine open-session staleness.
+    """
+    from app.engine.bt7h import BT7H_CALCULATION_VERSION, BT7HZone
+    from app.engine.bt7h_signals import build_mtf_feature_snapshot, format_bt7h_telegram_message
+
+    start_ts = _ny_ts(2026, 11, 2, 18, 0)
+    bars_27 = _tradable_405m_series(
+        start_ts,
+        27,
+        prices=lambda idx: (
+            5900.0 + idx * 1.0,
+            5902.0 + idx * 1.0,
+            5899.0 + idx * 1.0,
+            5901.0 + idx * 1.0,
+        ),
+    )
+    _, trigger_close = bucket_bounds(bars_27[-1].time, "405m", root_symbol="MES")
+    rule = TrendMagicDetectionRule(kind="trend_magic", mtf_timeframes=["405m"])
+
+    chart_table = compute_trend_magic_mtf_table(
+        rule,
+        {
+            "405m": TrendMagicMtfTimeframeInput(
+                timeframe="405m",
+                closed_bars=bars_27,
+                closed_corrupted=False,
+                root_symbol="MES",
+            )
+        },
+        contract_id="CON.F.US.MES.Z26",
+        as_of_time=trigger_close,
+        root_symbol="MES",
+    )
+    chart_gate = chart_table["gate_405m"]
+    assert chart_gate is not None
+    assert chart_gate["level"] == "caution"
+    assert chart_gate["reason_code"] == "late_trend"
+    assert chart_gate["tm_age"] == 8
+    assert chart_gate["age_certainty"] == "lower_bound"
+
+    zone = BT7HZone(
+        zone_id="z-parity",
+        kind="LOW",
+        provider="topstepx",
+        live_mode=True,
+        contract_id="CON.F.US.MES.Z26",
+        calculation_version=BT7H_CALCULATION_VERSION,
+        bar1_time_utc=bars_27[0].time,
+        bar2_time_utc=bars_27[1].time,
+        activated_at_close_utc=bars_27[1].time + 24_300,
+        invalidated_at_close_utc=None,
+        closed_by_bar_time_utc=None,
+        bot=5890.0,
+        mid=5900.0,
+        top=5910.0,
+        status="ACTIVE",
+    )
+    prev_135 = _make_bar(trigger_close - 2 * 8100, 5902.0, 5904.0, 5901.0, 5903.0)
+    curr_135 = _make_bar(trigger_close - 8100, 5901.0, 5906.0, 5899.0, 5905.0)
+    snap = build_mtf_feature_snapshot(
+        bars_by_tf={"405m": bars_27, "135m": [prev_135, curr_135]},
+        zone=zone,
+        prev_135m=prev_135,
+        curr_135m=curr_135,
+        trigger_close_utc=trigger_close,
+        tick_size=0.25,
+        root_symbol="MES",
+    )
+    assert snap.by_timeframe["405m"].tm_age == chart_gate["tm_age"]
+    assert snap.by_timeframe["405m"].age_certainty == chart_gate["age_certainty"]
+    assert snap.by_timeframe["405m"].gate_cci == pytest.approx(chart_gate["cci"], rel=1e-12)
+    tg_msg = format_bt7h_telegram_message(
+        event_id="evt-parity",
+        symbol="MES",
+        contract_id="CON.F.US.MES.Z26",
+        live_mode=True,
+        zone=zone,
+        case_type="CASE_1_SUPER_REVERSE",
+        curr_135m=curr_135,
+        trigger_close_utc=trigger_close,
+        snapshot=snap,
+    )
+    assert tg_msg.splitlines()[-1] == (
+        f"🟡 CAUTION LONG (Late · Age ≥8, CCI {chart_gate['cci']:+.0f})"
+    )
+
+    chart_26 = compute_trend_magic_mtf_table(
+        rule,
+        {
+            "405m": TrendMagicMtfTimeframeInput(
+                timeframe="405m",
+                closed_bars=bars_27[1:],
+                closed_corrupted=False,
+                root_symbol="MES",
+            )
+        },
+        contract_id="CON.F.US.MES.Z26",
+        as_of_time=trigger_close,
+        root_symbol="MES",
+    )["gate_405m"]
+    assert chart_26["tm_age"] == 7
+    assert chart_26["level"] == "unavailable"
+    assert chart_26["reason_code"] == "age_unproven"
+    assert chart_26["cci"] == pytest.approx(chart_gate["cci"], rel=1e-12)
+
+    stale_horizon = trigger_close + 2 * 24_300
+    gate_stale = compute_canonical_405m_gate_from_bars(
+        bars_27,
+        root_symbol="MES",
+        asset_class="FUT",
+        effective_as_of_utc=stale_horizon,
+    )
+    assert gate_stale.source_status == "stale"
+    assert gate_stale.level == "unavailable"
+    assert gate_stale.source_bar_time == bars_27[-1].time
+    assert gate_stale.source_bar_close_utc == trigger_close
+
+    fri_close_horizon = _ny_ts(2026, 11, 6, 17, 0)
+    fri_bars = _tradable_405m_series(_ny_ts(2026, 10, 25, 18, 0), 40)
+    fri_bars_causal = [
+        b
+        for b in fri_bars
+        if bucket_bounds(b.time, "405m", root_symbol="MES")[1] <= fri_close_horizon
+    ][-20:]
+    assert len(fri_bars_causal) == 20
+    sun_10_00 = _ny_ts(2026, 11, 8, 10, 0)
+    gate_weekend = compute_canonical_405m_gate_from_bars(
+        fri_bars_causal,
+        root_symbol="MES",
+        asset_class="FUT",
+        effective_as_of_utc=sun_10_00,
+    )
+    assert gate_weekend.source_status == "ok"
 
 
 

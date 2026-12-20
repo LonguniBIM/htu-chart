@@ -11699,4 +11699,196 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       useChartSettingsStore.getState().reset();
     }
   });
+
+  it("enforces status-dependent gate_405m timestamp pairing and replay cutoff while preserving containing table", () => {
+    /**
+     * Contract:
+     * Under filterAgentOutputsByReplayCursor in replay mode:
+     * 1. Genuine sourceless N/A (source_status="no_data" or "corrupted", null/null timestamps, level="unavailable")
+     *    is preserved.
+     * 2. Active Gate with (null, null), one-null timestamp pair, time >= close, or source_bar_close_utc > expectedCutoff
+     *    strips ONLY gate_405m (undefined) while preserving the valid containing MTF table.
+     * 3. Valid ok Gate with source_bar_close_utc <= expectedCutoff is preserved.
+     * Defect caught: Dropping genuine sourceless N/A in replay, leaking post-cutoff/malformed Gate,
+     * or discarding the whole MTF table when only gate_405m is invalid.
+     */
+    const expectedCutoff = 1700024300;
+    const baseTable: AgentIndicatorTable = {
+      id: "tm-mtf-gate-replay",
+      indicator_id: "tm-1",
+      kind: "trend_magic_mtf",
+      position: "top_right",
+      playback_mode: "replay",
+      contract_id: "CON.F.US.MES.H26",
+      live_mode: false,
+      pane_timeframe: "5m",
+      replay_cursor_time: 1700024000,
+      replay_cutoff_utc: expectedCutoff,
+      as_of_time: expectedCutoff,
+      rows: [
+        {
+          timeframe: "405m",
+          level: 5012.5,
+          is_bull: true,
+          direction: "bull",
+          bar_time: 1700000000,
+          bar_close_time: expectedCutoff,
+          is_forming: false,
+          status: "ok",
+        },
+      ],
+    };
+    const meta = {
+      contractId: "CON.F.US.MES.H26",
+      liveMode: false,
+      paneTimeframe: "5m" as const,
+      playbackMode: "replay" as const,
+      expectedReplayCutoffUtc: expectedCutoff,
+    };
+
+    const runCase = (gate: AgentIndicatorTable["gate_405m"]) =>
+      filterAgentOutputsByReplayCursor(
+        {
+          lines: [],
+          markers: [],
+          boxes: [],
+          tables: [{ ...baseTable, gate_405m: gate }],
+        },
+        1700024000,
+        meta,
+      ).tables![0]!;
+
+    // Genuine sourceless no_data / corrupted N/A preserved in replay
+    for (const status of ["no_data", "corrupted"] as const) {
+      const tbl = runCase({
+        asset_class: "FUT",
+        rule_profile: "fut_exhaustion",
+        level: "unavailable",
+        reason_code: "unavailable",
+        action_label: "GATE N/A",
+        allowed_directions: ["LONG", "SHORT"],
+        blocked_direction: null,
+        affected_direction: null,
+        tm_dir: null,
+        tm_age: null,
+        age_certainty: "unavailable",
+        cci: null,
+        show_exhaustion_metrics: true,
+        source_status: status,
+        source_bar_time: null,
+        source_bar_close_utc: null,
+      });
+      expect(tbl.rows).toHaveLength(1);
+      expect(tbl.gate_405m?.source_status).toBe(status);
+      expect(tbl.gate_405m?.level).toBe("unavailable");
+    }
+
+    // Valid ok Gate <= expectedCutoff preserved
+    const validTbl = runCase({
+      asset_class: "FUT",
+      rule_profile: "fut_exhaustion",
+      level: "ok",
+      reason_code: "ok",
+      action_label: "OK (2-Way)",
+      allowed_directions: ["LONG", "SHORT"],
+      blocked_direction: null,
+      affected_direction: null,
+      tm_dir: "bull",
+      tm_age: 3,
+      age_certainty: "exact",
+      cci: 40.0,
+      show_exhaustion_metrics: true,
+      source_status: "ok",
+      source_bar_time: 1700000000,
+      source_bar_close_utc: expectedCutoff,
+    });
+    expect(validTbl.gate_405m?.level).toBe("ok");
+
+    // Stripped ONLY gate_405m (table preserved!) on invalid timestamp pairings & post-cutoff close
+    const invalidGates: Array<NonNullable<AgentIndicatorTable["gate_405m"]>> = [
+      // Active ok Gate with (null, null)
+      {
+        asset_class: "FUT",
+        rule_profile: "fut_exhaustion",
+        level: "ok",
+        reason_code: "ok",
+        action_label: "OK (2-Way)",
+        allowed_directions: ["LONG", "SHORT"],
+        blocked_direction: null,
+        affected_direction: null,
+        tm_dir: "bull",
+        tm_age: 3,
+        age_certainty: "exact",
+        cci: 40.0,
+        show_exhaustion_metrics: true,
+        source_status: "ok",
+        source_bar_time: null,
+        source_bar_close_utc: null,
+      },
+      // One-null pair
+      {
+        asset_class: "FUT",
+        rule_profile: "fut_exhaustion",
+        level: "unavailable",
+        reason_code: "unavailable",
+        action_label: "GATE N/A",
+        allowed_directions: ["LONG", "SHORT"],
+        blocked_direction: null,
+        affected_direction: null,
+        tm_dir: null,
+        tm_age: null,
+        age_certainty: "unavailable",
+        cci: null,
+        show_exhaustion_metrics: true,
+        source_status: "stale",
+        source_bar_time: 1700000000,
+        source_bar_close_utc: null,
+      },
+      // Post-cutoff close
+      {
+        asset_class: "FUT",
+        rule_profile: "fut_exhaustion",
+        level: "ok",
+        reason_code: "ok",
+        action_label: "OK (2-Way)",
+        allowed_directions: ["LONG", "SHORT"],
+        blocked_direction: null,
+        affected_direction: null,
+        tm_dir: "bull",
+        tm_age: 3,
+        age_certainty: "exact",
+        cci: 40.0,
+        show_exhaustion_metrics: true,
+        source_status: "ok",
+        source_bar_time: 1700000000,
+        source_bar_close_utc: expectedCutoff + 1,
+      },
+      // no_data with non-null timestamp
+      {
+        asset_class: "FUT",
+        rule_profile: "fut_exhaustion",
+        level: "unavailable",
+        reason_code: "unavailable",
+        action_label: "GATE N/A",
+        allowed_directions: ["LONG", "SHORT"],
+        blocked_direction: null,
+        affected_direction: null,
+        tm_dir: null,
+        tm_age: null,
+        age_certainty: "unavailable",
+        cci: null,
+        show_exhaustion_metrics: true,
+        source_status: "no_data",
+        source_bar_time: 1700000000,
+        source_bar_close_utc: expectedCutoff,
+      },
+    ];
+
+    for (const badGate of invalidGates) {
+      const stripped = runCase(badGate);
+      expect(stripped.rows).toHaveLength(1);
+      expect(stripped.rows[0]!.level).toBe(5012.5);
+      expect(stripped.gate_405m).toBeUndefined();
+    }
+  });
 });

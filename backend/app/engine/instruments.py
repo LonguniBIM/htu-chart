@@ -5,7 +5,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
+AssetClass = Literal["FUT", "FX"]
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -19,6 +21,7 @@ class InstrumentSpec:
     tick_size: float
     tick_value: float
     currency: str = "USD"
+    asset_class: AssetClass = "FUT"
 
 
 INSTRUMENTS: dict[str, InstrumentSpec] = {
@@ -70,6 +73,25 @@ def infer_root_symbol(contract_id: str) -> str | None:
         if f".{root}." in upper_id or upper_id.endswith(f".{root}"):
             return root
     return None
+
+
+def infer_asset_class(
+    root_symbol: str | None,
+    contract_id: str = "",
+) -> AssetClass:
+    """Resolve instrument asset_class ('FUT' or 'FX'), defaulting unknown roots to 'FUT'."""
+    if root_symbol is not None and root_symbol.strip():
+        norm_root = root_symbol.strip().upper()
+        spec = INSTRUMENTS.get(norm_root)
+        if spec is not None:
+            return spec.asset_class
+        return "FUT"
+    inferred_root = infer_root_symbol(contract_id)
+    if inferred_root is not None:
+        spec = INSTRUMENTS.get(inferred_root)
+        if spec is not None:
+            return spec.asset_class
+    return "FUT"
 
 
 def validate_root_symbol(
