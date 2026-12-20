@@ -5781,6 +5781,22 @@ def test_405m_gate_dr002_bucket_alignment_conflict_gap_suffix_and_state_immutabi
     assert gate_conflict.source_bar_time is None
     assert gate_conflict.source_bar_close_utc is None
 
+    # Non-boolean truthy is_closed=1 must be rejected strictly (`bar.is_closed is not True`)
+    b19 = aligned_20[19]
+    nonbool_last = OHLCVBar(
+        b19.time, b19.open, b19.high, b19.low, b19.close, b19.volume, True
+    )
+    object.__setattr__(nonbool_last, "is_closed", 1)
+    gate_nonbool = compute_canonical_405m_gate_from_bars(
+        [*aligned_20[:19], nonbool_last],
+        root_symbol="MES",
+        asset_class="FUT",
+        effective_as_of_utc=last_close,
+        expected_closed_end_utc=last_close,
+    )
+    assert gate_nonbool.source_status == "stale"
+    assert gate_nonbool.level == "unavailable"
+
     # Missing recent bucket inside latest 20 buckets (19*100 + 101 with missing bar at index 19)
     series_25 = _tradable_405m_series(
         start_ts,
@@ -6185,11 +6201,33 @@ async def test_405m_gate_dr001_chart_forming_isolation_cold_and_cached_and_omitt
             assert sorted(cov_calls) == ["15m", "15m", "405m"]
             assert sorted(fence_calls) == ["15m", "15m", "405m"]
 
-            # Target 405m forming-only corruption skips used_source_key (15m) SQLite fetch
+            # Target 405m forming-only + 15m closed-range corruption in live mode:
+            # q_source skipped (zero extra SQLite reads) AND fails closed to corrupted
+            # on both cold and cached reads.
+            await ctx.update_context(
+                workspace_id="default",
+                active_pane_id="pane-1",
+                panes=[
+                    {
+                        "pane_id": "pane-1",
+                        "root_symbol": "MES",
+                        "contract_id": cid,
+                        "timeframe": "15m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                    }
+                ],
+            )
             await app.state.sqlite_store.record_coverage(
                 StorageDatasetKey("topstepx", False, cid, "405m"),
                 next_405_open,
                 now_utc,
+                status="CORRUPTED",
+            )
+            await app.state.sqlite_store.record_coverage(
+                StorageDatasetKey("topstepx", False, cid, "15m"),
+                bars_15[0].time,
+                bars_15[0].time + 900,
                 status="CORRUPTED",
             )
             ctx._mtf_closed_bar_cache.clear()
@@ -6198,9 +6236,22 @@ async def test_405m_gate_dr001_chart_forming_isolation_cold_and_cached_and_omitt
             t405_resp = await ctx.get_mtf_table(workspace_id="default", pane_id="pane-1")
             t405_tbl = t405_resp["tables_by_indicator_id"]["tm-gate-intrabar"][0]
             assert t405_tbl["rows"][0]["status"] == "corrupted"
-            assert t405_tbl["gate_405m"] == cold_tbl["gate_405m"]
+            assert t405_tbl["gate_405m"] is not None
+            assert t405_tbl["gate_405m"]["source_status"] == "corrupted"
+            assert t405_tbl["gate_405m"]["level"] == "unavailable"
             assert sorted(cov_calls) == ["15m", "405m"]
             assert sorted(fence_calls) == ["15m", "405m"]
+
+            cov_calls.clear()
+            fence_calls.clear()
+            t405_cached_resp = await ctx.get_mtf_table(workspace_id="default", pane_id="pane-1")
+            t405_cached_tbl = t405_cached_resp["tables_by_indicator_id"]["tm-gate-intrabar"][0]
+            assert t405_cached_tbl["rows"][0]["status"] == "corrupted"
+            assert t405_cached_tbl["gate_405m"] is not None
+            assert t405_cached_tbl["gate_405m"]["source_status"] == "corrupted"
+            assert t405_cached_tbl["gate_405m"]["level"] == "unavailable"
+            assert cov_calls == []
+            assert fence_calls == []
     finally:
         await tg_client.aclose()
         await upstream.aclose()

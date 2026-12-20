@@ -572,7 +572,7 @@ def normalize_canonical_405m_gate_input(
 
     by_open: dict[int, OHLCVBar] = {}
     for bar in closed_bars:
-        if not isinstance(bar, OHLCVBar) or not bar.is_closed:
+        if not isinstance(bar, OHLCVBar) or bar.is_closed is not True:
             continue
         b_open, b_close = bucket_bounds(bar.time, "405m", root_symbol=root_symbol)
         if bar.time != b_open:
