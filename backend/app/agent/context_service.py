@@ -432,34 +432,36 @@ def _sanitize_gate_405m_at_cursor(
 ) -> dict[str, Any] | None:
     if not isinstance(raw_gate, Mapping):
         return None
-    if raw_gate.get("asset_class") not in {"FUT", "FX"}:
+    asset_class = raw_gate.get("asset_class")
+    if not isinstance(asset_class, str) or asset_class not in {"FUT", "FX"}:
         return None
     if not _is_non_empty_str(raw_gate.get("rule_profile")):
         return None
     level = raw_gate.get("level")
-    if level not in _VALID_GATE_LEVELS:
+    if not isinstance(level, str) or level not in _VALID_GATE_LEVELS:
         return None
     reason_code = raw_gate.get("reason_code")
-    if reason_code not in _VALID_GATE_REASON_CODES:
+    if not isinstance(reason_code, str) or reason_code not in _VALID_GATE_REASON_CODES:
         return None
     if not _is_non_empty_str(raw_gate.get("action_label")):
         return None
     allowed = raw_gate.get("allowed_directions")
     if not isinstance(allowed, (list, tuple)) or any(
-        d not in _VALID_GATE_DIRECTIONS for d in allowed
+        not isinstance(d, str) or d not in _VALID_GATE_DIRECTIONS for d in allowed
     ):
         return None
     for dir_field in ("blocked_direction", "affected_direction"):
         val = raw_gate.get(dir_field)
-        if val is not None and val not in _VALID_GATE_DIRECTIONS:
+        if val is not None and (not isinstance(val, str) or val not in _VALID_GATE_DIRECTIONS):
             return None
     tm_dir = raw_gate.get("tm_dir")
-    if tm_dir is not None and tm_dir not in {"bull", "bear"}:
+    if tm_dir is not None and (not isinstance(tm_dir, str) or tm_dir not in {"bull", "bear"}):
         return None
     tm_age = raw_gate.get("tm_age")
     if tm_age is not None and (not _is_strict_int(tm_age) or tm_age < 1):
         return None
-    if raw_gate.get("age_certainty") not in _VALID_GATE_AGE_CERTAINTIES:
+    age_certainty = raw_gate.get("age_certainty")
+    if not isinstance(age_certainty, str) or age_certainty not in _VALID_GATE_AGE_CERTAINTIES:
         return None
     cci = raw_gate.get("cci")
     if cci is not None and (
@@ -472,7 +474,7 @@ def _sanitize_gate_405m_at_cursor(
         return None
 
     source_status = raw_gate.get("source_status")
-    if source_status not in _VALID_MTF_TABLE_STATUSES:
+    if not isinstance(source_status, str) or source_status not in _VALID_MTF_TABLE_STATUSES:
         return None
     src_time = raw_gate.get("source_bar_time")
     src_close = raw_gate.get("source_bar_close_utc")

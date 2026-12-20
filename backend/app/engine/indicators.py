@@ -583,6 +583,13 @@ def normalize_canonical_405m_gate_input(
             continue
 
         ohlc = (float(bar.open), float(bar.high), float(bar.low), float(bar.close))
+        if not all(math.isfinite(v) and v > 0.0 for v in ohlc):
+            return Canonical405mGateNormalized(
+                canonical_status="corrupted",
+                valid_bars=(),
+                source_bar_time=None,
+                source_bar_close_utc=None,
+            )
         existing = by_open.get(b_open)
         if existing is not None:
             existing_ohlc = (
@@ -898,19 +905,32 @@ def compute_canonical_405m_gate_from_bars(
 
     state: TrendMagicState | None = None
     last_point: TrendMagicPoint | None = None
-    for bar in clean_suffix:
-        state, pt = step_trend_magic(
-            state,
-            bar,
-            cci_period=CANONICAL_405M_CCI_PERIOD,
-            atr_period=CANONICAL_405M_ATR_PERIOD,
-            atr_multiplier=CANONICAL_405M_ATR_MULT,
-            use_typical_price=True,
-            atr_smoothing="sma",
-            reset_on_flip=False,
+    try:
+        for bar in clean_suffix:
+            state, pt = step_trend_magic(
+                state,
+                bar,
+                cci_period=CANONICAL_405M_CCI_PERIOD,
+                atr_period=CANONICAL_405M_ATR_PERIOD,
+                atr_multiplier=CANONICAL_405M_ATR_MULT,
+                use_typical_price=True,
+                atr_smoothing="sma",
+                reset_on_flip=False,
+            )
+            if pt is not None:
+                last_point = pt
+    except ValueError:
+        return evaluate_trend_magic_405m_gate(
+            asset_class=asset_class,
+            cci_valid=False,
+            tm_dir=None,
+            tm_age=None,
+            age_certainty="unavailable",
+            cci=None,
+            source_status="corrupted",
+            source_bar_time=None,
+            source_bar_close_utc=None,
         )
-        if pt is not None:
-            last_point = pt
 
     if last_point is None or not math.isfinite(last_point.cci):
         return evaluate_trend_magic_405m_gate(

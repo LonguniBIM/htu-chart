@@ -6396,6 +6396,72 @@ def test_405m_gate_dr001_shared_cutoff_parity_stale_holiday_and_age_7_vs_8_diver
     )
     assert gate_weekend.source_status == "ok"
 
+    # P2-001: NaN close in 20th 405m bar fails closed to corrupted (null, null) without
+    # crashing compute_canonical_405m_gate_from_bars or compute_trend_magic_mtf_table
+    nan_bars = list(fri_bars_causal)
+    b_last = nan_bars[-1]
+    nan_bars[-1] = OHLCVBar(
+        b_last.time, b_last.open, b_last.high, b_last.low, float("nan"), b_last.volume, True
+    )
+    gate_nan = compute_canonical_405m_gate_from_bars(
+        nan_bars,
+        root_symbol="MES",
+        asset_class="FUT",
+        effective_as_of_utc=sun_10_00,
+    )
+    assert gate_nan.source_status == "corrupted"
+    assert gate_nan.level == "unavailable"
+    assert gate_nan.source_bar_time is None
+    assert gate_nan.source_bar_close_utc is None
+
+    nan_tbl = compute_trend_magic_mtf_table(
+        rule,
+        {
+            "405m": TrendMagicMtfTimeframeInput(
+                timeframe="405m",
+                closed_bars=nan_bars,
+                closed_corrupted=False,
+                root_symbol="MES",
+            )
+        },
+        contract_id="CON.F.US.MES.Z26",
+        as_of_time=sun_10_00,
+        root_symbol="MES",
+    )
+    assert len(nan_tbl["rows"]) == 1
+    assert nan_tbl["gate_405m"] is not None
+    assert nan_tbl["gate_405m"]["source_status"] == "corrupted"
+    assert nan_tbl["gate_405m"]["source_bar_time"] is None
+    assert nan_tbl["gate_405m"]["source_bar_close_utc"] is None
+    assert nan_tbl["gate_405m"]["level"] == "unavailable"
+
+    # P1-002: _sanitize_gate_405m_at_cursor rejects unhashable enum values (e.g. list)
+    # without raising TypeError while preserving the containing MTF table.
+    from app.agent.context_service import (
+        _sanitize_gate_405m_at_cursor,
+        _validate_and_copy_mtf_table,
+    )
+
+    assert (
+        _sanitize_gate_405m_at_cursor(
+            {"asset_class": []}, cursor=None, expected_cutoff_utc=None
+        )
+        is None
+    )
+    malformed_tbl = dict(nan_tbl)
+    malformed_tbl["gate_405m"] = {**nan_tbl["gate_405m"], "asset_class": []}
+    sanitized_tbl = _validate_and_copy_mtf_table(
+        malformed_tbl,
+        cursor=None,
+        expected_cutoff_utc=None,
+        expected_contract_id="CON.F.US.MES.Z26",
+        expected_live_mode=False,
+        expected_pane_timeframe=nan_tbl["pane_timeframe"],
+    )
+    assert sanitized_tbl is not None
+    assert len(sanitized_tbl["rows"]) == 1
+    assert sanitized_tbl["gate_405m"] is None
+
 
 
 
