@@ -1905,3 +1905,61 @@ def test_405m_gate_non_blocking_fallback_4096_and_test_tg(
     assert "🧪 <b>[TEST FORMAT]</b>" in test_tg_msg
     assert test_tg_msg.splitlines()[-1] == "🟢 OK (LONG Allowed · Age 4, CCI -64)"
 
+    # Telegram Gate preserves exact canonical source_status, source_bar_time, and
+    # source_bar_close_utc from compute_canonical_405m_gate_from_bars for warmup and ok bars
+    from app.engine.indicators import compute_canonical_405m_gate_from_bars
+
+    captured_gates: list[Any] = []
+    orig_eval = bt7h_sig_mod.evaluate_trend_magic_405m_gate
+
+    def _capturing_eval(**kw: Any) -> Any:
+        g = orig_eval(**kw)
+        captured_gates.append(g)
+        return g
+
+    for label, sub_bars in (("warmup", bars_405[:5]), ("ok", bars_405)):
+        snap_p = build_mtf_feature_snapshot(
+            bars_by_tf={"405m": sub_bars, "135m": bars_135},
+            zone=low_zone,
+            prev_135m=bars_135[-2],
+            curr_135m=bars_135[-1],
+            trigger_close_utc=trigger_close_utc,
+            tick_size=0.25,
+            root_symbol="MES",
+        )
+        for forbidden_flag in (
+            "gate_405m_derivation_failed",
+            "gate_405m_source_status",
+            "gate_405m_source_bar_time",
+            "gate_405m_source_bar_close_utc",
+        ):
+            assert forbidden_flag not in snap_p.quality_flags, label
+            assert forbidden_flag not in snap_p.quality_flags_json, label
+
+        expected_gate = compute_canonical_405m_gate_from_bars(
+            sub_bars,
+            root_symbol="MES",
+            asset_class="FUT",
+            effective_as_of_utc=trigger_close_utc,
+        )
+        assert snap_p.gate_405m_source_status == expected_gate.source_status, label
+        assert snap_p.gate_405m_source_bar_time == expected_gate.source_bar_time, label
+        assert snap_p.gate_405m_source_bar_close_utc == expected_gate.source_bar_close_utc, label
+
+        captured_gates.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(bt7h_sig_mod, "evaluate_trend_magic_405m_gate", _capturing_eval)
+            format_bt7h_telegram_message(
+                event_id=f"bt7h-evt-parity-{label}",
+                symbol="MES",
+                contract_id="CON.F.US.MES.Z26",
+                live_mode=True,
+                zone=low_zone,
+                case_type="CASE_1_SUPER_REVERSE",
+                curr_135m=bars_135[-1],
+                trigger_close_utc=trigger_close_utc,
+                snapshot=snap_p,
+            )
+        assert len(captured_gates) == 1, label
+        assert captured_gates[0] == expected_gate, label
+

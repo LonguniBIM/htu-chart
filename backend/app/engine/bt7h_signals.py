@@ -18,6 +18,7 @@ from app.engine.bt7h import BT7H_CALCULATION_VERSION, BT7HZone
 from app.engine.indicators import (
     TrendMagic405mAgeCertainty,
     TrendMagic405mGate,
+    TrendMagicMtfRowStatus,
     TrendMagicPoint,
     TrendMagicState,
     compute_canonical_405m_gate_from_bars,
@@ -125,6 +126,9 @@ class BT7HMtfSnapshot:
     quality_flags: dict[str, Any]
     quality_flags_json: str
     gate_405m_derivation_failed: bool = False
+    gate_405m_source_status: TrendMagicMtfRowStatus | None = None
+    gate_405m_source_bar_time: int | None = None
+    gate_405m_source_bar_close_utc: int | None = None
 
 
 def _validate_int_timestamp(value: int, field_name: str) -> int:
@@ -509,7 +513,15 @@ def _derive_optional_405m_gate_fields(
     trigger_close_utc: int,
     root_symbol: str | None,
     contract_id: str,
-) -> tuple[int | None, TrendMagic405mAgeCertainty, float | None, Literal["bull", "bear"] | None]:
+) -> tuple[
+    int | None,
+    TrendMagic405mAgeCertainty,
+    float | None,
+    Literal["bull", "bear"] | None,
+    TrendMagicMtfRowStatus,
+    int | None,
+    int | None,
+]:
     expected_405_close = latest_closed_bucket_end_utc(
         trigger_close_utc,
         "405m",
@@ -529,8 +541,24 @@ def _derive_optional_405m_gate_fields(
         and gate.cci is not None
         and gate.tm_dir in {"bull", "bear"}
     ):
-        return gate.tm_age, gate.age_certainty, gate.cci, gate.tm_dir
-    return None, "unavailable", None, None
+        return (
+            gate.tm_age,
+            gate.age_certainty,
+            gate.cci,
+            gate.tm_dir,
+            gate.source_status,
+            gate.source_bar_time,
+            gate.source_bar_close_utc,
+        )
+    return (
+        None,
+        "unavailable",
+        None,
+        None,
+        gate.source_status,
+        gate.source_bar_time,
+        gate.source_bar_close_utc,
+    )
 
 
 def build_mtf_feature_snapshot(
@@ -609,9 +637,20 @@ def build_mtf_feature_snapshot(
     )
 
     gate_405m_derivation_failed = False
+    gate_405m_source_status: TrendMagicMtfRowStatus | None = None
+    gate_405m_source_bar_time: int | None = None
+    gate_405m_source_bar_close_utc: int | None = None
     if "405m" in by_timeframe:
         try:
-            tm_age, age_certainty, gate_cci, gate_tm_dir = _derive_optional_405m_gate_fields(
+            (
+                tm_age,
+                age_certainty,
+                gate_cci,
+                gate_tm_dir,
+                gate_405m_source_status,
+                gate_405m_source_bar_time,
+                gate_405m_source_bar_close_utc,
+            ) = _derive_optional_405m_gate_fields(
                 bars_405m=normalized_bars.get("405m", ()),
                 trigger_close_utc=safe_trigger_close,
                 root_symbol=eff_root,
@@ -643,6 +682,9 @@ def build_mtf_feature_snapshot(
         quality_flags=quality_flags,
         quality_flags_json=quality_flags_json,
         gate_405m_derivation_failed=gate_405m_derivation_failed,
+        gate_405m_source_status=gate_405m_source_status,
+        gate_405m_source_bar_time=gate_405m_source_bar_time,
+        gate_405m_source_bar_close_utc=gate_405m_source_bar_close_utc,
     )
 
 
@@ -779,24 +821,34 @@ def _try_append_405m_gate_line(
             and eff_dir in {"bull", "bear"}
         )
 
+        if gate_405m_closed_corrupted:
+            eff_source_status: TrendMagicMtfRowStatus = "corrupted"
+            eff_bar_time: int | None = None
+            eff_bar_close: int | None = None
+            eff_cci_valid = False
+        elif snapshot.gate_405m_source_status is not None:
+            eff_source_status = snapshot.gate_405m_source_status
+            eff_bar_time = snapshot.gate_405m_source_bar_time
+            eff_bar_close = snapshot.gate_405m_source_bar_close_utc
+            eff_cci_valid = cci_valid and eff_source_status == "ok"
+        else:
+            eff_source_status = "ok" if cci_valid else "no_data"
+            eff_bar_time = None
+            eff_bar_close = (
+                snap_405.source_bar_close_utc if (cci_valid and snap_405 is not None) else None
+            )
+            eff_cci_valid = cci_valid
+
         gate = evaluate_trend_magic_405m_gate(
             asset_class=asset_class,
-            cci_valid=cci_valid,
-            tm_dir=eff_dir if cci_valid else None,
-            tm_age=eff_age if cci_valid else None,
-            age_certainty=eff_certainty if cci_valid else "unavailable",
-            cci=float(eff_cci) if (cci_valid and eff_cci is not None) else None,
-            source_status=(
-                "corrupted"
-                if gate_405m_closed_corrupted
-                else ("ok" if cci_valid else "no_data")
-            ),
-            source_bar_time=None,
-            source_bar_close_utc=(
-                None
-                if gate_405m_closed_corrupted or snap_405 is None
-                else snap_405.source_bar_close_utc
-            ),
+            cci_valid=eff_cci_valid,
+            tm_dir=eff_dir if eff_cci_valid else None,
+            tm_age=eff_age if eff_cci_valid else None,
+            age_certainty=eff_certainty if eff_cci_valid else "unavailable",
+            cci=float(eff_cci) if (eff_cci_valid and eff_cci is not None) else None,
+            source_status=eff_source_status,
+            source_bar_time=eff_bar_time,
+            source_bar_close_utc=eff_bar_close,
         )
         gate_line = _format_405m_gate_telegram_line(gate, signal_direction=signal_direction)
         safe_gate_line = html.escape(gate_line, quote=False)
