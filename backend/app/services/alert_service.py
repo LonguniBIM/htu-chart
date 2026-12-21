@@ -1173,10 +1173,14 @@ class AlertService:
         use_html = (
             fresh.strategy_id == BT7H_STRATEGY_ID or fresh.alert_kind == "TEST"
         ) and ("<pre>" in fresh.payload_text or "<b>" in fresh.payload_text)
-        result = await self._telegram.send_message(
-            fresh.payload_text,
-            parse_mode="HTML" if use_html else None,
-        )
+        self._sqlite.mark_outbox_in_flight(fresh.id)
+        try:
+            result = await self._telegram.send_message(
+                fresh.payload_text,
+                parse_mode="HTML" if use_html else None,
+            )
+        finally:
+            self._sqlite.clear_outbox_in_flight(fresh.id)
         done_now = self._clock()
 
         if result.ok:

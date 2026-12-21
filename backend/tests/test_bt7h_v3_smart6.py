@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from datetime import UTC, datetime
@@ -34,7 +35,10 @@ from app.engine.ohlcv import OHLCVBar
 from app.engine.session_calendar import NY_TZ, bucket_bounds, first_bucket_open_at_or_after
 from app.notify.telegram import TelegramClient
 from app.services.alert_service import AlertService
-from app.services.bt7h_dataset_service import compute_forward_excursions
+from app.services.bt7h_dataset_service import (
+    _evaluate_historical_scan_sync,
+    compute_forward_excursions,
+)
 from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import Bt7hHistoricalEventInput, SqliteStore
 from app.topstep.auth import TopstepAuthService
@@ -981,3 +985,257 @@ async def test_live_scanner_fx_case4_fakeout_and_dr_new_01_isolation(tmp_path: P
         await tg_http.aclose()
         await up_http.aclose()
         sqlite_store.close()
+
+
+async def test_triple_flip_6a_6b_6a_pending_reclass_keeps_pending_outbox(tmp_path: Path) -> None:
+    """P1-002 / PASS2-001: 6A -> 6B -> 6A while PENDING yields unique outbox keys."""
+    store = SqliteStore(tmp_path / "meta.db")
+    store.initialize()
+    try:
+        t1 = _et_ts(2026, 11, 10, 9, 0)
+        _, t1_close = bucket_bounds(t1, "135m", root_symbol="MES")
+        zone = _sample_zone("LOW", zone_id="z-triple-flip", activated_at_close_utc=t1)
+        bar_6a = OHLCVBar(t1, 5995.0, 5996.0, 5985.0, 5988.0, 100.0, is_closed=True)
+        bar_6b = OHLCVBar(t1, 5985.0, 5989.0, 5980.0, 5982.0, 140.0, is_closed=True)
+        evt_id = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=zone.contract_id,
+            calculation_version="bt7h_v3",
+            zone_id=zone.zone_id,
+            bar_135m_time_utc=t1,
+        )
+
+        r1 = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone.contract_id,
+            zone=zone,
+            case_type="CASE_6A_CLOSE_BREAK_INSIDE",
+            curr_135m=bar_6a,
+            bar_135m_close_utc=t1_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="LONG",
+            payload_text="flip 1: 6A LONG",
+            created_at_utc=t1_close + 1,
+            expires_at_utc=t1_close + 3600,
+        )
+        r2 = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone.contract_id,
+            zone=zone,
+            case_type="CASE_6B_CLOSE_BREAK_OUTSIDE",
+            curr_135m=bar_6b,
+            bar_135m_close_utc=t1_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="SHORT",
+            payload_text="flip 2: 6B SHORT",
+            created_at_utc=t1_close + 2,
+            expires_at_utc=t1_close + 3600,
+        )
+        r3 = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone.contract_id,
+            zone=zone,
+            case_type="CASE_6A_CLOSE_BREAK_INSIDE",
+            curr_135m=bar_6a,
+            bar_135m_close_utc=t1_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="LONG",
+            payload_text="flip 3: 6A LONG",
+            created_at_utc=t1_close + 3,
+            expires_at_utc=t1_close + 3600,
+        )
+        assert r1.outbox_result is not None and r1.outbox_result.inserted is True
+        assert r2.outbox_result is not None and r2.outbox_result.inserted is True
+        assert r3.outbox_result is not None and r3.outbox_result.inserted is True
+        id1 = r1.outbox_result.record.id
+        id2 = r2.outbox_result.record.id
+        id3 = r3.outbox_result.record.id
+        assert len({id1, id2, id3}) == 3
+
+        o1 = await store.get_outbox_alert(id1)
+        o2 = await store.get_outbox_alert(id2)
+        o3 = await store.get_outbox_alert(id3)
+        assert o1 is not None and o1.status == "EXPIRED"
+        assert o2 is not None and o2.status == "EXPIRED"
+        assert o3 is not None and o3.status == "PENDING"
+        assert o3.direction == "LONG"
+        assert r3.claim.outbox_id == id3
+        assert r3.event.outbox_id == id3
+    finally:
+        store.close()
+
+
+async def test_inflight_dispatch_prevents_reclass_expiry_and_double_send(tmp_path: Path) -> None:
+    """P1-001: Live reclass during in-flight Telegram send never expires or double-sends."""
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        app_password_hash=_TEST_PASSWORD_HASH,
+        telegram_bot_token="123456:tg-inflight",
+        telegram_chat_id="-1001234567",
+    )
+    store = SqliteStore(tmp_path / "meta.db")
+    store.initialize()
+    entered_send = asyncio.Event()
+    release_send = asyncio.Event()
+    sent_payloads: list[str] = []
+
+    async def _tg_handler(request: httpx.Request) -> httpx.Response:
+        sent_payloads.append(json.loads(request.content.decode("utf-8"))["text"])
+        entered_send.set()
+        await release_send.wait()
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": len(sent_payloads)}})
+
+    up_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"success": True}))
+    )
+    tg_http = httpx.AsyncClient(transport=httpx.MockTransport(_tg_handler))
+    try:
+        t1 = _et_ts(2026, 11, 10, 9, 0)
+        _, t1_close = bucket_bounds(t1, "135m", root_symbol="MES")
+        zone = _sample_zone("LOW", zone_id="z-inflight", activated_at_close_utc=t1)
+        bar_6a = OHLCVBar(t1, 5995.0, 5996.0, 5985.0, 5988.0, 100.0, is_closed=True)
+        bar_6b = OHLCVBar(t1, 5985.0, 5989.0, 5980.0, 5982.0, 150.0, is_closed=True)
+        evt_id = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=zone.contract_id,
+            calculation_version="bt7h_v3",
+            zone_id=zone.zone_id,
+            bar_135m_time_utc=t1,
+        )
+        initial = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone.contract_id,
+            zone=zone,
+            case_type="CASE_6A_CLOSE_BREAK_INSIDE",
+            curr_135m=bar_6a,
+            bar_135m_close_utc=t1_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="LONG",
+            payload_text="6A inflight alert",
+            created_at_utc=t1_close + 1,
+            expires_at_utc=t1_close + 3600,
+        )
+        assert initial.outbox_result is not None
+        first_outbox_id = initial.outbox_result.record.id
+
+        alert_svc = AlertService(
+            settings,
+            AlertEngine(scanner_enabled=True),
+            store,
+            TelegramClient(settings, tg_http),
+            TopstepAuthService(settings, up_http),
+            clock=lambda: t1_close + 10,
+        )
+        dispatch_task = asyncio.create_task(alert_svc.process_once())
+        await asyncio.wait_for(entered_send.wait(), timeout=2.0)
+
+        # While first_outbox_id is actively in flight, reclassify 6A -> 6B.
+        reclass = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone.contract_id,
+            zone=zone,
+            case_type="CASE_6B_CLOSE_BREAK_OUTSIDE",
+            curr_135m=bar_6b,
+            bar_135m_close_utc=t1_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="SHORT",
+            payload_text="6B must not double send",
+            created_at_utc=t1_close + 11,
+            expires_at_utc=t1_close + 3600,
+        )
+        assert reclass.outbox_result is not None
+        assert reclass.outbox_result.inserted is False
+        assert reclass.outbox_result.record.id == first_outbox_id
+        assert reclass.claim.outbox_id == first_outbox_id
+
+        release_send.set()
+        stats = await dispatch_task
+        assert stats.delivered == 1
+        assert len(sent_payloads) == 1
+        assert len(await store.list_outbox_alerts()) == 1
+        delivered = await store.get_outbox_alert(first_outbox_id)
+        assert delivered is not None and delivered.status == "DELIVERED"
+    finally:
+        release_send.set()
+        await tg_http.aclose()
+        await up_http.aclose()
+        store.close()
+
+
+def test_historical_scan_sync_case_6b_outside_cont_asymmetric_mfe_mae() -> None:
+    """P1-004: _evaluate_historical_scan_sync scores CASE_6B_CLOSE_BREAK_OUTSIDE as CONT."""
+    cid = "CON.F.US.MES.Z26"
+    t0 = _et_ts(2026, 11, 9, 18, 0)
+    b0_open = first_bucket_open_at_or_after(t0, "405m")
+    _, b1_open = bucket_bounds(b0_open, "405m", root_symbol="MES")
+    _, b2_open = bucket_bounds(b1_open, "405m", root_symbol="MES")
+    _, b2_end = bucket_bounds(b2_open, "405m", root_symbol="MES")
+
+    # Bar 0 (red) + Bar 1 (green) -> LOW zone [5995, 6015], mid=6005.
+    # Bar 2 invalidates LOW at b2_end (close 5985 < 6005).
+    bars_405 = [
+        OHLCVBar(b0_open, 6010.0, 6012.0, 5998.0, 6000.0, 100.0, is_closed=True),
+        OHLCVBar(b1_open, 5995.0, 6016.0, 5994.0, 6015.0, 100.0, is_closed=True),
+        OHLCVBar(b2_open, 6010.0, 6011.0, 5984.0, 5985.0, 100.0, is_closed=True),
+    ]
+    t_prev_6b = b2_open + 8_100  # slot #2 of bar 2 (close 5998 < mid 6005)
+    t_curr_6b = b2_open + 2 * 8_100  # slot #3 of bar 2 (CLOSE_BREAK, high 5994 < bot 5995)
+    t_next = b2_end  # forward +1 bar: asymmetric around entry close 5990.0
+
+    bars_135 = [
+        OHLCVBar(b0_open, 6006.0, 6008.0, 6004.0, 6007.0, 50.0, is_closed=True),
+        OHLCVBar(t_prev_6b, 6002.0, 6003.0, 5996.0, 5998.0, 60.0, is_closed=True),
+        OHLCVBar(t_curr_6b, 5992.0, 5994.0, 5988.0, 5990.0, 90.0, is_closed=True),
+        # Forward +1 bar: low=5980 (SHORT MFE=40 ticks), high=5995 (SHORT MAE=20 ticks).
+        OHLCVBar(t_next, 5990.0, 5995.0, 5980.0, 5982.0, 80.0, is_closed=True),
+    ]
+
+    evaluated, _ = _evaluate_historical_scan_sync(
+        contract_id=cid,
+        root_symbol="MES",
+        live_mode=False,
+        start_ts=t_curr_6b,
+        end_ts=t_curr_6b + 1,
+        bars_by_tf={"405m": bars_405, "135m": bars_135, "45m": (), "15m": ()},
+        defective_405_ranges=(),
+        defective_135_all_ranges=(),
+        extra_flags={},
+        tick_size=0.25,
+        updated_at_utc=b2_end + 10,
+        prefix_truncated=False,
+    )
+    assert len(evaluated) == 1
+    ev = evaluated[0]
+    assert ev.case_type == "CASE_6B_CLOSE_BREAK_OUTSIDE"
+    flags = json.loads(ev.snapshot.quality_flags_json)
+    assert flags["signal_direction"] == "SHORT"
+    assert flags["break_invalidation_timing"] == "same_405m_close"
+    assert ev.mfe_1bar_ticks == pytest.approx(40.0)
+    assert ev.mae_1bar_ticks == pytest.approx(20.0)

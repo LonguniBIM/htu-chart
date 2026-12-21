@@ -5361,19 +5361,19 @@ async def test_sqlite_bt7h_historical_to_live_reclassification_resets_or_preserv
             created_at_utc=curr_close + 25,
             expires_at_utc=curr_close + 115,
         )
-        # P1-01: any live case_type change refreshes features and clears stale MFE/MAE.
+        # P1-003: same direction and identical bar_close preserves historical excursions.
         assert live_same.event.case_type == "CASE_2_STRONG_REVERSE"
         assert live_same.event.observed_live is True
-        assert live_same.event.observed_historical is False
-        assert live_same.event.mfe_1bar_ticks is None
-        assert live_same.event.mae_1bar_ticks is None
-        assert live_same.event.horizon_1bar_complete is None
-        assert live_same.event.mfe_3bar_ticks is None
-        assert live_same.event.mae_3bar_ticks is None
-        assert live_same.event.horizon_3bar_complete is None
-        assert live_same.event.mfe_6bar_ticks is None
-        assert live_same.event.mae_6bar_ticks is None
-        assert live_same.event.horizon_6bar_complete is None
+        assert live_same.event.observed_historical is True
+        assert live_same.event.mfe_1bar_ticks == pytest.approx(4.0)
+        assert live_same.event.mae_1bar_ticks == pytest.approx(20.0)
+        assert live_same.event.horizon_1bar_complete is True
+        assert live_same.event.mfe_3bar_ticks == pytest.approx(8.0)
+        assert live_same.event.mae_3bar_ticks == pytest.approx(24.0)
+        assert live_same.event.horizon_3bar_complete is True
+        assert live_same.event.mfe_6bar_ticks == pytest.approx(12.0)
+        assert live_same.event.mae_6bar_ticks == pytest.approx(28.0)
+        assert live_same.event.horizon_6bar_complete is True
     finally:
         store.close()
 
