@@ -168,7 +168,7 @@ def _validate_tick_size(tick_size: float) -> float:
 def _format_price(value: float | None) -> str:
     if value is None or not math.isfinite(value):
         return "N/A"
-    return f"{value:.4f}".rstrip("0").rstrip(".")
+    return f"{value:.5f}".rstrip("0").rstrip(".")
 
 
 def format_ny_timestamp(utc_sec: int) -> str:

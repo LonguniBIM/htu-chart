@@ -14,7 +14,7 @@ from typing import Any
 import httpx
 
 from app.config import Settings
-from app.engine.instruments import ROOT_SYMBOL_ALIASES
+from app.engine.instruments import ROOT_SYMBOL_ALIASES, infer_root_symbol
 from app.engine.ohlcv import (
     DEFAULT_MAX_FUTURE_SKEW_SEC,
     DEFAULT_MIN_BAR_TIMESTAMP,
@@ -93,6 +93,12 @@ def resolve_contract(root_symbol: str, contracts: list[dict[str, Any]]) -> dict[
     for contract in contracts:
         sym_id = str(contract.get("symbolId") or "").strip().upper()
         contract_id = str(contract.get("id") or "").strip().upper()
+        sym_root = infer_root_symbol(sym_id)
+        id_root = infer_root_symbol(contract_id)
+        if (sym_root is not None and sym_root != canonical_root) or (
+            id_root is not None and id_root != canonical_root
+        ):
+            continue
         if any(sym_id.endswith(suffix) or segment in contract_id for suffix, segment in patterns):
             exact_matches.append(contract)
 

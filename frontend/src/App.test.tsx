@@ -5328,6 +5328,49 @@ describe("App Replay & Backtest Integration (Phase 5 Part 2)", () => {
      * (MES, MNQ, MYM, MGC, 6E, 6B, 6A) while keeping layout-4-future default unchanged.
      * Defect caught: App.tsx defaulting contract fetches to only the original 4 FUT symbols.
      */
+    const defaultFourPane: LayoutRecord = {
+      ...SAMPLE_LAYOUT,
+      id: "layout-4-future",
+      name: "4 Future",
+      template_id: "4-grid-2x2",
+      panes: [
+        { pane_id: "pane-1", root_symbol: "MES", timeframe: "135m", live_mode: false, playback_mode: "live" },
+        { pane_id: "pane-2", root_symbol: "MNQ", timeframe: "135m", live_mode: false, playback_mode: "live" },
+        { pane_id: "pane-3", root_symbol: "MYM", timeframe: "135m", live_mode: false, playback_mode: "live" },
+        { pane_id: "pane-4", root_symbol: "MGC", timeframe: "135m", live_mode: false, playback_mode: "live" },
+      ],
+      is_default: true,
+    };
+    fetchSessionMock.mockResolvedValue({ authenticated: true, csrf_token: "csrf-7sym" });
+    fetchStatusMock.mockResolvedValue({
+      connected: true,
+      live: false,
+      boot_id: "boot-7sym",
+      status_seq: 1,
+      hub_connected: true,
+      global_recovery_active: false,
+      feed_state: "LIVE",
+      contracts: {},
+      scanner: {
+        enabled: true,
+        symbols: ["MES", "MNQ", "MYM", "MGC", "6E", "6B", "6A"],
+        contracts: {},
+      },
+    } as unknown as StatusResponse);
+    listLayoutsMock.mockResolvedValue([defaultFourPane]);
+    fetchContractsMock.mockResolvedValue({
+      live: false,
+      contracts: {
+        MES: { selected: { id: "CON.F.US.MES.Z26", name: "MES" }, error_type: null, error: null },
+        MNQ: { selected: { id: "CON.F.US.MNQ.Z26", name: "MNQ" }, error_type: null, error: null },
+        MYM: { selected: { id: "CON.F.US.MYM.Z26", name: "MYM" }, error_type: null, error: null },
+        MGC: { selected: { id: "CON.F.US.MGC.Z26", name: "MGC" }, error_type: null, error: null },
+        "6E": { selected: { id: "CON.F.US.EU6.H26", name: "6E" }, error_type: null, error: null },
+        "6B": { selected: { id: "CON.F.US.BP6.M26", name: "6B" }, error_type: null, error: null },
+        "6A": { selected: { id: "CON.F.US.DA6.U26", name: "6A" }, error_type: null, error: null },
+      },
+    } as unknown as ContractsResponse);
+
     render(<App />);
     await act(async () => {
       await flushMicrotasks();
@@ -5337,8 +5380,9 @@ describe("App Replay & Backtest Integration (Phase 5 Part 2)", () => {
       false,
       expect.any(AbortSignal),
     );
-    expect(useLayoutStore.getState().activeLayout?.panes.map((p) => p.root_symbol)).toContain(
-      "MES",
-    );
+    const activeLayout = useLayoutStore.getState().activeLayout;
+    expect(activeLayout?.id).toBe("layout-4-future");
+    expect(activeLayout?.template_id).toBe("4-grid-2x2");
+    expect(activeLayout?.panes.map((p) => p.root_symbol)).toEqual(["MES", "MNQ", "MYM", "MGC"]);
   });
 });

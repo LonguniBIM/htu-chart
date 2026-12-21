@@ -403,3 +403,104 @@ async def test_live_feed_default_scanner_subscribes_all_7_symbols_and_fx_gate(
     )
     assert "🟢 OK (Aligned TM405)" in aligned_msg
     assert "🔴 COUNTER-TM405 — Avoid" in counter_msg
+
+
+def test_bt7h_telegram_format_preserves_5_decimal_fx_tick_prices() -> None:
+    """Contract: Telegram price formatting keeps 5th-decimal FX ticks distinct (6E/6A 0.00005).
+
+    Defect caught: .4f rounding collapsing 1.10010 and 1.10015 into identical '1.1001' text.
+    """
+    zone = BT7HZone(
+        zone_id="z-fx-precision",
+        kind="LOW",
+        provider="topstepx",
+        live_mode=True,
+        contract_id="CON.F.US.EU6.H26",
+        calculation_version=BT7H_CALCULATION_VERSION,
+        bar1_time_utc=_et_ts(2026, 11, 9, 18, 0),
+        bar2_time_utc=_et_ts(2026, 11, 10, 0, 45),
+        activated_at_close_utc=_et_ts(2026, 11, 10, 7, 30),
+        invalidated_at_close_utc=None,
+        closed_by_bar_time_utc=None,
+        bot=1.10005,
+        mid=1.10010,
+        top=1.10015,
+        status="ACTIVE",
+    )
+    bar_even = OHLCVBar(
+        time=_et_ts(2026, 11, 10, 12, 0),
+        open=1.10005,
+        high=1.10020,
+        low=1.10000,
+        close=1.10010,
+        volume=100.0,
+        is_closed=True,
+    )
+    bar_half_pip = OHLCVBar(
+        time=_et_ts(2026, 11, 10, 12, 0),
+        open=1.10005,
+        high=1.10020,
+        low=1.10000,
+        close=1.10015,
+        volume=100.0,
+        is_closed=True,
+    )
+    trigger_close = _et_ts(2026, 11, 10, 14, 15)
+    msg_even = format_bt7h_telegram_message(
+        event_id="evt-fx-p0",
+        symbol="6E",
+        contract_id="CON.F.US.EU6.H26",
+        live_mode=True,
+        zone=zone,
+        case_type="CASE_1_SUPER_REVERSE",
+        curr_135m=bar_even,
+        trigger_close_utc=trigger_close,
+        snapshot=_fx_snapshot("BULL"),
+    )
+    msg_half = format_bt7h_telegram_message(
+        event_id="evt-fx-p5",
+        symbol="6E",
+        contract_id="CON.F.US.EU6.H26",
+        live_mode=True,
+        zone=zone,
+        case_type="CASE_1_SUPER_REVERSE",
+        curr_135m=bar_half_pip,
+        trigger_close_utc=trigger_close,
+        snapshot=_fx_snapshot("BULL"),
+    )
+    assert "135m Close: 1.1001)" in msg_even
+    assert "135m Close: 1.10015)" in msg_half
+    assert "1.10005" in msg_even
+    assert "1.10015" in msg_even
+
+
+def test_resolve_contract_rejects_contradictory_symbol_and_id() -> None:
+    """Contract: resolve_contract rejects records whose id and symbolId name different roots.
+
+    Defect caught: OR-matching resolving CON.F.US.BP6.H26 when symbolId is F.US.EU6.
+    """
+    contradictory_fx = [
+        {"id": "CON.F.US.BP6.H26", "symbolId": "F.US.EU6", "activeContract": True},
+    ]
+    with pytest.raises(ContractNotFoundError):
+        resolve_contract("6E", contradictory_fx)
+    with pytest.raises(ContractNotFoundError):
+        resolve_contract("6B", contradictory_fx)
+
+    contradictory_cross = [
+        {"id": "CON.F.US.EU6.H26", "symbolId": "F.US.MES", "activeContract": True},
+    ]
+    with pytest.raises(ContractNotFoundError):
+        resolve_contract("6E", contradictory_cross)
+    with pytest.raises(ContractNotFoundError):
+        resolve_contract("MES", contradictory_cross)
+
+    id_only_fx = [
+        {"id": "CON.F.US.EU6.H26", "symbolId": "CME.LEGACY", "activeContract": True},
+    ]
+    assert resolve_contract("6E", id_only_fx)["id"] == "CON.F.US.EU6.H26"
+
+    symbol_id_only_fx = [
+        {"id": "CUSTOM-FX-1", "symbolId": "F.US.EU6", "activeContract": True},
+    ]
+    assert resolve_contract("6E", symbol_id_only_fx)["id"] == "CUSTOM-FX-1"
