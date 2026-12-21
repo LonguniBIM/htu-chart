@@ -1,7 +1,7 @@
 # Feature Specification: BT_7H Indicator, Live Custom Timeframes, 135m Revert Alerts & MTF Telemetry Dataset (Milestone 1)
 
-> **Status:** Draft for Review (`Milestone 1`)
-> **Scope:** Read-only market analysis, multi-timeframe chart visualization, background Telegram alerting, and structured research dataset collection for `MES`, `MNQ`, `MYM`, `MGC`.
+> **Status:** `bt7h_v3` Smart-6 / Unified 1-Claim + 7-Symbol FX Onboarding (`Milestone 1`)
+> **Scope:** Read-only market analysis, multi-timeframe chart visualization, background Telegram alerting, and structured research dataset collection for FUT (`MES`, `MNQ`, `MYM`, `MGC`) and FX (`6E`/`EU6`, `6B`/`BP6`, `6A`/`DA6`).
 > **Deferred Scope (`Milestone 2`):** Entry execution rules, dynamic contract sizing (`< 1%` account equity per trade), `16:50–18:00 EST` rollover flattening policy, and automated backtest strategy engine.
 
 ---
@@ -110,7 +110,7 @@ Let `opened_below_mid = (curr.open < mid) or (curr.open == mid and prev.close <=
 ### 3.3 Background `135m` Detection & Telegram Alerting
 - **FR-3.1:** When a live `"135m"` bar closes (`is_closed = True`, `tag is None`, and `is_recovered_historical is False`), the backend `AlertService` shall evaluate `CASE_1` through `CASE_4` against active `405m` `BT_7H` zones and `CASE_5_POST_BREAK` / `CASE_6_CLOSE_BREAK` against freshly invalidated `405m` `BT_7H` zones independently of whether any browser tab or specific chart timeframe is open.
 - **FR-3.2:** When the **first** `REVERSE` (`Case 1–4`) or **first** `BREAK` (`Case 5–6`) event occurs for a given `BT_7H` zone (`is_first_in_zone = True` within that `claim_group`), the system shall enqueue at most one Telegram notification per `(zone_id, claim_group)` (`1 REVERSE + 1 BREAK` max per zone) via the durable SQLite outbox. Subsequent events in the same `claim_group` on the same zone shall log to `bt7h_signal_events` without sending additional Telegram notifications.
-- **FR-3.3:** The Telegram alert payload shall contain: symbol/contract, zone type (`BT_7H_LOW` or `BT_7H_HIGH`), zone bounds & `mid` (`50%`), `Case 1–4` classification, trigger timestamp (`America/New_York` and `Asia/Ho_Chi_Minh`), a concise **4-timeframe `Trend Magic (20, 5, 1.0)` status summary** covering `15m`, `45m`, `135m`, and `405m`, and non-blocking advisory **`405m Gate`** enrichment (`format_bt7h_telegram_message` with transient `gate_405m_closed_corrupted` scoping and `4096`-char fallback to the legacy message, plus active sample coverage in `Test TG`).
+- **FR-3.3:** The Telegram alert payload shall contain: symbol/contract (resolving `EU6 -> 6E`, `BP6 -> 6B`, `DA6 -> 6A` canonically), zone type (`BT_7H_LOW` or `BT_7H_HIGH`), zone bounds & `mid` (`50%`), `Case 1–4` classification (`CASE_4_WEAK_REVERSE` suppressed on FX `asset_class="FX"`), trigger timestamp (`America/New_York` and `Asia/Ho_Chi_Minh`), a concise **4-timeframe `Trend Magic (20, 5, 1.0)` status summary** covering `15m`, `45m`, `135m`, and `405m`, and non-blocking advisory **`405m Gate`** enrichment (`format_bt7h_telegram_message` emitting FUT spike/late/OK lines or FX `🟢 OK (Aligned TM405)` / `🔴 COUNTER-TM405 — Avoid`, with transient `gate_405m_closed_corrupted` scoping and `4096`-char fallback to the legacy message, plus active sample coverage in `Test TG`).
 
 ### 3.4 MTF Telemetry Dataset, Historical Scan & Export
 - **FR-4.1:** Whenever a `Case 1–4` event is detected on a closed `135m` bar (both live and during historical scans), the system shall persist one record in SQLite (`bt7h_signal_events`, at most 1 event per `(symbol, contract_id, zone_id, bar_135m_time_utc)`).

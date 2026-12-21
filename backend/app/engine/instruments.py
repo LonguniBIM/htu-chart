@@ -24,6 +24,15 @@ class InstrumentSpec:
     asset_class: AssetClass = "FUT"
 
 
+ALL_ROOT_SYMBOLS: tuple[str, ...] = ("MES", "MNQ", "MYM", "MGC", "6E", "6B", "6A")
+
+# TopstepX exposes FX futures under legacy contract codes (e.g. CON.F.US.EU6.H26).
+ROOT_SYMBOL_ALIASES: dict[str, str] = {
+    "EU6": "6E",
+    "BP6": "6B",
+    "DA6": "6A",
+}
+
 INSTRUMENTS: dict[str, InstrumentSpec] = {
     "MES": InstrumentSpec(
         root_symbol="MES",
@@ -53,25 +62,57 @@ INSTRUMENTS: dict[str, InstrumentSpec] = {
         tick_size=0.10,
         tick_value=1.00,
     ),
+    "6E": InstrumentSpec(
+        root_symbol="6E",
+        name="Euro FX",
+        exchange="CME",
+        tick_size=0.00005,
+        tick_value=6.25,
+        asset_class="FX",
+    ),
+    "6B": InstrumentSpec(
+        root_symbol="6B",
+        name="British Pound",
+        exchange="CME",
+        tick_size=0.0001,
+        tick_value=6.25,
+        asset_class="FX",
+    ),
+    "6A": InstrumentSpec(
+        root_symbol="6A",
+        name="Australian Dollar",
+        exchange="CME",
+        tick_size=0.00005,
+        tick_value=5.00,
+        asset_class="FX",
+    ),
 }
 
 
-def get_instrument_spec(root_symbol: str) -> InstrumentSpec:
-    """Return immutable CME specification for a supported root symbol."""
+def _canonical_root_symbol(root_symbol: str) -> str:
     normalized = root_symbol.strip().upper()
+    return ROOT_SYMBOL_ALIASES.get(normalized, normalized)
+
+
+def get_instrument_spec(root_symbol: str) -> InstrumentSpec:
+    """Return immutable CME specification for a supported root symbol or TopstepX FX alias."""
+    normalized = _canonical_root_symbol(root_symbol)
     if normalized not in INSTRUMENTS:
         raise ValueError(f"Unsupported root symbol: {root_symbol!r}")
     return INSTRUMENTS[normalized]
 
 
 def infer_root_symbol(contract_id: str) -> str | None:
-    """Infer supported CME root symbol from a TopstepX contract ID segment."""
+    """Infer canonical CME root symbol from a TopstepX contract ID segment or FX alias."""
     upper_id = contract_id.strip().upper()
     if not upper_id:
         return None
     for root in INSTRUMENTS:
         if f".{root}." in upper_id or upper_id.endswith(f".{root}"):
             return root
+    for alias, canonical in ROOT_SYMBOL_ALIASES.items():
+        if f".{alias}." in upper_id or upper_id.endswith(f".{alias}"):
+            return canonical
     return None
 
 
@@ -81,7 +122,7 @@ def infer_asset_class(
 ) -> AssetClass:
     """Resolve instrument asset_class ('FUT' or 'FX'), defaulting unknown roots to 'FUT'."""
     if root_symbol is not None and root_symbol.strip():
-        norm_root = root_symbol.strip().upper()
+        norm_root = _canonical_root_symbol(root_symbol)
         spec = INSTRUMENTS.get(norm_root)
         if spec is not None:
             return spec.asset_class

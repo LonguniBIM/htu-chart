@@ -14,8 +14,9 @@ import {
   sendTestTelegramAlert,
   setScannerEnabled,
 } from "./api/client";
-import type {
-  AgentContextPaneUpdateInput,
+import {
+  ROOT_SYMBOLS,
+  type AgentContextPaneUpdateInput,
   AgentContextUpdateRequest,
   ContractResolutionEntry,
   LayoutRecord,
@@ -45,7 +46,7 @@ import { useLayoutStore } from "./store/layoutStore";
 
 type AuthStage = "checking" | "unauthenticated" | "authenticated";
 
-const DEFAULT_CONTRACT_SYMBOLS: readonly RootSymbol[] = ["MES", "MNQ", "MYM", "MGC"];
+const DEFAULT_CONTRACT_SYMBOLS: readonly RootSymbol[] = ROOT_SYMBOLS;
 const CONTRACT_RETRY_DELAYS_MS = [2000, 4000, 8000, 15000] as const;
 const MAX_AUTO_CONTRACT_RETRIES = 12;
 

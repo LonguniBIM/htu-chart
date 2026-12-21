@@ -1,5 +1,6 @@
-import type {
-  AgentApplyIndicatorRequest,
+import {
+  ROOT_SYMBOLS,
+  type AgentApplyIndicatorRequest,
   AgentApplyIndicatorResponse,
   AgentCaptureUploadRequest,
   AgentCaptureUploadResponse,
@@ -257,7 +258,7 @@ export async function sendTestTelegramAlert(
 }
 
 export async function fetchContracts(
-  symbols: readonly RootSymbol[] = ["MES", "MNQ", "MYM", "MGC"],
+  symbols: readonly RootSymbol[] = ROOT_SYMBOLS,
   live?: boolean,
   signal?: AbortSignal,
 ): Promise<ContractsResponse> {

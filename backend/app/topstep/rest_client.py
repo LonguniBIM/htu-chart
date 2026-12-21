@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from app.config import Settings
+from app.engine.instruments import ROOT_SYMBOL_ALIASES
 from app.engine.ohlcv import (
     DEFAULT_MAX_FUTURE_SKEW_SEC,
     DEFAULT_MIN_BAR_TIMESTAMP,
@@ -60,36 +61,50 @@ def _iso_utc(ts: int) -> str:
     return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_CANONICAL_TO_ALIASES: dict[str, tuple[str, ...]] = {}
+for _alias, _canonical in ROOT_SYMBOL_ALIASES.items():
+    _CANONICAL_TO_ALIASES[_canonical] = (*_CANONICAL_TO_ALIASES.get(_canonical, ()), _alias)
+
+
+def _match_codes_for_symbol(root_symbol: str) -> tuple[str, str, tuple[str, ...]]:
+    """Return (raw_root, canonical_root, match_codes) for strict contract resolution."""
+    raw_root = root_symbol.strip().upper()
+    canonical_root = ROOT_SYMBOL_ALIASES.get(raw_root, raw_root)
+    aliases = _CANONICAL_TO_ALIASES.get(canonical_root, ())
+    codes = tuple(dict.fromkeys((canonical_root, *aliases)))
+    return raw_root, canonical_root, codes
+
+
 def resolve_contract(root_symbol: str, contracts: list[dict[str, Any]]) -> dict[str, Any]:
     """Resolve a root futures symbol strictly on verified contract metadata (F02).
 
-    Never falls back to unrelated contracts. Matches only when:
-    - ``symbolId`` ends with ``.{ROOT}`` (case-insensitive), OR
-    - ``id`` contains ``.{ROOT}.`` with explicit segment boundaries.
+    Never falls back to unrelated contracts. Matches canonical root or its TopstepX FX
+    alias only when:
+    - ``symbolId`` ends with ``.{CODE}`` (case-insensitive), OR
+    - ``id`` contains ``.{CODE}.`` with explicit segment boundaries.
     """
-    root = root_symbol.strip().upper()
-    if not root or "." in root:
+    raw_root, canonical_root, match_codes = _match_codes_for_symbol(root_symbol)
+    if not raw_root or "." in raw_root:
         raise ContractNotFoundError(f"Invalid root symbol: {root_symbol!r}")
 
-    symbol_suffix = f".{root}"
-    id_segment = f".{root}."
+    patterns = tuple((f".{code}", f".{code}.") for code in match_codes)
 
     exact_matches: list[dict[str, Any]] = []
     for contract in contracts:
         sym_id = str(contract.get("symbolId") or "").strip().upper()
         contract_id = str(contract.get("id") or "").strip().upper()
-        if sym_id.endswith(symbol_suffix) or id_segment in contract_id:
+        if any(sym_id.endswith(suffix) or segment in contract_id for suffix, segment in patterns):
             exact_matches.append(contract)
 
     if not exact_matches:
-        raise ContractNotFoundError(f"No exact contract found for root symbol '{root}'")
+        raise ContractNotFoundError(f"No exact contract found for root symbol '{canonical_root}'")
 
     active_matches = [c for c in exact_matches if c.get("activeContract") is True]
     if len(active_matches) == 1:
         return active_matches[0]
     if len(active_matches) > 1:
         raise AmbiguousContractError(
-            f"Multiple active contracts matched '{root}': "
+            f"Multiple active contracts matched '{canonical_root}': "
             f"{[c.get('id') for c in active_matches]}"
         )
 
@@ -97,7 +112,7 @@ def resolve_contract(root_symbol: str, contracts: list[dict[str, Any]]) -> dict[
         return exact_matches[0]
 
     raise AmbiguousContractError(
-        f"Multiple inactive contracts matched '{root}' with none marked active: "
+        f"Multiple inactive contracts matched '{canonical_root}' with none marked active: "
         f"{[c.get('id') for c in exact_matches]}"
     )
 
@@ -144,9 +159,22 @@ class TopstepRestClient:
         root_symbol: str,
         live: bool | None = None,
     ) -> dict[str, Any]:
-        """Search and strictly resolve a single root futures symbol."""
-        contracts = await self.search_contracts(root_symbol, live=live)
-        return resolve_contract(root_symbol, contracts)
+        """Search and strictly resolve a root symbol with TopstepX FX alias fallback."""
+        raw_root, canonical_root, match_codes = _match_codes_for_symbol(root_symbol)
+        if not raw_root or "." in raw_root:
+            raise ContractNotFoundError(f"Invalid root symbol: {root_symbol!r}")
+
+        search_order = tuple(dict.fromkeys((raw_root, canonical_root, *match_codes)))
+        last_not_found: ContractNotFoundError | None = None
+        for search_code in search_order:
+            contracts = await self.search_contracts(search_code, live=live)
+            try:
+                return resolve_contract(canonical_root, contracts)
+            except ContractNotFoundError as exc:
+                last_not_found = exc
+        if last_not_found is not None:
+            raise last_not_found
+        raise ContractNotFoundError(f"No exact contract found for root symbol '{canonical_root}'")
 
     async def retrieve_bars(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Query /api/History/retrieveBars with read-only deadline and concurrency bounds."""

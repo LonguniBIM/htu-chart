@@ -2719,7 +2719,7 @@ describe("App bootstrap and R03 503 recovery (P1-R3-03, P1-R3-04, P2-005)", () =
     expect(fetchContractsMock).toHaveBeenCalledTimes(1);
     expect(fetchContractsMock).toHaveBeenNthCalledWith(
       1,
-      ["MES", "MNQ", "MYM", "MGC"],
+      ["MES", "MNQ", "MYM", "MGC", "6E", "6B", "6A"],
       true,
       expect.any(AbortSignal),
     );
@@ -2734,7 +2734,7 @@ describe("App bootstrap and R03 503 recovery (P1-R3-03, P1-R3-04, P2-005)", () =
     expect(fetchContractsMock).toHaveBeenCalledTimes(2);
     expect(fetchContractsMock).toHaveBeenNthCalledWith(
       2,
-      ["MES", "MNQ", "MYM", "MGC"],
+      ["MES", "MNQ", "MYM", "MGC", "6E", "6B", "6A"],
       false,
       expect.any(AbortSignal),
     );
@@ -2860,7 +2860,7 @@ describe("App bootstrap and R03 503 recovery (P1-R3-03, P1-R3-04, P2-005)", () =
     expect(fetchContractsMock).toHaveBeenCalledTimes(3);
     expect(fetchContractsMock).toHaveBeenNthCalledWith(
       3,
-      ["MES", "MNQ", "MYM", "MGC"],
+      ["MES", "MNQ", "MYM", "MGC", "6E", "6B", "6A"],
       true,
       expect.any(AbortSignal),
     );
@@ -3305,7 +3305,7 @@ describe("App bootstrap and R03 503 recovery (P1-R3-03, P1-R3-04, P2-005)", () =
 
     expect(fetchContractsMock.mock.calls.length).toBe(callsBeforeDelete + 1);
     expect(fetchContractsMock).toHaveBeenLastCalledWith(
-      ["MES", "MNQ", "MYM", "MGC"],
+      ["MES", "MNQ", "MYM", "MGC", "6E", "6B", "6A"],
       true,
       expect.any(AbortSignal),
     );
@@ -3603,7 +3603,7 @@ describe("App bootstrap and R03 503 recovery (P1-R3-03, P1-R3-04, P2-005)", () =
     expect(mixedSimSignal?.aborted).toBe(true);
     expect(fetchContractsMock).toHaveBeenCalledTimes(callsAfterExhaustion + 2);
     expect(fetchContractsMock).toHaveBeenLastCalledWith(
-      ["MES", "MNQ", "MYM", "MGC"],
+      ["MES", "MNQ", "MYM", "MGC", "6E", "6B", "6A"],
       false,
       expect.any(AbortSignal),
     );
@@ -5320,5 +5320,25 @@ describe("App Replay & Backtest Integration (Phase 5 Part 2)", () => {
     expect(useAgentStore.getState().activeHealthBootId).toBe("boot-ws");
     expect(useAgentStore.getState().lastHealthStatusSeq).toBe(9);
     expect(useAgentStore.getState().globalRecoveryActive).toBe(true);
+  });
+
+  it("requests all 7 FUT and FX root symbols when resolving contracts on bootstrap", async () => {
+    /**
+     * Contract: App bootstraps contract resolution with all 7 ROOT_SYMBOLS
+     * (MES, MNQ, MYM, MGC, 6E, 6B, 6A) while keeping layout-4-future default unchanged.
+     * Defect caught: App.tsx defaulting contract fetches to only the original 4 FUT symbols.
+     */
+    render(<App />);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(fetchContractsMock).toHaveBeenCalledWith(
+      ["MES", "MNQ", "MYM", "MGC", "6E", "6B", "6A"],
+      false,
+      expect.any(AbortSignal),
+    );
+    expect(useLayoutStore.getState().activeLayout?.panes.map((p) => p.root_symbol)).toContain(
+      "MES",
+    );
   });
 });

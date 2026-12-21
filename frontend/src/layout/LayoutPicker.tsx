@@ -16,6 +16,7 @@ export function LayoutPicker({ onSelectLayout }: LayoutPickerProps) {
   const error = useLayoutStore((state) => state.error);
   const selectLayout = useLayoutStore((state) => state.selectLayout);
   const setTemplate = useLayoutStore((state) => state.setTemplate);
+  const applyFxThreePanePreset = useLayoutStore((state) => state.applyFxThreePanePreset);
   const saveActiveLayout = useLayoutStore((state) => state.saveActiveLayout);
   const saveLayoutAs = useLayoutStore((state) => state.saveLayoutAs);
   const renameActiveLayout = useLayoutStore((state) => state.renameActiveLayout);
@@ -172,6 +173,20 @@ export function LayoutPicker({ onSelectLayout }: LayoutPickerProps) {
                   </div>
                 );
               })}
+            </div>
+          </div>
+
+          <div className="layout-picker__section">
+            <div className="layout-picker__section-title">Quick Presets</div>
+            <div className="layout-picker__row">
+              <button
+                type="button"
+                className="terminal-button"
+                disabled={activeLayout === null || saving}
+                onClick={() => applyFxThreePanePreset()}
+              >
+                3-Pane FX (6E / 6B / 6A)
+              </button>
             </div>
           </div>
 

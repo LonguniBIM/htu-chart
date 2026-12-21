@@ -33,7 +33,12 @@ from app.engine.bt7h_signals import (
     filter_clean_closed_bars,
     resample_complete_buckets,
 )
-from app.engine.instruments import INSTRUMENTS, StorageDatasetKey, infer_root_symbol
+from app.engine.instruments import (
+    ALL_ROOT_SYMBOLS,
+    INSTRUMENTS,
+    StorageDatasetKey,
+    infer_root_symbol,
+)
 from app.engine.ohlcv import (
     DEFAULT_MAX_FUTURE_SKEW_SEC,
     DEFAULT_MIN_BAR_TIMESTAMP,
@@ -85,7 +90,6 @@ from app.topstep.errors import (
     UpstreamHTTPError,
     UpstreamTimeoutError,
 )
-from app.topstep.rest_client import resolve_contract
 from app.topstep.signalr_hub import (
     SignalRConnectedEvent,
     SignalRDisconnectedEvent,
@@ -535,7 +539,7 @@ class LiveFeedService:
         clock: Callable[[], int] | None = None,
         monotonic_clock: Callable[[], float] = time.monotonic,
         max_ws_contracts: int = 16,
-        scanner_symbols: Sequence[str] = ("MES", "MNQ", "MYM", "MGC"),
+        scanner_symbols: Sequence[str] = ALL_ROOT_SYMBOLS,
         scanner_enabled: bool | None = None,
         history_service: HistoryBackfillService | None = None,
         scanner_bootstrap_days: int = 90,
@@ -3095,8 +3099,7 @@ class LiveFeedService:
         errors: dict[str, str] = {}
         for sym in self._scanner_symbols:
             try:
-                raw_contracts = await self._rest.search_contracts(sym, live=eff_live)
-                matched = resolve_contract(sym, raw_contracts)
+                matched = await self._rest.resolve_symbol(sym, live=eff_live)
                 cid = str(matched.get("id") or "").strip().upper()
                 if not cid:
                     raise ContractNotFoundError(f"Resolved contract for {sym} missing 'id'")

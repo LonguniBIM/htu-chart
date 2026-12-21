@@ -14,7 +14,12 @@ from datetime import date, timedelta
 from typing import Any, Protocol
 
 from app.engine.bar_aggregator import DEFAULT_AGGREGATION_TIMEFRAMES, AggregatedBarEvent
-from app.engine.instruments import INSTRUMENTS, StorageDatasetKey, infer_root_symbol
+from app.engine.instruments import (
+    INSTRUMENTS,
+    ROOT_SYMBOL_ALIASES,
+    StorageDatasetKey,
+    infer_root_symbol,
+)
 from app.engine.session_calendar import (
     bucket_bounds,
     get_session_schedule,
@@ -56,15 +61,20 @@ def build_market_clock(
     """Build session-calendar-authoritative countdown clock metadata for HTTP/WS responses."""
     eff_now_ms = _utc_now_ms() if now_ms is None else int(now_ms)
     server_now_utc = eff_now_ms // 1000
+    norm_root = (
+        ROOT_SYMBOL_ALIASES.get(root_symbol.strip().upper(), root_symbol.strip().upper())
+        if root_symbol is not None and root_symbol.strip()
+        else None
+    )
     td = session_trading_date(server_now_utc)
-    sched = get_session_schedule(td, root_symbol=root_symbol)
-    market_open = is_market_open(server_now_utc, root_symbol=root_symbol)
-    next_session_open_utc = _find_next_session_open_utc(td, root_symbol=root_symbol)
+    sched = get_session_schedule(td, root_symbol=norm_root)
+    market_open = is_market_open(server_now_utc, root_symbol=norm_root)
+    next_session_open_utc = _find_next_session_open_utc(td, root_symbol=norm_root)
     if market_open:
         active_open, active_close = bucket_bounds(
             server_now_utc,
             timeframe,
-            root_symbol=root_symbol,
+            root_symbol=norm_root,
         )
         return {
             "server_now_utc": server_now_utc,

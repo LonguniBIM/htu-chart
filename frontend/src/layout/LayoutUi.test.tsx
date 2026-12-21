@@ -413,6 +413,33 @@ describe("LayoutPicker and SyncControls UI (Phase 3 Part 2)", () => {
     fireEvent.mouseDown(screen.getByTestId("blocker-panel"));
     expect(screen.queryByRole("dialog", { name: "Layout setup" })).toBeNull();
   });
+
+  it("applies 3-Pane FX (6E / 6B / 6A) quick preset from LayoutPicker while preserving saved layout-4-future", () => {
+    /**
+     * Contract: Clicking "3-Pane FX (6E / 6B / 6A)" inside LayoutPicker sets the active draft
+     * to template 3-cols with 6E/6B/6A on 135m, sync_config.symbol=false, dirty=true, without
+     * mutating the saved layout-4-future record.
+     * Defect caught: Missing FX quick-preset button or broken wiring to applyFxThreePanePreset.
+     */
+    useLayoutStore.getState().hydrateLayouts([makeDefaultLayout()]);
+    render(<LayoutPicker />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Layout picker" }));
+    fireEvent.click(screen.getByRole("button", { name: "3-Pane FX (6E / 6B / 6A)" }));
+
+    const state = useLayoutStore.getState();
+    expect(state.dirty).toBe(true);
+    expect(state.activeLayout?.template_id).toBe("3-cols");
+    expect(state.activeLayout?.sync_config.symbol).toBe(false);
+    expect(state.activeLayout?.panes.map((p) => [p.root_symbol, p.timeframe])).toEqual([
+      ["6E", "135m"],
+      ["6B", "135m"],
+      ["6A", "135m"],
+    ]);
+    const saved = state.layouts.find((l) => l.id === "layout-4-future");
+    expect(saved?.template_id).toBe("4-grid-2x2");
+    expect(saved?.panes.map((p) => p.root_symbol)).toEqual(["MES", "MNQ", "MYM", "MGC"]);
+  });
 });
 
 function makeMockWsClient(): MarketWsClient {

@@ -1,4 +1,4 @@
-export type RootSymbol = "MES" | "MNQ" | "MYM" | "MGC";
+export type RootSymbol = "MES" | "MNQ" | "MYM" | "MGC" | "6E" | "6B" | "6A";
 
 export type CanonicalTimeframe = "1m" | "3m" | "5m" | "15m" | "30m" | "1h" | "4h" | "1d";
 
@@ -29,7 +29,7 @@ export type LayoutTemplateId =
   | "8-grid-4x2"
   | "8-grid-2x4";
 
-export const ROOT_SYMBOLS: readonly RootSymbol[] = ["MES", "MNQ", "MYM", "MGC"];
+export const ROOT_SYMBOLS: readonly RootSymbol[] = ["MES", "MNQ", "MYM", "MGC", "6E", "6B", "6A"];
 
 export const TIMEFRAMES: readonly Timeframe[] = [
   "1m",

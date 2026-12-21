@@ -205,6 +205,9 @@ export const INSTRUMENT_SPECS: Record<RootSymbol, InstrumentDrawingSpec> = {
   MNQ: { tickSize: 0.25, tickValue: 0.5 },
   MYM: { tickSize: 1.0, tickValue: 0.5 },
   MGC: { tickSize: 0.1, tickValue: 1.0 },
+  "6E": { tickSize: 0.00005, tickValue: 6.25 },
+  "6B": { tickSize: 0.0001, tickValue: 6.25 },
+  "6A": { tickSize: 0.00005, tickValue: 5.0 },
 };
 
 export interface DrawingPoint {

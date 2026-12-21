@@ -38,6 +38,7 @@ export interface LayoutStoreState {
   selectLayout: (layoutId: string) => void;
   selectPane: (paneId: string) => void;
   setTemplate: (templateId: LayoutTemplateId) => void;
+  applyFxThreePanePreset: () => void;
   setPaneSymbol: (paneId: string, rootSymbol: RootSymbol) => void;
   setPaneTimeframe: (paneId: string, timeframe: Timeframe) => void;
   toggleSync: (key: keyof SyncConfig) => void;
@@ -349,6 +350,56 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => ({
         panes: nextPanes,
       },
       activePaneId: nextActivePaneId,
+      paneArchive: nextArchive,
+      paneArchiveBySlot: nextArchiveBySlot,
+      dirty: true,
+      error: null,
+      draftRevision: state.draftRevision + 1,
+    }));
+  },
+
+  applyFxThreePanePreset: () => {
+    const { activeLayout, activePaneId, paneArchive, paneArchiveBySlot } = get();
+    if (activeLayout === null) {
+      return;
+    }
+    const nextArchive: Record<string, PaneConfig> = { ...paneArchive };
+    const nextArchiveBySlot: Record<number, PaneConfig> = { ...paneArchiveBySlot };
+    activeLayout.panes.forEach((pane, idx) => {
+      nextArchive[pane.pane_id] = clonePane(pane);
+      nextArchiveBySlot[idx] = clonePane(pane);
+    });
+
+    const referencePane =
+      activeLayout.panes.find((pane) => pane.pane_id === activePaneId) ??
+      activeLayout.panes[0];
+    const liveMode = referencePane?.live_mode ?? false;
+    const fxSymbols: readonly RootSymbol[] = ["6E", "6B", "6A"];
+    const nextPanes: PaneConfig[] = fxSymbols.map((rootSymbol, idx) => {
+      const paneId = `pane-${idx + 1}`;
+      const pane: PaneConfig = {
+        pane_id: paneId,
+        root_symbol: rootSymbol,
+        timeframe: "135m",
+        live_mode: liveMode,
+        playback_mode: "live",
+      };
+      nextArchive[paneId] = clonePane(pane);
+      nextArchiveBySlot[idx] = clonePane(pane);
+      return pane;
+    });
+
+    set((state) => ({
+      activeLayout: {
+        ...activeLayout,
+        template_id: "3-cols",
+        panes: nextPanes,
+        sync_config: {
+          ...activeLayout.sync_config,
+          symbol: false,
+        },
+      },
+      activePaneId: resolveSurvivingActivePaneId(activePaneId, nextPanes),
       paneArchive: nextArchive,
       paneArchiveBySlot: nextArchiveBySlot,
       dirty: true,

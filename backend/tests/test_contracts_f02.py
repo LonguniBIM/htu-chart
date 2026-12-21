@@ -25,22 +25,26 @@ from app.topstep.rest_client import resolve_contract
 
 
 def test_f02_cme_instrument_specs_match_exchange_tick_contracts() -> None:
-    """Contract: MES, MNQ, MYM, MGC specs match CME/CBOT/COMEX tick_size and tick_value.
+    """Contract: Supported FUT and FX specs match CME/CBOT/COMEX tick_size and tick_value.
 
     Defect caught: Incorrect tick arithmetic skewing backtest P&L and risk sizing.
     """
     expected = {
-        "MES": (0.25, 1.25),
-        "MNQ": (0.25, 0.50),
-        "MYM": (1.00, 0.50),
-        "MGC": (0.10, 1.00),
+        "MES": (0.25, 1.25, "FUT"),
+        "MNQ": (0.25, 0.50, "FUT"),
+        "MYM": (1.00, 0.50, "FUT"),
+        "MGC": (0.10, 1.00, "FUT"),
+        "6E": (0.00005, 6.25, "FX"),
+        "6B": (0.0001, 6.25, "FX"),
+        "6A": (0.00005, 5.00, "FX"),
     }
     assert set(INSTRUMENTS.keys()) == set(expected.keys())
-    for sym, (tick_size, tick_value) in expected.items():
+    for sym, (tick_size, tick_value, asset_class) in expected.items():
         spec = get_instrument_spec(sym.lower())
         assert spec.root_symbol == sym
         assert spec.tick_size == tick_size
         assert spec.tick_value == tick_value
+        assert spec.asset_class == asset_class
 
     with pytest.raises(ValueError):
         get_instrument_spec("UNKNOWN")

@@ -39,7 +39,7 @@ from app.topstep.errors import (
     UpstreamHTTPError,
     UpstreamTimeoutError,
 )
-from app.topstep.rest_client import TopstepRestClient, resolve_contract
+from app.topstep.rest_client import TopstepRestClient
 
 router = APIRouter(prefix="/api", tags=["market"])
 ws_router = APIRouter(tags=["market-ws"])
@@ -104,7 +104,7 @@ async def get_contracts(
     _session: Annotated[SessionData, Depends(require_session)],
     topstep_auth: Annotated[TopstepAuthService, Depends(_get_topstep_auth)],
     rest_client: Annotated[TopstepRestClient, Depends(_get_rest_client)],
-    symbols: Annotated[str, Query()] = "MES,MNQ,MYM,MGC",
+    symbols: Annotated[str, Query()] = "MES,MNQ,MYM,MGC,6E,6B,6A",
     live: Annotated[bool | None, Query()] = None,
 ) -> dict[str, Any]:
     """Resolve active contracts strictly for requested root symbols."""
@@ -121,8 +121,7 @@ async def get_contracts(
     with topstep_auth.redaction_scope() as redaction_scope:
         for symbol in symbol_list:
             try:
-                raw_contracts = await rest_client.search_contracts(symbol, live=effective_live)
-                selected = resolve_contract(symbol, raw_contracts)
+                selected = await rest_client.resolve_symbol(symbol, live=effective_live)
                 results[symbol] = {
                     "selected": selected,
                     "error_type": None,
