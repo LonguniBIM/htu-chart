@@ -5441,4 +5441,104 @@ describe("App Replay & Backtest Integration (Phase 5 Part 2)", () => {
     expect(ensureSpy).toHaveBeenCalledWith("pane-1");
     ensureSpy.mockRestore();
   });
+
+  it("re-invokes ensureDefaultIndicatorsForPane when replay cursor advances (G4 R4 P1-002, P2-001)", async () => {
+    /**
+     * Contract: When replaySession advances cursorIndex (changing the cursor bar time), App's
+     * auto-load useEffect re-invokes ensureDefaultIndicatorsForPane for hydrated panes so a run
+     * invalidated mid-scrub recovers automatically at the new replay cursor.
+     * Defect caught: Stale effect deps leaving replay panes without default indicators after scrub.
+     */
+    useReplayStore.getState().reset();
+    const ensureSpy = vi
+      .spyOn(useAgentStore.getState(), "ensureDefaultIndicatorsForPane")
+      .mockResolvedValue([]);
+    fetchSessionMock.mockResolvedValue({ authenticated: true, csrf_token: "csrf-replay-ind" });
+    fetchStatusMock.mockResolvedValue({
+      connected: true,
+      live: false,
+      boot_id: "boot-replay-ind",
+      status_seq: 1,
+      hub_connected: true,
+      global_recovery_active: false,
+      feed_state: "LIVE",
+      contracts: {},
+      agent: { enabled: true },
+    } as unknown as StatusResponse);
+    listLayoutsMock.mockResolvedValue([SAMPLE_LAYOUT]);
+    fetchContractsMock.mockResolvedValue({
+      live: false,
+      contracts: {
+        MES: { selected: { id: "CON.F.US.MES.Z26", name: "MES" }, error_type: null, error: null },
+        MNQ: { selected: { id: "CON.F.US.MNQ.Z26", name: "MNQ" }, error_type: null, error: null },
+        MYM: { selected: { id: "CON.F.US.MYM.Z26", name: "MYM" }, error_type: null, error: null },
+        MGC: { selected: { id: "CON.F.US.MGC.Z26", name: "MGC" }, error_type: null, error: null },
+      },
+    } as unknown as ContractsResponse);
+
+    render(<App />);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    await act(async () => {
+      useAgentStore.setState({
+        hydrationByPane: {
+          "pane-1": {
+            status: "hydrated",
+            gen: 1,
+            scopeKey: "default|layout-1|pane-1|MES|CON.F.US.MES.Z26|5m|0",
+            attempts: 1,
+          },
+        },
+      });
+      await flushMicrotasks();
+    });
+    expect(ensureSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      useReplayStore.setState({
+        isOpen: true,
+        target: {
+          paneId: "pane-1",
+          rootSymbol: "MES",
+          contractId: "CON.F.US.MES.Z26",
+          timeframe: "5m",
+          liveMode: false,
+        },
+        session: {
+          rootSymbol: "MES",
+          bars: [
+            { time: 1700000000, open: 5000, high: 5002, low: 4999, close: 5001, volume: 10, is_closed: true },
+            { time: 1700000300, open: 5001, high: 5003, low: 5000, close: 5002, volume: 12, is_closed: true },
+          ],
+          startIndex: 0,
+          cursorIndex: 0,
+          nextSeq: 1,
+          nextTradeNum: 1,
+          openPosition: null,
+          closedTrades: [],
+          realizedPnlDollars: 0,
+          actions: [],
+          checkpoints: [],
+        },
+      });
+      await flushMicrotasks();
+    });
+    const callsAtCursor0 = ensureSpy.mock.calls.length;
+    expect(callsAtCursor0).toBeGreaterThan(1);
+
+    await act(async () => {
+      const curSession = useReplayStore.getState().session!;
+      useReplayStore.setState({
+        session: { ...curSession, cursorIndex: 1 },
+      });
+      await flushMicrotasks();
+    });
+    expect(ensureSpy.mock.calls.length).toBeGreaterThan(callsAtCursor0);
+    expect(ensureSpy).toHaveBeenLastCalledWith("pane-1");
+
+    ensureSpy.mockRestore();
+    useReplayStore.getState().reset();
+  });
 });

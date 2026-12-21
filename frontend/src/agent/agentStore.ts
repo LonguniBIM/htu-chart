@@ -1981,7 +1981,7 @@ function abortPaneScopedControllers(paneId: string): AbortedPaneOps {
 const defaultIndicatorEnsureKeys = new Set<string>();
 const defaultIndicatorEnsureControllersByPane = new Map<
   string,
-  { inFlightScopeKey: string; dedupKey: string; controller: AbortController }
+  { dedupKey: string; controller: AbortController }
 >();
 const indicatorHydratedBootIdByPane = new Map<string, string | null>();
 
@@ -5768,12 +5768,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       if (!matchesHydrationScope(hydrationEntry.scopeKey, targetScopeKey)) {
         return [];
       }
-      const inFlightScopeKey = `${paneId}|${requestEpoch}|${bootId}|${targetScopeKey ?? "no-scope"}`;
-      const dedupKey = `${inFlightScopeKey}|${capturedGen}`;
+      const dedupKey = `${paneId}|${requestEpoch}|${bootId}|${targetScopeKey ?? "no-scope"}|${capturedGen}`;
 
       const prevActive = defaultIndicatorEnsureControllersByPane.get(paneId);
       if (prevActive !== undefined) {
-        if (prevActive.inFlightScopeKey === inFlightScopeKey) {
+        if (prevActive.dedupKey === dedupKey) {
           return [];
         }
         prevActive.controller.abort();
@@ -5803,7 +5802,6 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
       const controller = new AbortController();
       defaultIndicatorEnsureControllersByPane.set(paneId, {
-        inFlightScopeKey,
         dedupKey,
         controller,
       });

@@ -1423,6 +1423,12 @@ export function App() {
     });
   }, [activeLayout, agentContextUpdateRequest, isAgentSyncEnabled]);
 
+  const replayCursorTime =
+    replaySession !== null
+      ? (replaySession.bars[replaySession.cursorIndex]?.time ?? null)
+      : null;
+  const replayTargetPaneId = replayTarget?.paneId ?? null;
+
   useEffect(() => {
     if (!isAgentSyncEnabled || activeLayout === null) {
       return;
@@ -1439,6 +1445,9 @@ export function App() {
     agentHydrationByPane,
     agentSessionEpoch,
     isAgentSyncEnabled,
+    isReplayOpen,
+    replayCursorTime,
+    replayTargetPaneId,
   ]);
 
   useEffect(() => {

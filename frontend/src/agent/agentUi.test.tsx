@@ -13229,4 +13229,187 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(appliedIndicatorIds).not.toContain("agent-bt7h");
     expect(appliedIndicatorIds).toEqual(["agent-session-breaks", "agent-trend-magic-20-5"]);
   });
+
+  it("aborts stale in-flight ensure and starts fresh run when paneScopeGen bumps on the same scopeKey (G4 R4 P1-001)", async () => {
+    /**
+     * Contract: Comparing prevActive.dedupKey === dedupKey (which includes capturedGen) aborts a
+     * stale in-flight run and starts a fresh validate -> preview -> apply run when paneScopeGen
+     * bumps on the exact same scopeKey (e.g. rapid MES -> MNQ -> MES).
+     * Defect caught: Comparing inFlightScopeKey (omitting capturedGen) suppressing the fresh gen run.
+     */
+    useAgentStore.getState().reset();
+    validateAgentIndicatorMock.mockReset();
+    previewAgentIndicatorMock.mockReset();
+    applyAgentIndicatorMock.mockReset();
+
+    const firstValidate = createDeferred<AgentValidateIndicatorResponse>();
+    let firstSignal: AbortSignal | undefined;
+    let validateCalls = 0;
+    let rev = 10;
+
+    validateAgentIndicatorMock.mockImplementation(async (req, signal) => {
+      validateCalls += 1;
+      if (validateCalls === 1) {
+        firstSignal = signal;
+        return firstValidate.promise;
+      }
+      return {
+        valid: true,
+        validation_token: `val-${req.rule_spec?.indicator_id ?? "unknown"}`,
+        tier: req.tier,
+        spec_digest: `dig-${req.rule_spec?.indicator_id ?? "unknown"}`,
+        normalized_spec: req.rule_spec ?? null,
+        errors: [],
+        warnings: [],
+        custom_code_enabled: false,
+        sandbox_available: false,
+      };
+    });
+    previewAgentIndicatorMock.mockImplementation(async (req) => ({
+      preview_token: `tok-${req.rule_spec?.indicator_id ?? "unknown"}`,
+      spec_digest: req.spec_digest ?? `dig-${req.rule_spec?.indicator_id ?? "unknown"}`,
+      tier: req.tier,
+      detection_kind: req.rule_spec?.detection_rule.kind ?? null,
+      workspace_id: req.workspace_id ?? "default",
+      pane_id: req.pane_id ?? "pane-1",
+      root_symbol: "MES",
+      contract_id: req.contract_id ?? "CON.F.US.MES.Z26",
+      timeframe: "135m",
+      bar_count: 100,
+      replay_cursor_time: null,
+      drawing_candidates: [],
+      lines: [],
+      markers: [],
+      boxes: [],
+    }));
+    applyAgentIndicatorMock.mockImplementation(async (req) => {
+      rev += 1;
+      return {
+        applied: true,
+        mode: "live_indicator",
+        indicator_id: req.rule_spec?.indicator_id ?? "unknown",
+        name: req.rule_spec?.name ?? "Unknown",
+        tier: req.tier,
+        detection_kind: req.rule_spec?.detection_rule.kind ?? null,
+        spec_digest: req.spec_digest ?? `dig-${req.rule_spec?.indicator_id ?? "unknown"}`,
+        workspace_id: req.workspace_id ?? "default",
+        pane_id: req.pane_id ?? "pane-1",
+        context_revision: rev,
+        replay_cursor_time: null,
+        outputs: { lines: [], markers: [], boxes: [] },
+      };
+    });
+
+    const mesPane = {
+      pane_id: "pane-1",
+      root_symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.Z26",
+      timeframe: "135m" as const,
+      live_mode: false,
+      playback_mode: "live" as const,
+      visible_time_range: null,
+      replay_cursor_time: null,
+      selected_object_ids: [] as string[],
+    };
+    const mnqPane = {
+      ...mesPane,
+      root_symbol: "MNQ" as const,
+      contract_id: "CON.F.US.MNQ.Z26",
+    };
+    useAgentStore.getState().applyHealthSnapshot(
+      {
+        connected: true,
+        live: false,
+        boot_id: "boot-r4",
+        status_seq: 1,
+        hub_connected: true,
+        global_recovery_active: false,
+        feed_state: "LIVE",
+        contracts: {},
+      },
+      "ws",
+    );
+    useAgentStore.getState().applyWsContextUpdate({
+      type: "agent_context_update",
+      workspace_id: "default",
+      context_revision: 1,
+      active_pane_id: "pane-1",
+      active_pane: mesPane,
+      panes: [mesPane],
+      updated_at_utc: 1700000000,
+    });
+    useAgentStore.setState({
+      indicatorsByPane: { "pane-1": [] },
+      hydrationByPane: {
+        "pane-1": {
+          status: "hydrated",
+          gen: 1,
+          scopeKey: "default|layout-1|pane-1|MES|CON.F.US.MES.Z26|135m|0",
+          attempts: 1,
+          bootId: "boot-r4",
+        },
+      },
+    });
+
+    // Start ensure at gen 0 (MES).
+    const staleMesEnsure = useAgentStore.getState().ensureDefaultIndicatorsForPane("pane-1");
+    await vi.waitFor(() => {
+      expect(validateCalls).toBe(1);
+    });
+
+    // Bump paneScopeGen twice via MES -> MNQ -> MES back onto the exact same MES scopeKey.
+    useAgentStore.getState().applyWsContextUpdate({
+      type: "agent_context_update",
+      workspace_id: "default",
+      context_revision: 2,
+      active_pane_id: "pane-1",
+      active_pane: mnqPane,
+      panes: [mnqPane],
+      updated_at_utc: 1700000001,
+    });
+    useAgentStore.getState().applyWsContextUpdate({
+      type: "agent_context_update",
+      workspace_id: "default",
+      context_revision: 3,
+      active_pane_id: "pane-1",
+      active_pane: mesPane,
+      panes: [mesPane],
+      updated_at_utc: 1700000002,
+    });
+    useAgentStore.setState({
+      indicatorsByPane: { "pane-1": [] },
+      hydrationByPane: {
+        "pane-1": {
+          status: "hydrated",
+          gen: 3,
+          scopeKey: "default|layout-1|pane-1|MES|CON.F.US.MES.Z26|135m|0",
+          attempts: 1,
+          bootId: "boot-r4",
+        },
+      },
+    });
+
+    const freshMesEnsure = useAgentStore.getState().ensureDefaultIndicatorsForPane("pane-1");
+    expect(firstSignal?.aborted).toBe(true);
+    expect(await freshMesEnsure).toEqual([
+      "agent-session-breaks",
+      "agent-trend-magic-20-5",
+      "agent-bt7h",
+    ]);
+
+    firstValidate.resolve({
+      valid: true,
+      validation_token: "val-stale-gen0",
+      tier: "rule_spec",
+      spec_digest: "dig-stale-gen0",
+      normalized_spec: AGENT_RULE_PRESETS.session_breaks,
+      errors: [],
+      warnings: [],
+      custom_code_enabled: false,
+      sandbox_available: false,
+    });
+    await staleMesEnsure;
+    expect(validateCalls).toBe(4);
+    expect(applyAgentIndicatorMock).toHaveBeenCalledTimes(3);
+  });
 });
