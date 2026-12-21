@@ -1152,15 +1152,18 @@ async def test_p1_01_p2_01_stale_direct_htf_never_overwrites_15m_after_bootstrap
                 AggregatedBarEvent(cid, live_mode, "135m", curr_135, root_symbol="MYM"),
                 tag=None,
             )
-            assert len(results) == 1
+            # bt7h_v3 drops color filter on CASE_5_POST_BREAK, so invalidated HIGH also alerts.
+            assert len(results) == 2
             events = await sqlite_store.list_bt7h_signal_events(contract_id=cid)
-            assert len(events) == 1
-            assert events[0].zone_bot == 41992.0
-            assert events[0].zone_top == 42010.0
-            assert events[0].tm_135m_value is not None and events[0].tm_135m_value > 41000.0
-            assert events[0].atr_135m is not None and events[0].atr_135m < 50.0
-            assert events[0].outbox_id is not None
-            outbox_rec = await sqlite_store.get_outbox_alert(events[0].outbox_id)
+            assert len(events) == 2
+            assert {e.case_type for e in events} == {"CASE_1_SUPER_REVERSE", "CASE_5_POST_BREAK"}
+            ev = next(e for e in events if e.case_type == "CASE_1_SUPER_REVERSE")
+            assert ev.zone_bot == 41992.0
+            assert ev.zone_top == 42010.0
+            assert ev.tm_135m_value is not None and ev.tm_135m_value > 41000.0
+            assert ev.atr_135m is not None and ev.atr_135m < 50.0
+            assert ev.outbox_id is not None
+            outbox_rec = await sqlite_store.get_outbox_alert(ev.outbox_id)
             assert outbox_rec is not None
             assert "42995" not in outbox_rec.payload_text
         finally:

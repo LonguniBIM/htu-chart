@@ -195,9 +195,14 @@ async def test_p1_01_p2_01_dataset_service_parity_with_stale_htf_and_1m_pgap_red
                 AggregatedBarEvent(cid, live_mode, "135m", curr_135, root_symbol="MYM"),
                 tag=None,
             )
-            assert len(alert_res) == 1
+            # bt7h_v3 drops color filter on CASE_5_POST_BREAK, so invalidated HIGH also alerts.
+            assert len(alert_res) == 2
             live_events = await sqlite_store.list_bt7h_signal_events(contract_id=cid)
-            assert len(live_events) == 1
+            assert len(live_events) == 2
+            assert {e.case_type for e in live_events} == {
+                "CASE_1_SUPER_REVERSE",
+                "CASE_5_POST_BREAK",
+            }
 
             dataset_svc = Bt7hDatasetService(
                 settings,
@@ -228,16 +233,22 @@ async def test_p1_01_p2_01_dataset_service_parity_with_stale_htf_and_1m_pgap_red
                 end_ts=curr_135_end,
                 backfill=False,
             )
-            assert batch_res.total == 1
+            assert batch_res.total == 2
             hist_page = await dataset_svc.query_events(
                 contract_id=cid,
                 live_mode=live_mode,
                 observed_historical=True,
             )
-            assert len(hist_page.items) == 1
-            hist_ev = hist_page.items[0]
-            assert hist_ev.zone_id == live_events[0].zone_id
-            assert hist_ev.case_type == live_events[0].case_type
+            assert len(hist_page.items) == 2
+            assert {(e.zone_id, e.case_type) for e in hist_page.items} == {
+                (e.zone_id, e.case_type) for e in live_events
+            }
+            hist_ev = next(
+                e for e in hist_page.items if e.case_type == "CASE_1_SUPER_REVERSE"
+            )
+            live_rev = next(e for e in live_events if e.case_type == "CASE_1_SUPER_REVERSE")
+            assert hist_ev.zone_id == live_rev.zone_id
+            assert hist_ev.case_type == live_rev.case_type
             hist_flags = json.loads(hist_ev.quality_flags_json)
             for flag_name in (
                 "defective_405m_coverage",
@@ -824,9 +835,10 @@ async def test_bt7h_dataset_historical_scan_two_month_1m_pgap_healed_by_15m_comp
             observed_historical=True,
         )
         matching = [ev for ev in hist_page.items if ev.bar_135m_time_utc == b_curr_135]
-        assert len(matching) == 1
-        ev = matching[0]
-        assert ev.case_type == "CASE_1_SUPER_REVERSE"
+        # bt7h_v3 drops color filter on CASE_5_POST_BREAK, so invalidated HIGH also triggers.
+        assert len(matching) == 2
+        assert {e.case_type for e in matching} == {"CASE_1_SUPER_REVERSE", "CASE_5_POST_BREAK"}
+        ev = next(e for e in matching if e.case_type == "CASE_1_SUPER_REVERSE")
         assert ev.zone_bot == 41992.0 and ev.zone_top == 42010.0
         assert ev.horizon_1bar_complete is True
         expected_mfe = 10.0  # (42014.0 forward high - 42004.0 entry close) / 1.0 MYM tick
