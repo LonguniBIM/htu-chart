@@ -1033,6 +1033,8 @@ class AlertService:
                 )
             if case_type is None:
                 if break_timing == "POST_BREAK":
+                    if not self._is_bt7h_write_eligible(contract_id, entry_toggle_seq):
+                        return enqueued_results
                     fakeout_event_id = compute_bt7h_event_id(
                         provider="topstepx",
                         live_mode=live_mode,

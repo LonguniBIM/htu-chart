@@ -6835,14 +6835,46 @@ class SqliteStore:
             conn = self._ensure_conn_locked()
             if expected_payload_text is not None:
                 row = conn.execute(
-                    "SELECT status, payload_text FROM alert_outbox WHERE id = ?",
+                    """
+                    SELECT status, payload_text, attempt_count, max_attempts
+                    FROM alert_outbox
+                    WHERE id = ?
+                    """,
                     (safe_id,),
                 ).fetchone()
-                if (
-                    row is None
-                    or str(row["status"]) != "PENDING"
-                    or str(row["payload_text"]) != expected_payload_text
-                ):
+                if row is None or str(row["status"]) != "PENDING":
+                    self._in_flight_outbox_ids.discard(safe_id)
+                    return False
+                if str(row["payload_text"]) != expected_payload_text:
+                    if increment_attempt:
+                        next_attempt = int(row["attempt_count"]) + 1
+                        exhausted = next_attempt >= int(row["max_attempts"])
+                        if exhausted:
+                            upd = conn.execute(
+                                """
+                                UPDATE alert_outbox
+                                SET status = 'FAILED',
+                                    attempt_count = ?,
+                                    updated_at_utc = ?,
+                                    last_error = ?
+                                WHERE id = ? AND status = 'PENDING'
+                                """,
+                                (next_attempt, safe_now, bounded_error, safe_id),
+                            )
+                            conn.commit()
+                            self._in_flight_outbox_ids.discard(safe_id)
+                            return upd.rowcount == 1
+                        conn.execute(
+                            """
+                            UPDATE alert_outbox
+                            SET attempt_count = ?,
+                                updated_at_utc = ?,
+                                last_error = ?
+                            WHERE id = ? AND status = 'PENDING'
+                            """,
+                            (next_attempt, safe_now, bounded_error, safe_id),
+                        )
+                        conn.commit()
                     self._in_flight_outbox_ids.discard(safe_id)
                     return False
             cursor = conn.execute(
@@ -6902,7 +6934,21 @@ class SqliteStore:
                 return False
             outbox_id = int(row["outbox_id"])
             if outbox_id in self._in_flight_outbox_ids:
-                return False
+                cursor = conn.execute(
+                    """
+                    UPDATE alert_outbox
+                    SET expires_at_utc = CASE
+                            WHEN expires_at_utc > ? THEN ?
+                            ELSE expires_at_utc
+                        END,
+                        updated_at_utc = ?,
+                        last_error = ?
+                    WHERE id = ? AND status = 'PENDING'
+                    """,
+                    (safe_now, safe_now, safe_now, bounded_reason, outbox_id),
+                )
+                conn.commit()
+                return cursor.rowcount == 1
             cursor = conn.execute(
                 """
                 UPDATE alert_outbox

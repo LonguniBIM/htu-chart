@@ -2054,20 +2054,221 @@ async def test_closeout_r3_zone_sync_coalesce_inflight_ttl_fail_and_fakeout(
         after_skip = await store.get_outbox_alert(outbox_id)
         assert after_skip is not None
         assert after_skip.status == "PENDING"
+        assert after_skip.attempt_count == 1
         assert after_skip.payload_text == "6A new payload survives failed 6B"
 
+        # (4b) BT7H-P1-02 / BT7H-F07-02: exhausting max_attempts on mismatched payload marks FAILED.
+        re_acq_fail = await store.acquire_pending_outbox_for_dispatch(outbox_id)
+        assert re_acq_fail is not None
+        with sqlite3.connect(tmp_path / "meta.db") as conn:
+            conn.execute(
+                "UPDATE alert_outbox SET max_attempts = 2 WHERE id = ?",
+                (outbox_id,),
+            )
+            conn.commit()
+        exhausted_res = await store.mark_outbox_failed(
+            outbox_id,
+            t1_close + 11,
+            "permanent 400 retry 2",
+            expected_payload_text="6B stale payload",
+        )
+        assert exhausted_res is True
+        after_exhaust = await store.get_outbox_alert(outbox_id)
+        assert after_exhaust is not None
+        assert after_exhaust.status == "FAILED"
+        assert after_exhaust.attempt_count == 2
+
         # (5) P2-001: POST_BREAK_FAKEOUT expires stale non-in-flight PENDING CASE_5 outbox.
+        z_fk = _sample_zone("LOW", zone_id="z-r3-fk", activated_at_close_utc=t1)
+        evt_fk = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=z_fk.contract_id,
+            calculation_version="bt7h_v3",
+            zone_id=z_fk.zone_id,
+            bar_135m_time_utc=t1,
+        )
+        r_fk = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_fk,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=z_fk.contract_id,
+            zone=z_fk,
+            case_type="CASE_5_POST_BREAK",
+            curr_135m=bar,
+            bar_135m_close_utc=t1_close,
+            snapshot=snap_full,
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="SHORT",
+            payload_text="CASE_5 non-in-flight",
+            created_at_utc=t1_close + 1,
+            expires_at_utc=t1_close + 60,
+        )
+        assert r_fk.outbox_result is not None
+        fk_outbox_id = r_fk.outbox_result.record.id
         expired_fakeout = await store.expire_pending_bt7h_outbox_for_event(
-            event_id=evt_id,
+            event_id=evt_fk,
             now_utc=t1_close + 12,
             reason="Superseded by POST_BREAK_FAKEOUT",
         )
         assert expired_fakeout is True
-        after_exp = await store.get_outbox_alert(outbox_id)
+        after_exp = await store.get_outbox_alert(fk_outbox_id)
         assert after_exp is not None
         assert after_exp.status == "EXPIRED"
         assert after_exp.last_error == "Superseded by POST_BREAK_FAKEOUT"
+
+        # (6) BT7H-P1-01 / BT7H-F07-01: in-flight fakeout clamps expires_at_utc durably.
+        z_inf = _sample_zone("LOW", zone_id="z-r3-fk-inf", activated_at_close_utc=t1)
+        evt_inf = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=z_inf.contract_id,
+            calculation_version="bt7h_v3",
+            zone_id=z_inf.zone_id,
+            bar_135m_time_utc=t1,
+        )
+        r_inf = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_inf,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=z_inf.contract_id,
+            zone=z_inf,
+            case_type="CASE_5_POST_BREAK",
+            curr_135m=bar,
+            bar_135m_close_utc=t1_close,
+            snapshot=snap_full,
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="SHORT",
+            payload_text="CASE_5 in-flight",
+            created_at_utc=t1_close + 1,
+            expires_at_utc=t1_close + 3600,
+        )
+        assert r_inf.outbox_result is not None
+        inf_outbox_id = r_inf.outbox_result.record.id
+        acq_inf = await store.acquire_pending_outbox_for_dispatch(inf_outbox_id)
+        assert acq_inf is not None
+        clamped = await store.expire_pending_bt7h_outbox_for_event(
+            event_id=evt_inf,
+            now_utc=t1_close + 20,
+            reason="Superseded by POST_BREAK_FAKEOUT",
+        )
+        assert clamped is True
+        clamped_row = await store.get_outbox_alert(inf_outbox_id)
+        assert clamped_row is not None
+        assert clamped_row.status == "PENDING"
+        assert clamped_row.expires_at_utc == t1_close + 20
+        retry_status = await store.mark_outbox_retry(
+            inf_outbox_id, t1_close + 21, t1_close + 31, "transient 502"
+        )
+        assert retry_status == "EXPIRED"
+        assert await store.claim_due_outbox_alerts(t1_close + 22) == []
     finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_alert_service_post_break_fakeout_skips_expiry_after_scanner_disabled(
+    tmp_path: Path,
+) -> None:
+    """BT7H-P1-03: Toggle-off before POST_BREAK_FAKEOUT expiry leaves CASE_5 outbox PENDING."""
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        app_password_hash=_TEST_PASSWORD_HASH,
+        telegram_bot_token="123456:tg-v3-test",
+        telegram_chat_id="-1001234567",
+    )
+    store = SqliteStore(tmp_path / "meta.db")
+    store.initialize()
+    parquet_store = ParquetStore(settings.data_dir, sqlite_store=store)
+    up_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"success": True}))
+    )
+    tg_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+        )
+    )
+    try:
+        cid = "CON.F.US.MES.Z26"
+        t0 = _et_ts(2026, 11, 9, 18, 0)
+        b0_open = first_bucket_open_at_or_after(t0, "405m")
+        _, b1_open = bucket_bounds(b0_open, "405m", root_symbol="MES")
+        _, b2_open = bucket_bounds(b1_open, "405m", root_symbol="MES")
+        _, b2_end = bucket_bounds(b2_open, "405m", root_symbol="MES")
+        t_prev = b2_open + 2 * 8_100
+        t_curr = b2_end
+        _, t_curr_end = bucket_bounds(t_curr, "135m", root_symbol="MES")
+
+        bars_405 = [
+            OHLCVBar(b0_open, 6010.0, 6012.0, 5998.0, 6000.0, 100.0, is_closed=True),
+            OHLCVBar(b1_open, 5995.0, 6016.0, 5994.0, 6015.0, 100.0, is_closed=True),
+            OHLCVBar(b2_open, 6010.0, 6011.0, 5984.0, 5985.0, 100.0, is_closed=True),
+        ]
+        bar_prev = OHLCVBar(t_prev, 6000.0, 6003.0, 5994.0, 5996.0, 60.0, is_closed=True)
+        bar_c5 = OHLCVBar(t_curr, 5996.0, 5999.0, 5988.0, 5990.0, 80.0, is_closed=True)
+        bar_fakeout = OHLCVBar(t_curr, 5996.0, 6012.0, 5995.0, 6010.0, 90.0, is_closed=True)
+
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", True, cid, "405m"),
+            bars_405,
+            root_symbol="MES",
+            now_utc=b2_end,
+        )
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", True, cid, "135m"),
+            [bar_prev, bar_c5],
+            root_symbol="MES",
+            now_utc=t_curr_end + 5,
+        )
+        engine = AlertEngine(scanner_enabled=True)
+        alert_svc = AlertService(
+            settings,
+            engine,
+            store,
+            TelegramClient(settings, tg_http),
+            TopstepAuthService(settings, up_http),
+            parquet_store=parquet_store,
+            clock=lambda: t_curr_end + 5,
+        )
+        res_c5 = await alert_svc.handle_bar_signal(
+            AggregatedBarEvent(cid, True, "135m", bar_c5, root_symbol="MES"), tag=None
+        )
+        c5_id = [r for r in res_c5 if "CASE_5_POST_BREAK" in r.record.payload_text][0].record.id
+
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", True, cid, "135m"),
+            [bar_fakeout],
+            root_symbol="MES",
+            now_utc=t_curr_end + 10,
+        )
+        orig_classify = classify_bt7h_135m_break_case
+
+        def _toggle_off_during_eval(
+            z: BT7HZone, p: OHLCVBar, c: OHLCVBar, *, break_timing: BT7HBreakTiming
+        ) -> BT7HCaseType | None:
+            out = orig_classify(z, p, c, break_timing=break_timing)
+            if out is None and break_timing == "POST_BREAK":
+                engine.set_scanner_enabled(False)
+            return out
+
+        with patch(
+            "app.services.alert_service.classify_bt7h_135m_break_case",
+            side_effect=_toggle_off_during_eval,
+        ):
+            res_fk = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, True, "135m", bar_fakeout, root_symbol="MES"), tag=None
+            )
+        assert res_fk == []
+        row = await store.get_outbox_alert(c5_id)
+        assert row is not None
+        assert row.status == "PENDING"
+    finally:
+        await up_http.aclose()
+        await tg_http.aclose()
         store.close()
 
 
