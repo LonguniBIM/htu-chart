@@ -6625,33 +6625,94 @@ class SqliteStore:
             op_default_class=PriorityClass.P0,
         )
 
-    def _mark_outbox_delivered_sync(self, alert_id: int, now_utc: int) -> bool:
+    def _mark_outbox_delivered_sync(
+        self,
+        alert_id: int,
+        now_utc: int,
+        *,
+        delivered_direction: str | None = None,
+        delivered_payload_text: str | None = None,
+    ) -> bool:
         safe_id = _validate_sqlite_int64(alert_id, "alert_id")
         safe_now = _validate_sqlite_int64(now_utc, "now_utc")
+        if (delivered_direction is None) != (delivered_payload_text is None):
+            raise ValueError(
+                "delivered_direction and delivered_payload_text must both be provided or both None"
+            )
         with self._lock:
             conn = self._ensure_conn_locked()
-            cursor = conn.execute(
-                """
-                UPDATE alert_outbox
-                SET status = 'DELIVERED',
-                    attempt_count = attempt_count + 1,
-                    delivered_at_utc = ?,
-                    updated_at_utc = ?,
-                    last_error = NULL
-                WHERE id = ? AND status = 'PENDING'
-                """,
-                (safe_now, safe_now, safe_id),
-            )
+            if delivered_direction is not None and delivered_payload_text is not None:
+                clean_dir = delivered_direction.strip().upper()
+                row = conn.execute(
+                    """
+                    SELECT direction, strategy_version
+                    FROM alert_outbox
+                    WHERE id = ? AND status = 'PENDING'
+                    """,
+                    (safe_id,),
+                ).fetchone()
+                if row is None:
+                    self._in_flight_outbox_ids.discard(safe_id)
+                    return False
+                new_ver = (
+                    str(row["strategy_version"])
+                    if str(row["direction"]) == clean_dir
+                    else f"{row['strategy_version']}:deliv:{uuid.uuid4().hex[:8]}"
+                )
+                cursor = conn.execute(
+                    """
+                    UPDATE alert_outbox
+                    SET status = 'DELIVERED',
+                        attempt_count = attempt_count + 1,
+                        delivered_at_utc = ?,
+                        updated_at_utc = ?,
+                        last_error = NULL,
+                        direction = ?,
+                        payload_text = ?,
+                        strategy_version = ?
+                    WHERE id = ? AND status = 'PENDING'
+                    """,
+                    (
+                        safe_now,
+                        safe_now,
+                        clean_dir,
+                        delivered_payload_text,
+                        new_ver,
+                        safe_id,
+                    ),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    UPDATE alert_outbox
+                    SET status = 'DELIVERED',
+                        attempt_count = attempt_count + 1,
+                        delivered_at_utc = ?,
+                        updated_at_utc = ?,
+                        last_error = NULL
+                    WHERE id = ? AND status = 'PENDING'
+                    """,
+                    (safe_now, safe_now, safe_id),
+                )
             conn.commit()
             self._in_flight_outbox_ids.discard(safe_id)
             return cursor.rowcount == 1
 
-    async def mark_outbox_delivered(self, alert_id: int, now_utc: int) -> bool:
+    async def mark_outbox_delivered(
+        self,
+        alert_id: int,
+        now_utc: int,
+        *,
+        delivered_direction: str | None = None,
+        delivered_payload_text: str | None = None,
+    ) -> bool:
         """Transition a PENDING outbox alert to terminal DELIVERED state."""
         return await self._run_arbiter(
             self._mark_outbox_delivered_sync,
             alert_id,
             now_utc,
+            delivered_direction=delivered_direction,
+            delivered_payload_text=delivered_payload_text,
             op_default_class=PriorityClass.P0,
         )
 

@@ -1181,7 +1181,12 @@ class AlertService:
             done_now = self._clock()
 
             if result.ok:
-                await self._sqlite.mark_outbox_delivered(fresh.id, done_now)
+                await self._sqlite.mark_outbox_delivered(
+                    fresh.id,
+                    done_now,
+                    delivered_direction=fresh.direction,
+                    delivered_payload_text=fresh.payload_text,
+                )
                 self._last_error = None
                 return "DELIVERED"
 

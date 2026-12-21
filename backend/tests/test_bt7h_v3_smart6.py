@@ -1153,10 +1153,21 @@ async def test_inflight_dispatch_prevents_reclass_expiry_and_double_send(tmp_pat
         release_mark_delivered = asyncio.Event()
         orig_mark_delivered = store.mark_outbox_delivered
 
-        async def _paused_mark_delivered(outbox_id: int, delivered_at_utc: int) -> bool:
+        async def _paused_mark_delivered(
+            outbox_id: int,
+            delivered_at_utc: int,
+            *,
+            delivered_direction: str | None = None,
+            delivered_payload_text: str | None = None,
+        ) -> bool:
             entered_mark_delivered.set()
             await release_mark_delivered.wait()
-            return await orig_mark_delivered(outbox_id, delivered_at_utc)
+            return await orig_mark_delivered(
+                outbox_id,
+                delivered_at_utc,
+                delivered_direction=delivered_direction,
+                delivered_payload_text=delivered_payload_text,
+            )
 
         with patch.object(store, "mark_outbox_delivered", side_effect=_paused_mark_delivered):
             dispatch_task = asyncio.create_task(alert_svc.process_once())
@@ -1218,6 +1229,8 @@ async def test_inflight_dispatch_prevents_reclass_expiry_and_double_send(tmp_pat
         assert len(await store.list_outbox_alerts()) == 1
         delivered = await store.get_outbox_alert(first_outbox_id)
         assert delivered is not None and delivered.status == "DELIVERED"
+        assert delivered.direction == "LONG"
+        assert delivered.payload_text == sent_payloads[0]
     finally:
         release_send.set()
         release_mark_delivered.set()
@@ -1806,5 +1819,88 @@ async def test_same_case_same_close_refreshes_ohlcv_and_preserves_excursions(
         assert ev.mae_1bar_ticks == 6.0
         assert ev.horizon_1bar_complete is True
         assert ev.observed_historical is True
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_delivered_audit_preserves_sent_direction_on_inflight_flip(
+    tmp_path: Path,
+) -> None:
+    """BT7H-P1-001 / P2-001: DELIVERED row retains the exact direction/payload sent to Telegram."""
+    store = SqliteStore(tmp_path / "meta.db")
+    store.initialize()
+    try:
+        t1 = _et_ts(2026, 11, 10, 9, 0)
+        _, t1_close = bucket_bounds(t1, "135m", root_symbol="MES")
+        zone = _sample_zone("LOW", zone_id="z-deliv-audit", activated_at_close_utc=t1)
+        evt_id = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=zone.contract_id,
+            calculation_version="bt7h_v3",
+            zone_id=zone.zone_id,
+            bar_135m_time_utc=t1,
+        )
+        bar = OHLCVBar(t1, 5995.0, 5996.0, 5985.0, 5988.0, 100.0, is_closed=True)
+        initial = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone.contract_id,
+            zone=zone,
+            case_type="CASE_6A_CLOSE_BREAK_INSIDE",
+            curr_135m=bar,
+            bar_135m_close_utc=t1_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="LONG",
+            payload_text="6A LONG actually sent",
+            created_at_utc=t1_close + 1,
+            expires_at_utc=t1_close + 3600,
+        )
+        assert initial.outbox_result is not None
+        outbox_id = initial.outbox_result.record.id
+        acquired = await store.acquire_pending_outbox_for_dispatch(outbox_id)
+        assert acquired is not None
+
+        # In-flight reclass updates SQLite PENDING row to 6B SHORT.
+        reclass = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone.contract_id,
+            zone=zone,
+            case_type="CASE_6B_CLOSE_BREAK_OUTSIDE",
+            curr_135m=bar,
+            bar_135m_close_utc=t1_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="SHORT",
+            payload_text="6B SHORT persisted while sending",
+            created_at_utc=t1_close + 2,
+            expires_at_utc=t1_close + 3600,
+        )
+        assert reclass.outbox_result is not None
+        assert reclass.outbox_result.record.direction == "SHORT"
+
+        # send_message succeeded with acquired (LONG / 6A); DELIVERED audit row must match it.
+        ok = await store.mark_outbox_delivered(
+            outbox_id,
+            t1_close + 3,
+            delivered_direction=acquired.direction,
+            delivered_payload_text=acquired.payload_text,
+        )
+        assert ok is True
+        delivered = await store.get_outbox_alert(outbox_id)
+        assert delivered is not None
+        assert delivered.status == "DELIVERED"
+        assert delivered.direction == "LONG"
+        assert delivered.payload_text == "6A LONG actually sent"
+        assert ":deliv:" in delivered.strategy_version
     finally:
         store.close()
