@@ -1981,7 +1981,7 @@ function abortPaneScopedControllers(paneId: string): AbortedPaneOps {
 const defaultIndicatorEnsureKeys = new Set<string>();
 const defaultIndicatorEnsureControllersByPane = new Map<
   string,
-  { dedupKey: string; controller: AbortController }
+  { inFlightScopeKey: string; dedupKey: string; controller: AbortController }
 >();
 const indicatorHydratedBootIdByPane = new Map<string, string | null>();
 
@@ -5719,6 +5719,10 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       if (loadedIndicators === undefined) {
         return [];
       }
+      const hydrationEntry = stateAtStart.hydrationByPane[paneId];
+      if (hydrationEntry?.status !== "hydrated") {
+        return [];
+      }
       const workspacePane = stateAtStart.workspaceContext?.panes.find(
         (p) => p.pane_id === paneId,
       );
@@ -5732,7 +5736,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       if (activeBootId !== null) {
         const hydratedBootId =
           indicatorHydratedBootIdByPane.get(paneId) ??
-          stateAtStart.hydrationByPane[paneId]?.bootId ??
+          hydrationEntry.bootId ??
           null;
         if (hydratedBootId !== activeBootId) {
           return [];
@@ -5740,7 +5744,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       }
       const bootId = activeBootId ?? "default";
       const capturedGen = paneScopeGen.get(paneId) ?? 0;
-      const capturedHydrationGen = stateAtStart.hydrationByPane[paneId]?.gen ?? null;
+      const capturedMtfCtx = resolvePaneMtfContext(paneId, stateAtStart);
+      const capturedPlaybackMode = capturedMtfCtx.playbackMode;
+      const capturedReplayCursorTime = capturedMtfCtx.replayCursorTime;
       const targetScopeKey =
         paneTrackMeta.get(paneId)?.scopeKey ??
         (workspacePane !== undefined
@@ -5751,14 +5757,29 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               live_mode: workspacePane.live_mode,
             })
           : undefined);
-      const dedupKey = `${paneId}|${requestEpoch}|${bootId}|${targetScopeKey ?? "no-scope"}|${capturedGen}|${capturedHydrationGen ?? "none"}`;
-      if (defaultIndicatorEnsureKeys.has(dedupKey)) {
+      const matchesHydrationScope = (
+        hydrationScopeKey: string,
+        scopeKey: string | undefined,
+      ): boolean =>
+        scopeKey === undefined ||
+        hydrationScopeKey.length === 0 ||
+        hydrationScopeKey === scopeKey ||
+        hydrationScopeKey.endsWith(`|${scopeKey}`);
+      if (!matchesHydrationScope(hydrationEntry.scopeKey, targetScopeKey)) {
         return [];
       }
+      const inFlightScopeKey = `${paneId}|${requestEpoch}|${bootId}|${targetScopeKey ?? "no-scope"}`;
+      const dedupKey = `${inFlightScopeKey}|${capturedGen}`;
 
       const prevActive = defaultIndicatorEnsureControllersByPane.get(paneId);
-      if (prevActive !== undefined && prevActive.dedupKey !== dedupKey) {
+      if (prevActive !== undefined) {
+        if (prevActive.inFlightScopeKey === inFlightScopeKey) {
+          return [];
+        }
         prevActive.controller.abort();
+      }
+      if (defaultIndicatorEnsureKeys.has(dedupKey)) {
+        return [];
       }
 
       const existingIds = new Set(loadedIndicators.map((item) => item.indicator_id));
@@ -5781,10 +5802,26 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       }
 
       const controller = new AbortController();
-      defaultIndicatorEnsureControllersByPane.set(paneId, { dedupKey, controller });
+      defaultIndicatorEnsureControllersByPane.set(paneId, {
+        inFlightScopeKey,
+        dedupKey,
+        controller,
+      });
       const appliedIds: string[] = [];
       let completedCleanly = false;
       let hadFailure = false;
+
+      const shouldSkipPreset = (indicatorId: string): boolean => {
+        const cur = get();
+        return (
+          (cur.dismissedDefaultIndicatorsByPane[paneId] ?? []).includes(
+            indicatorId,
+          ) ||
+          (cur.indicatorsByPane[paneId] ?? []).some(
+            (item) => item.indicator_id === indicatorId,
+          )
+        );
+      };
 
       const isStale = (): boolean => {
         const cur = get();
@@ -5797,8 +5834,15 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         ) {
           return true;
         }
-        const curHydrationGen = cur.hydrationByPane[paneId]?.gen ?? null;
-        if (capturedHydrationGen !== null && curHydrationGen !== capturedHydrationGen) {
+        const curHydration = cur.hydrationByPane[paneId];
+        if (curHydration?.status !== "hydrated") {
+          return true;
+        }
+        const curMtfCtx = resolvePaneMtfContext(paneId, cur);
+        if (
+          curMtfCtx.playbackMode !== capturedPlaybackMode ||
+          curMtfCtx.replayCursorTime !== capturedReplayCursorTime
+        ) {
           return true;
         }
         const curWsPane = cur.workspaceContext?.panes.find((p) => p.pane_id === paneId);
@@ -5812,6 +5856,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
                 live_mode: curWsPane.live_mode,
               })
             : undefined);
+        if (!matchesHydrationScope(curHydration.scopeKey, curScopeKey ?? targetScopeKey)) {
+          return true;
+        }
         return (
           curScopeKey !== undefined &&
           targetScopeKey !== undefined &&
@@ -5829,17 +5876,10 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           if (typeof specIndicatorId !== "string" || specIndicatorId.length === 0) {
             continue;
           }
-          const curState = get();
-          if (
-            (curState.dismissedDefaultIndicatorsByPane[paneId] ?? []).includes(
-              specIndicatorId,
-            ) ||
-            (curState.indicatorsByPane[paneId] ?? []).some(
-              (item) => item.indicator_id === specIndicatorId,
-            )
-          ) {
+          if (shouldSkipPreset(specIndicatorId)) {
             continue;
           }
+          const curState = get();
 
           try {
             const validated = await validateAgentIndicator(
@@ -5858,11 +5898,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               hadFailure = true;
               continue;
             }
-            if (
-              (get().dismissedDefaultIndicatorsByPane[paneId] ?? []).includes(
-                specIndicatorId,
-              )
-            ) {
+            if (shouldSkipPreset(specIndicatorId)) {
               continue;
             }
 
@@ -5876,6 +5912,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
                 repaint_allowed: false,
                 spec_digest: validated.spec_digest,
                 contract_id: contractId,
+                ...(capturedReplayCursorTime !== null
+                  ? { replay_cursor_time: capturedReplayCursorTime }
+                  : {}),
                 include_mtf_table: false,
               },
               controller.signal,
@@ -5887,11 +5926,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               hadFailure = true;
               continue;
             }
-            if (
-              (get().dismissedDefaultIndicatorsByPane[paneId] ?? []).includes(
-                specIndicatorId,
-              )
-            ) {
+            if (shouldSkipPreset(specIndicatorId)) {
               continue;
             }
 
@@ -5906,6 +5941,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
                 spec_digest: previewed.spec_digest,
                 preview_token: previewed.preview_token,
                 contract_id: contractId,
+                ...(capturedReplayCursorTime !== null
+                  ? { replay_cursor_time: capturedReplayCursorTime }
+                  : {}),
                 include_mtf_table: false,
               },
               controller.signal,
@@ -5916,11 +5954,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             if (res === undefined || res.mode !== "live_indicator") {
               continue;
             }
-            if (
-              (get().dismissedDefaultIndicatorsByPane[paneId] ?? []).includes(
-                specIndicatorId,
-              )
-            ) {
+            if (shouldSkipPreset(specIndicatorId)) {
               continue;
             }
 

@@ -1429,7 +1429,7 @@ export function App() {
     }
     const agentState = useAgentStore.getState();
     for (const pane of activeLayout.panes) {
-      if (agentHydrationByPane[pane.pane_id]?.status === "hydrated") {
+      if (agentState.hydrationByPane[pane.pane_id]?.status === "hydrated") {
         void agentState.ensureDefaultIndicatorsForPane(pane.pane_id);
       }
     }
