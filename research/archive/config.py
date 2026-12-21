@@ -9,6 +9,7 @@ import sys
 from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import psutil
 
@@ -44,8 +45,20 @@ class ConfigError(ValueError):
     """Raised when archive configuration, path isolation, or thread policy is invalid."""
 
 
+ResourceGuardReason = Literal["RSS_LIMIT", "DISK_LOW", "RAM_LOW"]
+
+
 class ResourceGuardError(RuntimeError):
     """Raised when process RSS, free RAM, or free disk falls outside safe limits."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        reason: ResourceGuardReason | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason: ResourceGuardReason | None = reason
 
 
 def ensure_backend_engine_on_path(repo_root: Path | None = None) -> Path:
@@ -169,6 +182,11 @@ def _paths_overlap(a: Path, b: Path) -> bool:
     return norm_a == norm_b or norm_a.is_relative_to(norm_b) or norm_b.is_relative_to(norm_a)
 
 
+def default_external_alert_dir(warehouse_dir: Path) -> Path:
+    """Return sibling directory strictly outside ``warehouse_dir`` for external alert fence/journal."""
+    return warehouse_dir.parent / f"{warehouse_dir.name}_external_alerts"
+
+
 @dataclass(frozen=True)
 class ArchiveConfig:
     """Validated immutable configuration for WP1A local research archive."""
@@ -185,6 +203,15 @@ class ArchiveConfig:
     min_free_disk_bytes: int = DEFAULT_MIN_FREE_DISK_BYTES
     min_free_ram_bytes: int = DEFAULT_MIN_FREE_RAM_BYTES
     lock_timeout_sec: float = DEFAULT_LOCK_TIMEOUT_SEC
+    external_alert_dir: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.external_alert_dir is None:
+            object.__setattr__(
+                self,
+                "external_alert_dir",
+                default_external_alert_dir(self.warehouse_dir),
+            )
 
     @property
     def locks_dir(self) -> Path:
@@ -292,6 +319,7 @@ def load_archive_config(
     mirror_dir: str | Path | None = None,
     gdrive_backup_dir: str | Path | None = None,
     source_data_dir: str | Path | None = None,
+    external_alert_dir: str | Path | None = None,
 ) -> ArchiveConfig:
     """Load and strictly validate canonical paths and resource limits."""
     enforce_polars_thread_env()
@@ -381,13 +409,46 @@ def load_archive_config(
     if lock_timeout_sec < 0:
         raise ConfigError(f"BT7H_LOCK_TIMEOUT_SEC must be >= 0, got {lock_timeout_sec}")
 
+    raw_min_ram = active_env.get("BT7H_MIN_FREE_RAM_BYTES")
+    if raw_min_ram is not None and raw_min_ram.strip() != "":
+        try:
+            min_free_ram_bytes = int(raw_min_ram.strip())
+        except ValueError as exc:
+            raise ConfigError(
+                f"BT7H_MIN_FREE_RAM_BYTES must be a positive integer, got {raw_min_ram!r}"
+            ) from exc
+        if min_free_ram_bytes <= 0:
+            raise ConfigError(
+                f"BT7H_MIN_FREE_RAM_BYTES must be > 0, got {min_free_ram_bytes}"
+            )
+    else:
+        min_free_ram_bytes = DEFAULT_MIN_FREE_RAM_BYTES
+
+    raw_ext_alert = (
+        external_alert_dir
+        if external_alert_dir is not None
+        else active_env.get("BT7H_EXTERNAL_ALERT_DIR")
+    )
+    if raw_ext_alert is not None and str(raw_ext_alert).strip() != "":
+        eff_external_alert_dir = _normalize_path(raw_ext_alert)
+    else:
+        eff_external_alert_dir = default_external_alert_dir(eff_warehouse_dir)
+
+    if _paths_overlap(eff_external_alert_dir, eff_warehouse_dir):
+        raise ConfigError(
+            "Path isolation violation: BT7H_EXTERNAL_ALERT_DIR "
+            f"({eff_external_alert_dir}) overlaps BT7H_WAREHOUSE_DIR ({eff_warehouse_dir})."
+        )
+
     return ArchiveConfig(
         repo_root=eff_repo_root,
         source_data_dir=eff_source_data_dir,
         warehouse_dir=eff_warehouse_dir,
         mirror_dir=eff_mirror_dir,
         gdrive_backup_dir=eff_gdrive_dir,
+        min_free_ram_bytes=min_free_ram_bytes,
         lock_timeout_sec=lock_timeout_sec,
+        external_alert_dir=eff_external_alert_dir,
     )
 
 
@@ -425,17 +486,21 @@ def check_resource_guards(
     if eff_rss >= config.rss_stop_bytes:
         raise ResourceGuardError(
             f"Process RSS {eff_rss} bytes reached/exceeded stop threshold "
-            f"{config.rss_stop_bytes} bytes (4 GiB)."
+            f"{config.rss_stop_bytes} bytes (4 GiB).",
+            reason="RSS_LIMIT",
         )
     if eff_disk < config.min_free_disk_bytes:
         raise ResourceGuardError(
             f"Warehouse free disk {eff_disk} bytes below minimum guard "
-            f"{config.min_free_disk_bytes} bytes (10 GiB)."
+            f"{config.min_free_disk_bytes} bytes (10 GiB).",
+            reason="DISK_LOW",
         )
     if eff_ram < config.min_free_ram_bytes:
+        ram_gib = config.min_free_ram_bytes / float(1024**3)
         raise ResourceGuardError(
             f"Available OS RAM {eff_ram} bytes below minimum reserve "
-            f"{config.min_free_ram_bytes} bytes (2 GiB)."
+            f"{config.min_free_ram_bytes} bytes ({ram_gib:g} GiB).",
+            reason="RAM_LOW",
         )
     return ResourceSnapshot(
         rss_bytes=eff_rss,

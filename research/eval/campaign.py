@@ -26,6 +26,23 @@ from research.archive.publisher import _atomic_write_json
 INSPECTED_OCT_DEC_2026_LABEL = "INSPECTED_OCT_DEC_2026"
 INSPECTED_OCT_DEC_2026_START_UTC = int(datetime(2026, 10, 1, 0, 0, 0, tzinfo=UTC).timestamp())
 INSPECTED_OCT_DEC_2026_END_UTC = int(datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC).timestamp())
+INSPECTED_OCT_DEC_2026_END_EXCLUSIVE_UTC = int(datetime(2027, 1, 1, 0, 0, 0, tzinfo=UTC).timestamp())
+CLEAN_OOS_2027_START_UTC = INSPECTED_OCT_DEC_2026_END_EXCLUSIVE_UTC
+
+OWNER_FROZEN_IG07_POLICY_SHA256 = (
+    "207092665568128a9abc5abef2c60f61182265e60caa1d059214a19b09210f57"
+)
+CAMPAIGN_ID_BT7H_V3_FUT_2027Q1 = "camp_bt7h_v3_fut_2027q1"
+CAMPAIGN_ID_BT7H_V3_FX_2027Q1 = "camp_bt7h_v3_fx_2027q1"
+
+CampaignWindowClass = Literal[
+    "PRE_WINDOW",
+    "INSPECTED_OCT_DEC_2026",
+    "INSPECTED_AD_HOC",
+    "PRE_ACTIVATION",
+    "CLEAN_OOS_2027",
+    "POST_WINDOW",
+]
 
 # Mandatory IG-07 configuration selector enums (SPEC §7.4)
 VALID_WR_REPRESENTATIONS: tuple[str, ...] = ("FRACTION_0_TO_1", "PERCENT_0_TO_100")
@@ -242,6 +259,82 @@ class CampaignEligibilityPolicy:
         return _sha256_text(self.policy_json)
 
 
+def build_owner_frozen_ig07_policy() -> CampaignEligibilityPolicy:
+    """Return the exact 17-field Owner-frozen IG-07 policy verified for v3 campaigns."""
+    return CampaignEligibilityPolicy(
+        wr_representation="FRACTION_0_TO_1",
+        retention_denominator_selector="BASELINE_DEPLOYED_FILLS",
+        paired_block_unit_selector="GLOBEX_TRADING_DAY",
+        mandatory_completeness_check=True,
+        zero_fill_policy="INSUFFICIENT_EVIDENCE",
+        min_wr_delta=0.04,
+        min_e_margin=0.05,
+        min_direct_e_delta=0.15,
+        max_wr_giveback=0.02,
+        max_opp_val_drop_usd=5.0,
+        min_retention_pct=60.0,
+        max_unresolved_pct=5.0,
+        max_asymmetric_unresolved_pct=2.0,
+        min_paired_blocks=10,
+        paired_test_name="PAIRED_BLOCK_SIGN_FLIP_PERMUTATION",
+        holm_alpha=0.1,
+        risk_budget_dollars=250.0,
+    )
+
+
+def classify_campaign_window(
+    decision_time_utc: int,
+    *,
+    frozen_at_utc: int,
+    activated_at_utc: int,
+    observation_cutoff_utc: int,
+    campaign_end_utc: int | None = None,
+    excluded_windows: Sequence[Any] = (),
+    existing_window_tag: str | None = None,
+) -> CampaignWindowClass:
+    """Unified 6-state UTC eligibility classifier with sticky inspection precedence (Candidate v9 §3.2)."""
+    ts = int(decision_time_utc)
+
+    # 1. Sticky inspection check (highest precedence)
+    if existing_window_tag == INSPECTED_OCT_DEC_2026_LABEL:
+        return "INSPECTED_OCT_DEC_2026"
+    if existing_window_tag == "INSPECTED_AD_HOC":
+        return "INSPECTED_AD_HOC"
+    if INSPECTED_OCT_DEC_2026_START_UTC <= ts < INSPECTED_OCT_DEC_2026_END_EXCLUSIVE_UTC:
+        return "INSPECTED_OCT_DEC_2026"
+    for entry in excluded_windows:
+        if isinstance(entry, (list, tuple)):
+            if len(entry) == 3:
+                label, start_ts, end_ts = str(entry[0]), int(entry[1]), int(entry[2])
+            elif len(entry) == 2:
+                label, start_ts, end_ts = "INSPECTED_AD_HOC", int(entry[0]), int(entry[1])
+            else:
+                continue
+            if start_ts <= ts < end_ts:
+                return (
+                    "INSPECTED_OCT_DEC_2026"
+                    if label == INSPECTED_OCT_DEC_2026_LABEL
+                    else "INSPECTED_AD_HOC"
+                )
+
+    # 2. Pre-window
+    if ts < INSPECTED_OCT_DEC_2026_START_UTC:
+        return "PRE_WINDOW"
+
+    # 3. Pre-activation
+    if ts < max(CLEAN_OOS_2027_START_UTC, int(frozen_at_utc), int(activated_at_utc)):
+        return "PRE_ACTIVATION"
+
+    # 4. Post-window
+    if ts > int(observation_cutoff_utc) or (
+        campaign_end_utc is not None and ts >= int(campaign_end_utc)
+    ):
+        return "POST_WINDOW"
+
+    # 5. Clean OOS 2027+
+    return "CLEAN_OOS_2027"
+
+
 @dataclass(frozen=True)
 class EvaluationCampaignRecord:
     """Frozen evaluation_campaigns record (SPEC §7.1, §8)."""
@@ -255,10 +348,17 @@ class EvaluationCampaignRecord:
     champion_policy_id: str
     champion_policy_sha256: str
     challenger_policy_ids: tuple[str, ...]
-    excluded_windows: tuple[str, ...]
+    excluded_windows: tuple[Any, ...]
     eligibility_policy: CampaignEligibilityPolicy
     frozen_at_utc: int | None
     created_at_utc: int
+    root_symbols: tuple[str, ...] = ()
+    activated_at_utc: int | None = None
+    campaign_end_utc: int | None = None
+    provider: str = "topstepx"
+    live_mode: bool = False
+    source_kind: str = "native"
+    archive_timeframe: str = "15m"
 
     def to_catalog_dict(self) -> dict[str, Any]:
         comp = self.eligibility_policy.validate_completeness()
@@ -272,7 +372,9 @@ class EvaluationCampaignRecord:
             "champion_policy_id": self.champion_policy_id,
             "champion_policy_sha256": self.champion_policy_sha256,
             "challenger_policy_ids_json": json.dumps(list(self.challenger_policy_ids)),
-            "excluded_windows_json": json.dumps(list(self.excluded_windows)),
+            "excluded_windows_json": json.dumps(
+                [list(w) if isinstance(w, tuple) else w for w in self.excluded_windows]
+            ),
             "eligibility_policy_json": self.eligibility_policy.policy_json,
             "eligibility_policy_sha256": self.eligibility_policy.policy_sha256,
             "wr_representation": self.eligibility_policy.wr_representation,
@@ -282,6 +384,13 @@ class EvaluationCampaignRecord:
             "policy_complete": comp.is_complete,
             "frozen_at_utc": self.frozen_at_utc,
             "created_at_utc": self.created_at_utc,
+            "root_symbols_json": json.dumps(list(self.root_symbols)) if self.root_symbols else None,
+            "activated_at_utc": self.activated_at_utc,
+            "campaign_end_utc": self.campaign_end_utc,
+            "provider": self.provider,
+            "live_mode": self.live_mode,
+            "source_kind": self.source_kind,
+            "archive_timeframe": self.archive_timeframe,
         }
 
 
@@ -296,7 +405,14 @@ def freeze_evaluation_campaign(
     champion_policy_sha256: str,
     challenger_policy_ids: Sequence[str],
     eligibility_policy: CampaignEligibilityPolicy,
-    extra_excluded_windows: Sequence[str] = (),
+    extra_excluded_windows: Sequence[Any] = (),
+    root_symbols: Sequence[str] = (),
+    activated_at_utc: int | None = None,
+    campaign_end_utc: int | None = None,
+    provider: str = "topstepx",
+    live_mode: bool = False,
+    source_kind: str = "native",
+    archive_timeframe: str = "15m",
     now_utc: int | None = None,
 ) -> EvaluationCampaignRecord:
     """Freeze an immutable evaluation campaign; fails closed if IG-07 policy is incomplete."""
@@ -307,7 +423,27 @@ def freeze_evaluation_campaign(
             f"(INSUFFICIENT_EVIDENCE): {'; '.join(comp.reasons)}"
         )
     ts = int(datetime.now(UTC).timestamp()) if now_utc is None else int(now_utc)
-    excluded = tuple(dict.fromkeys([INSPECTED_OCT_DEC_2026_LABEL, *extra_excluded_windows]))
+    if any(isinstance(w, (list, tuple)) for w in extra_excluded_windows):
+        excluded: tuple[Any, ...] = tuple(
+            [
+                (
+                    INSPECTED_OCT_DEC_2026_LABEL,
+                    INSPECTED_OCT_DEC_2026_START_UTC,
+                    INSPECTED_OCT_DEC_2026_END_EXCLUSIVE_UTC,
+                ),
+                *[
+                    tuple(w) if isinstance(w, list) else w
+                    for w in extra_excluded_windows
+                    if not (
+                        isinstance(w, (list, tuple))
+                        and len(w) == 3
+                        and str(w[0]) == INSPECTED_OCT_DEC_2026_LABEL
+                    )
+                ],
+            ]
+        )
+    else:
+        excluded = tuple(dict.fromkeys([INSPECTED_OCT_DEC_2026_LABEL, *extra_excluded_windows]))
     return EvaluationCampaignRecord(
         campaign_id=campaign_id.strip(),
         campaign_name=campaign_name.strip(),
@@ -322,6 +458,103 @@ def freeze_evaluation_campaign(
         eligibility_policy=eligibility_policy,
         frozen_at_utc=ts,
         created_at_utc=ts,
+        root_symbols=tuple(r.strip().upper() for r in root_symbols if r.strip()),
+        activated_at_utc=int(activated_at_utc) if activated_at_utc is not None else None,
+        campaign_end_utc=int(campaign_end_utc) if campaign_end_utc is not None else None,
+        provider=provider.strip().lower(),
+        live_mode=bool(live_mode),
+        source_kind=source_kind.strip(),
+        archive_timeframe=archive_timeframe.strip().lower(),
+    )
+
+
+def build_v3_fut_campaign(
+    *,
+    data_manifest_sha256: str,
+    champion_policy_sha256: str,
+    activated_at_utc: int | None = None,
+    now_utc: int | None = None,
+    extra_excluded_windows: Sequence[tuple[str, int, int]] = (),
+) -> EvaluationCampaignRecord:
+    """Build frozen ``camp_bt7h_v3_fut_2027q1`` campaign with open-ended 2027+ horizon (OD-1)."""
+    from research.features.policies import (
+        FUT_ROOTS,
+        POLICY_ID_CHAL_V3_FUT_GATE_STRICT,
+        POLICY_ID_CHAMPION_V3_FUT,
+    )
+    from research.sim.profiles import PROFILE_ID_TOPSTEP_50K_COMBINE_DLL1000_V2_FX
+
+    return freeze_evaluation_campaign(
+        campaign_id=CAMPAIGN_ID_BT7H_V3_FUT_2027Q1,
+        campaign_name="BT_7H v3 FUT Clean OOS 2027+",
+        profile_id=PROFILE_ID_TOPSTEP_50K_COMBINE_DLL1000_V2_FX,
+        data_manifest_sha256=data_manifest_sha256,
+        schema_version="bt7h_v3",
+        champion_policy_id=POLICY_ID_CHAMPION_V3_FUT,
+        champion_policy_sha256=champion_policy_sha256,
+        challenger_policy_ids=(POLICY_ID_CHAL_V3_FUT_GATE_STRICT,),
+        eligibility_policy=build_owner_frozen_ig07_policy(),
+        extra_excluded_windows=[
+            (
+                INSPECTED_OCT_DEC_2026_LABEL,
+                INSPECTED_OCT_DEC_2026_START_UTC,
+                INSPECTED_OCT_DEC_2026_END_EXCLUSIVE_UTC,
+            ),
+            *extra_excluded_windows,
+        ],
+        root_symbols=FUT_ROOTS,
+        activated_at_utc=activated_at_utc,
+        campaign_end_utc=None,
+        provider="topstepx",
+        live_mode=False,
+        source_kind="native",
+        archive_timeframe="15m",
+        now_utc=now_utc,
+    )
+
+
+def build_v3_fx_campaign(
+    *,
+    data_manifest_sha256: str,
+    champion_policy_sha256: str,
+    activated_at_utc: int | None = None,
+    now_utc: int | None = None,
+    extra_excluded_windows: Sequence[tuple[str, int, int]] = (),
+) -> EvaluationCampaignRecord:
+    """Build frozen ``camp_bt7h_v3_fx_2027q1`` campaign with open-ended 2027+ horizon (OD-1)."""
+    from research.features.policies import (
+        FX_ROOTS,
+        POLICY_ID_CHAL_V3_FX_TM405_ALIGN,
+        POLICY_ID_CHAMPION_V3_FX,
+    )
+    from research.sim.profiles import PROFILE_ID_TOPSTEP_50K_COMBINE_DLL1000_V2_FX
+
+    return freeze_evaluation_campaign(
+        campaign_id=CAMPAIGN_ID_BT7H_V3_FX_2027Q1,
+        campaign_name="BT_7H v3 FX Clean OOS 2027+",
+        profile_id=PROFILE_ID_TOPSTEP_50K_COMBINE_DLL1000_V2_FX,
+        data_manifest_sha256=data_manifest_sha256,
+        schema_version="bt7h_v3",
+        champion_policy_id=POLICY_ID_CHAMPION_V3_FX,
+        champion_policy_sha256=champion_policy_sha256,
+        challenger_policy_ids=(POLICY_ID_CHAL_V3_FX_TM405_ALIGN,),
+        eligibility_policy=build_owner_frozen_ig07_policy(),
+        extra_excluded_windows=[
+            (
+                INSPECTED_OCT_DEC_2026_LABEL,
+                INSPECTED_OCT_DEC_2026_START_UTC,
+                INSPECTED_OCT_DEC_2026_END_EXCLUSIVE_UTC,
+            ),
+            *extra_excluded_windows,
+        ],
+        root_symbols=FX_ROOTS,
+        activated_at_utc=activated_at_utc,
+        campaign_end_utc=None,
+        provider="topstepx",
+        live_mode=False,
+        source_kind="native",
+        archive_timeframe="15m",
+        now_utc=now_utc,
     )
 
 

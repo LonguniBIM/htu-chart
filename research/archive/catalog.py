@@ -481,6 +481,10 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         exit_reason VARCHAR NOT NULL,
         ambiguous_1m_bar BOOLEAN NOT NULL,
         created_at_utc BIGINT NOT NULL,
+        source_generation_id VARCHAR,
+        resolved_generation_id VARCHAR,
+        window_tag VARCHAR,
+        outcome_available_at_utc BIGINT,
         PRIMARY KEY (
             campaign_id,
             run_id,
@@ -569,7 +573,14 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         mandatory_completeness_check BOOLEAN NOT NULL,
         policy_complete BOOLEAN NOT NULL,
         frozen_at_utc BIGINT,
-        created_at_utc BIGINT NOT NULL
+        created_at_utc BIGINT NOT NULL,
+        root_symbols_json VARCHAR,
+        activated_at_utc BIGINT,
+        campaign_end_utc BIGINT,
+        provider VARCHAR,
+        live_mode BOOLEAN,
+        source_kind VARCHAR,
+        archive_timeframe VARCHAR
     )
     """,
     """
@@ -705,10 +716,27 @@ def open_catalog(
     )
 
 
+_MIGRATION_STATEMENTS: tuple[str, ...] = (
+    "ALTER TABLE action_outcomes ADD COLUMN IF NOT EXISTS source_generation_id VARCHAR",
+    "ALTER TABLE action_outcomes ADD COLUMN IF NOT EXISTS resolved_generation_id VARCHAR",
+    "ALTER TABLE action_outcomes ADD COLUMN IF NOT EXISTS window_tag VARCHAR",
+    "ALTER TABLE action_outcomes ADD COLUMN IF NOT EXISTS outcome_available_at_utc BIGINT",
+    "ALTER TABLE evaluation_campaigns ADD COLUMN IF NOT EXISTS root_symbols_json VARCHAR",
+    "ALTER TABLE evaluation_campaigns ADD COLUMN IF NOT EXISTS activated_at_utc BIGINT",
+    "ALTER TABLE evaluation_campaigns ADD COLUMN IF NOT EXISTS campaign_end_utc BIGINT",
+    "ALTER TABLE evaluation_campaigns ADD COLUMN IF NOT EXISTS provider VARCHAR",
+    "ALTER TABLE evaluation_campaigns ADD COLUMN IF NOT EXISTS live_mode BOOLEAN",
+    "ALTER TABLE evaluation_campaigns ADD COLUMN IF NOT EXISTS source_kind VARCHAR",
+    "ALTER TABLE evaluation_campaigns ADD COLUMN IF NOT EXISTS archive_timeframe VARCHAR",
+)
+
+
 def ensure_archive_schema(conn: duckdb.DuckDBPyConnection) -> None:
-    """Create the 9 archive-only DuckDB tables if absent."""
+    """Create archive DuckDB tables if absent and apply idempotent additive R1 migrations."""
     for ddl in _DDL_STATEMENTS:
         conn.execute(ddl)
+    for alter_sql in _MIGRATION_STATEMENTS:
+        conn.execute(alter_sql)
 
 
 def seed_contract_lifecycle(conn: duckdb.DuckDBPyConnection, *, now_utc: int | None = None) -> None:
@@ -1798,19 +1826,42 @@ def project_action_outcome_to_catalog(
             actual_entry_to_stop_risk_dollars, entry_gap_risk_delta_dollars,
             stop_gap_overrun_dollars, gross_pnl_dollars, commission_dollars,
             net_pnl_dollars, net_r_deployed, opportunity_budget_return,
-            outcome_status, exit_reason, ambiguous_1m_bar, created_at_utc
+            outcome_status, exit_reason, ambiguous_1m_bar, created_at_utc,
+            source_generation_id, resolved_generation_id, window_tag, outcome_available_at_utc
         )
         VALUES (
             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?
         )
         ON CONFLICT (campaign_id, run_id, event_id, policy_id, entry_timeframe, rr_target)
         DO UPDATE SET
+            entry_bar_utc = excluded.entry_bar_utc,
+            exit_bar_utc = excluded.exit_bar_utc,
+            actual_open = excluded.actual_open,
+            actual_entry_fill = excluded.actual_entry_fill,
+            actual_sl_price = excluded.actual_sl_price,
+            actual_fill_to_stop_ticks = excluded.actual_fill_to_stop_ticks,
+            tp_ticks = excluded.tp_ticks,
+            tp_price = excluded.tp_price,
+            exit_fill = excluded.exit_fill,
+            actual_entry_to_stop_risk_dollars = excluded.actual_entry_to_stop_risk_dollars,
+            entry_gap_risk_delta_dollars = excluded.entry_gap_risk_delta_dollars,
+            stop_gap_overrun_dollars = excluded.stop_gap_overrun_dollars,
+            gross_pnl_dollars = excluded.gross_pnl_dollars,
+            commission_dollars = excluded.commission_dollars,
+            net_pnl_dollars = excluded.net_pnl_dollars,
+            net_r_deployed = excluded.net_r_deployed,
+            opportunity_budget_return = excluded.opportunity_budget_return,
             outcome_status = excluded.outcome_status,
             exit_reason = excluded.exit_reason,
-            net_pnl_dollars = excluded.net_pnl_dollars,
-            net_r_deployed = excluded.net_r_deployed
+            ambiguous_1m_bar = excluded.ambiguous_1m_bar,
+            outcome_available_at_utc = excluded.outcome_available_at_utc,
+            resolved_generation_id = excluded.resolved_generation_id
+        WHERE action_outcomes.outcome_status = 'DATA_UNRESOLVED'
+          AND action_outcomes.exit_reason = 'PENDING_HORIZON_INCOMPLETE'
+          AND action_outcomes.resolved_generation_id IS NULL
         """,
         [
             str(record["campaign_id"]),
@@ -1863,6 +1914,10 @@ def project_action_outcome_to_catalog(
             str(record["exit_reason"]),
             bool(record["ambiguous_1m_bar"]),
             int(record["created_at_utc"]),
+            record.get("source_generation_id"),
+            record.get("resolved_generation_id"),
+            record.get("window_tag"),
+            record.get("outcome_available_at_utc"),
         ],
     )
 
@@ -1997,13 +2052,22 @@ def project_evaluation_campaign_to_catalog(
             eligibility_policy_json, eligibility_policy_sha256,
             wr_representation, retention_denominator_selector,
             paired_block_unit_selector, mandatory_completeness_check,
-            policy_complete, frozen_at_utc, created_at_utc
+            policy_complete, frozen_at_utc, created_at_utc,
+            root_symbols_json, activated_at_utc, campaign_end_utc,
+            provider, live_mode, source_kind, archive_timeframe
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (campaign_id) DO UPDATE SET
             status = excluded.status,
             policy_complete = excluded.policy_complete,
-            frozen_at_utc = excluded.frozen_at_utc
+            frozen_at_utc = excluded.frozen_at_utc,
+            root_symbols_json = COALESCE(excluded.root_symbols_json, evaluation_campaigns.root_symbols_json),
+            activated_at_utc = COALESCE(excluded.activated_at_utc, evaluation_campaigns.activated_at_utc),
+            campaign_end_utc = excluded.campaign_end_utc,
+            provider = COALESCE(excluded.provider, evaluation_campaigns.provider),
+            live_mode = COALESCE(excluded.live_mode, evaluation_campaigns.live_mode),
+            source_kind = COALESCE(excluded.source_kind, evaluation_campaigns.source_kind),
+            archive_timeframe = COALESCE(excluded.archive_timeframe, evaluation_campaigns.archive_timeframe)
         """,
         [
             str(record["campaign_id"]),
@@ -2025,6 +2089,13 @@ def project_evaluation_campaign_to_catalog(
             bool(record["policy_complete"]),
             record.get("frozen_at_utc"),
             int(record["created_at_utc"]),
+            record.get("root_symbols_json"),
+            record.get("activated_at_utc"),
+            record.get("campaign_end_utc"),
+            record.get("provider"),
+            record.get("live_mode"),
+            record.get("source_kind"),
+            record.get("archive_timeframe"),
         ],
     )
 

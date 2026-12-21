@@ -751,6 +751,93 @@ def _read_causal_feature_records(config: ArchiveConfig) -> list[dict[str, Any]]:
     return records
 
 
+def _compute_shadow_commit_sha256(outcomes: Sequence[dict[str, Any]]) -> str:
+    canonical = json.dumps(list(outcomes), sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return _sha256_bytes(canonical.encode("utf-8"))
+
+
+def _read_shadow_commit_outcomes(sim_dir: Path) -> list[dict[str, Any]]:
+    """Load ``sim/shadow_commits/<campaign_id>/commit_*.json`` in strict ``(campaign_id, revision_seq ASC)`` order."""
+    shadow_root = sim_dir / "shadow_commits"
+    if not shadow_root.is_dir():
+        return []
+
+    by_campaign: dict[str, list[dict[str, Any]]] = {}
+    for path in shadow_root.rglob("commit_*.json"):
+        if not path.is_file():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise PublishError(f"Shadow commit file is not a JSON object: {path}")
+        schema_ver = data.get("schema_version")
+        if schema_ver != "bt7h.sim.shadow_commit.v1":
+            raise PublishError(f"Unsupported shadow commit schema_version {schema_ver!r} in {path}")
+        campaign_id = data.get("campaign_id")
+        rev_seq = data.get("revision_seq")
+        commit_id = data.get("commit_id")
+        commit_sha = data.get("commit_sha256")
+        outcomes = data.get("action_outcomes")
+        if (
+            not isinstance(campaign_id, str)
+            or not campaign_id.strip()
+            or isinstance(rev_seq, bool)
+            or not isinstance(rev_seq, int)
+            or rev_seq < 1
+            or not isinstance(commit_id, str)
+            or not commit_id.strip()
+            or not isinstance(commit_sha, str)
+            or not isinstance(outcomes, list)
+        ):
+            raise PublishError(f"Malformed shadow commit envelope in {path}")
+        expected_sha = _compute_shadow_commit_sha256(outcomes)
+        if commit_sha != expected_sha:
+            raise PublishError(
+                f"Shadow commit SHA-256 mismatch in {path}: expected {expected_sha}, got {commit_sha}"
+            )
+        by_campaign.setdefault(campaign_id, []).append(data)
+
+    ordered_outcomes: list[dict[str, Any]] = []
+    for campaign_id in sorted(by_campaign):
+        commits = by_campaign[campaign_id]
+        revs_seen: set[int] = set()
+        for entry in commits:
+            rev = int(entry["revision_seq"])
+            if rev in revs_seen:
+                raise PublishError(
+                    f"Duplicate shadow commit revision_seq={rev} for campaign {campaign_id}"
+                )
+            revs_seen.add(rev)
+        commits.sort(key=lambda c: int(c["revision_seq"]))
+
+        prev_rev: int | None = None
+        prev_commit_id: str | None = None
+        for entry in commits:
+            rev = int(entry["revision_seq"])
+            entry_prev_id = entry.get("prev_commit_id")
+            if prev_rev is not None:
+                if rev != prev_rev + 1:
+                    raise PublishError(
+                        f"Non-contiguous shadow commit revision_seq for {campaign_id}: "
+                        f"expected {prev_rev + 1}, got {rev}"
+                    )
+                if entry_prev_id != prev_commit_id:
+                    raise PublishError(
+                        f"Broken shadow commit prev_commit_id chain for {campaign_id} rev={rev}: "
+                        f"expected {prev_commit_id!r}, got {entry_prev_id!r}"
+                    )
+            else:
+                if rev == 1 and entry_prev_id is not None:
+                    raise PublishError(
+                        f"Genesis shadow commit rev=1 for {campaign_id} must have prev_commit_id=None"
+                    )
+            prev_rev = rev
+            prev_commit_id = str(entry["commit_id"])
+            ordered_outcomes.extend(
+                item for item in entry["action_outcomes"] if isinstance(item, dict)
+            )
+    return ordered_outcomes
+
+
 def _read_sim_records(config: ArchiveConfig) -> dict[str, list[dict[str, Any]]]:
     buckets: dict[str, list[dict[str, Any]]] = {
         "account_cost_profiles": [],
@@ -762,8 +849,11 @@ def _read_sim_records(config: ArchiveConfig) -> dict[str, list[dict[str, Any]]]:
     }
     if not config.sim_dir.is_dir():
         return buckets
+    shadow_root = config.sim_dir / "shadow_commits"
     for path in sorted(config.sim_dir.rglob("*.json")):
         if not path.is_file():
+            continue
+        if shadow_root in path.parents:
             continue
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
@@ -772,6 +862,7 @@ def _read_sim_records(config: ArchiveConfig) -> dict[str, list[dict[str, Any]]]:
             items = data.get(key)
             if isinstance(items, list):
                 buckets[key].extend(item for item in items if isinstance(item, dict))
+    buckets["action_outcomes"].extend(_read_shadow_commit_outcomes(config.sim_dir))
     return buckets
 
 

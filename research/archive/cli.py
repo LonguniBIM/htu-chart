@@ -62,7 +62,7 @@ from research.roll.rollover import RolloverError
 
 ensure_backend_engine_on_path()
 
-from app.engine.instruments import validate_root_symbol  # noqa: E402 - EXEMPT(path helper precedes engine import, expires=2027-12-31, approved=LongDang)
+from app.engine.instruments import ALL_ROOT_SYMBOLS, infer_root_symbol, validate_root_symbol  # noqa: E402 - EXEMPT(path helper precedes engine import, expires=2027-12-31, approved=LongDang)
 from app.engine.ohlcv import OHLCVBar  # noqa: E402 - EXEMPT(path helper precedes engine import, expires=2027-12-31, approved=LongDang)
 from app.engine.session_calendar import (  # noqa: E402 - EXEMPT(path helper precedes engine import, expires=2027-12-31, approved=LongDang)
     bucket_bounds,
@@ -77,6 +77,39 @@ DEFAULT_CONTRACTS = (
     "CON.F.US.MGC.G27",
 )
 DEFAULT_TIMEFRAMES = ("1m", "5m", "15m")
+
+
+def discover_archive_contracts(
+    source_data_dir: Path,
+    *,
+    provider: str = "topstepx",
+    live_mode: bool = False,
+) -> tuple[str, ...]:
+    """Discover all contract directories under ``data/parquet/<provider>/<mode>/`` across all 7 roots.
+
+    Resolves TopstepX FX aliases (``EU6/BP6/DA6`` -> ``6E/6B/6A``) via ``infer_root_symbol``
+    and returns sorted contract IDs. Only directories containing at least one ``*.parquet`` file
+    are included.
+    """
+    mode_label = "live" if live_mode else "sim"
+    root_dir = Path(source_data_dir) / "parquet" / provider.strip().lower() / mode_label
+    if not root_dir.is_dir():
+        return ()
+
+    allowed_roots = set(ALL_ROOT_SYMBOLS)
+    discovered: set[str] = set()
+    for entry in root_dir.iterdir():
+        if not entry.is_dir():
+            continue
+        contract_id = entry.name.strip().upper()
+        if not contract_id:
+            continue
+        canonical_root = infer_root_symbol(contract_id)
+        if canonical_root not in allowed_roots:
+            continue
+        if any(p.is_file() for p in entry.glob("*.parquet")):
+            discovered.add(contract_id)
+    return tuple(sorted(discovered))
 
 
 def _parse_staging_import_arg(spec: str) -> tuple[str, str, Path]:
@@ -464,7 +497,11 @@ def run_status(config: ArchiveConfig) -> dict[str, Any]:
 def _add_sync_capture_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--provider", default="topstepx")
     p.add_argument("--live-mode", choices=("sim", "live"), default="sim")
-    p.add_argument("--contracts", default=",".join(DEFAULT_CONTRACTS))
+    p.add_argument(
+        "--contracts",
+        default=None,
+        help="Comma-separated contract IDs; defaults to dynamic 7-root discovery (fallback DEFAULT_CONTRACTS)",
+    )
     p.add_argument("--timeframes", default=",".join(DEFAULT_TIMEFRAMES))
     p.add_argument("--capture-horizon-utc", type=int, default=None)
     p.add_argument(
@@ -618,7 +655,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = run_init(config)
             code = 0
         elif args.command in ("sync", "supersede"):
-            contracts = [c.strip() for c in args.contracts.split(",") if c.strip()]
+            is_live = args.live_mode == "live"
+            if args.contracts:
+                contracts = [c.strip() for c in args.contracts.split(",") if c.strip()]
+            else:
+                discovered = discover_archive_contracts(
+                    config.source_data_dir,
+                    provider=args.provider,
+                    live_mode=is_live,
+                )
+                contracts = list(discovered) if discovered else list(DEFAULT_CONTRACTS)
             timeframes = [t.strip() for t in args.timeframes.split(",") if t.strip()]
             staging = [_parse_staging_import_arg(s) for s in args.staging_import]
             probe_path = Path(args.probe_report) if args.probe_report else None
@@ -626,7 +672,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = run_sync(
                 config,
                 provider=args.provider,
-                live_mode=(args.live_mode == "live"),
+                live_mode=is_live,
                 contracts=contracts,
                 timeframes=timeframes,
                 capture_horizon_utc=args.capture_horizon_utc,

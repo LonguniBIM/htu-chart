@@ -30,6 +30,7 @@ from app.engine.session_calendar import (  # noqa: E402 - EXEMPT(path helper pre
 )
 
 PROFILE_ID_TOPSTEP_50K_COMBINE_DLL1000_V1 = "topstep_50k_combine_dll1000_v1"
+PROFILE_ID_TOPSTEP_50K_COMBINE_DLL1000_V2_FX = "topstep_50k_combine_dll1000_v2_fx"
 
 
 @dataclass(frozen=True)
@@ -139,6 +140,36 @@ def build_topstep_50k_combine_profile(*, created_at_utc: int = 0) -> AccountCost
             "MNQ": 1.22,
             "MYM": 1.22,
             "MGC": 1.92,
+        },
+        created_at_utc=created_at_utc,
+    )
+
+
+def build_topstep_50k_combine_v2_fx_profile(*, created_at_utc: int = 0) -> AccountCostProfile:
+    """Return the Owner-locked OD-2 profile ``topstep_50k_combine_dll1000_v2_fx`` (Candidate v9)."""
+    return AccountCostProfile(
+        profile_id=PROFILE_ID_TOPSTEP_50K_COMBINE_DLL1000_V2_FX,
+        program_name="Topstep $50K Trading Combine ($1,000 DLL Enabled, v2 FX)",
+        starting_balance=50_000.0,
+        dll_enabled=True,
+        dll_dollars=1_000.0,
+        mll_dollars=2_000.0,
+        account_max_contracts=50,
+        account_official_close_et="16:10",
+        account_liquidation_start_et="16:08",
+        operational_buffer_sec=180,
+        risk_budget_dollars=250.0,
+        entry_slip_ticks=1,
+        stop_slip_ticks=1,
+        liquidation_slip_ticks=1,
+        round_turn_fees={
+            "MES": 1.22,
+            "MNQ": 1.22,
+            "MYM": 1.22,
+            "MGC": 1.92,
+            "6E": 4.22,
+            "6B": 4.22,
+            "6A": 4.22,
         },
         created_at_utc=created_at_utc,
     )
