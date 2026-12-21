@@ -1179,48 +1179,48 @@ class AlertService:
                 fresh.payload_text,
                 parse_mode="HTML" if use_html else None,
             )
-        finally:
-            self._sqlite.clear_outbox_in_flight(fresh.id)
-        done_now = self._clock()
+            done_now = self._clock()
 
-        if result.ok:
-            await self._sqlite.mark_outbox_delivered(fresh.id, done_now)
-            self._last_error = None
-            return "DELIVERED"
+            if result.ok:
+                await self._sqlite.mark_outbox_delivered(fresh.id, done_now)
+                self._last_error = None
+                return "DELIVERED"
 
-        if result.permanent_failure:
+            if result.permanent_failure:
+                safe_err = self._redact(
+                    result.error or f"Telegram permanent failure ({result.status_code})"
+                )
+                await self._sqlite.mark_outbox_failed(
+                    fresh.id,
+                    done_now,
+                    safe_err,
+                    increment_attempt=True,
+                )
+                self._last_error = safe_err
+                return "FAILED"
+
             safe_err = self._redact(
-                result.error or f"Telegram permanent failure ({result.status_code})"
-            )
-            await self._sqlite.mark_outbox_failed(
-                fresh.id,
-                done_now,
-                safe_err,
-                increment_attempt=True,
+                result.error or f"Telegram transient failure ({result.status_code})"
             )
             self._last_error = safe_err
-            return "FAILED"
-
-        safe_err = self._redact(
-            result.error or f"Telegram transient failure ({result.status_code})"
-        )
-        self._last_error = safe_err
-        delay_sec = self._compute_retry_delay_sec(
-            fresh.attempt_count,
-            result.retry_after_sec,
-        )
-        remaining = max(0, fresh.expires_at_utc - done_now)
-        next_attempt_at_utc = done_now + min(delay_sec, remaining)
-        new_status = await self._sqlite.mark_outbox_retry(
-            fresh.id,
-            done_now,
-            next_attempt_at_utc,
-            safe_err,
-        )
-        if new_status is not None:
-            return new_status
-        current = await self._sqlite.get_outbox_alert(fresh.id)
-        return current.status if current is not None else "FAILED"
+            delay_sec = self._compute_retry_delay_sec(
+                fresh.attempt_count,
+                result.retry_after_sec,
+            )
+            remaining = max(0, fresh.expires_at_utc - done_now)
+            next_attempt_at_utc = done_now + min(delay_sec, remaining)
+            new_status = await self._sqlite.mark_outbox_retry(
+                fresh.id,
+                done_now,
+                next_attempt_at_utc,
+                safe_err,
+            )
+            if new_status is not None:
+                return new_status
+            current = await self._sqlite.get_outbox_alert(fresh.id)
+            return current.status if current is not None else "FAILED"
+        finally:
+            self._sqlite.clear_outbox_in_flight(fresh.id)
 
     async def process_once(self, limit: int = 20) -> DispatchCycleStats:
         """Expire stale rows and deliver due PENDING outbox alerts without holding batch lock."""

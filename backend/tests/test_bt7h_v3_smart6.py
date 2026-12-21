@@ -1148,35 +1148,70 @@ async def test_inflight_dispatch_prevents_reclass_expiry_and_double_send(tmp_pat
             TopstepAuthService(settings, up_http),
             clock=lambda: t1_close + 10,
         )
-        dispatch_task = asyncio.create_task(alert_svc.process_once())
-        await asyncio.wait_for(entered_send.wait(), timeout=2.0)
+        entered_mark_delivered = asyncio.Event()
+        release_mark_delivered = asyncio.Event()
+        orig_mark_delivered = store.mark_outbox_delivered
 
-        # While first_outbox_id is actively in flight, reclassify 6A -> 6B.
-        reclass = await store.record_bt7h_live_event_and_claim_outbox(
-            event_id=evt_id,
-            provider="topstepx",
-            live_mode=True,
-            symbol="MES",
-            contract_id=zone.contract_id,
-            zone=zone,
-            case_type="CASE_6B_CLOSE_BREAK_OUTSIDE",
-            curr_135m=bar_6b,
-            bar_135m_close_utc=t1_close,
-            snapshot=_sample_snapshot(),
-            strategy_id="bt7h_135m_revert",
-            strategy_version="bt7h_v3",
-            direction="SHORT",
-            payload_text="6B must not double send",
-            created_at_utc=t1_close + 11,
-            expires_at_utc=t1_close + 3600,
-        )
-        assert reclass.outbox_result is not None
-        assert reclass.outbox_result.inserted is False
-        assert reclass.outbox_result.record.id == first_outbox_id
-        assert reclass.claim.outbox_id == first_outbox_id
+        async def _paused_mark_delivered(outbox_id: int, delivered_at_utc: int) -> bool:
+            entered_mark_delivered.set()
+            await release_mark_delivered.wait()
+            return await orig_mark_delivered(outbox_id, delivered_at_utc)
 
-        release_send.set()
-        stats = await dispatch_task
+        with patch.object(store, "mark_outbox_delivered", side_effect=_paused_mark_delivered):
+            dispatch_task = asyncio.create_task(alert_svc.process_once())
+            await asyncio.wait_for(entered_send.wait(), timeout=2.0)
+
+            # While first_outbox_id is actively in send_message, reclassify 6A -> 6B.
+            reclass = await store.record_bt7h_live_event_and_claim_outbox(
+                event_id=evt_id,
+                provider="topstepx",
+                live_mode=True,
+                symbol="MES",
+                contract_id=zone.contract_id,
+                zone=zone,
+                case_type="CASE_6B_CLOSE_BREAK_OUTSIDE",
+                curr_135m=bar_6b,
+                bar_135m_close_utc=t1_close,
+                snapshot=_sample_snapshot(),
+                strategy_id="bt7h_135m_revert",
+                strategy_version="bt7h_v3",
+                direction="SHORT",
+                payload_text="6B must not double send during send",
+                created_at_utc=t1_close + 11,
+                expires_at_utc=t1_close + 3600,
+            )
+            assert reclass.outbox_result is not None
+            assert reclass.outbox_result.inserted is False
+            assert reclass.outbox_result.record.id == first_outbox_id
+            assert reclass.claim.outbox_id == first_outbox_id
+
+            # Release send_message and pause BEFORE mark_outbox_delivered commits.
+            release_send.set()
+            await asyncio.wait_for(entered_mark_delivered.wait(), timeout=2.0)
+            reclass_post_send = await store.record_bt7h_live_event_and_claim_outbox(
+                event_id=evt_id,
+                provider="topstepx",
+                live_mode=True,
+                symbol="MES",
+                contract_id=zone.contract_id,
+                zone=zone,
+                case_type="CASE_6A_CLOSE_BREAK_INSIDE",
+                curr_135m=bar_6a,
+                bar_135m_close_utc=t1_close,
+                snapshot=_sample_snapshot(),
+                strategy_id="bt7h_135m_revert",
+                strategy_version="bt7h_v3",
+                direction="LONG",
+                payload_text="6A must not double send before DELIVERED",
+                created_at_utc=t1_close + 12,
+                expires_at_utc=t1_close + 3600,
+            )
+            assert reclass_post_send.outbox_result is not None
+            assert reclass_post_send.outbox_result.inserted is False
+            assert reclass_post_send.outbox_result.record.id == first_outbox_id
+
+            release_mark_delivered.set()
+            stats = await dispatch_task
         assert stats.delivered == 1
         assert len(sent_payloads) == 1
         assert len(await store.list_outbox_alerts()) == 1
@@ -1184,6 +1219,7 @@ async def test_inflight_dispatch_prevents_reclass_expiry_and_double_send(tmp_pat
         assert delivered is not None and delivered.status == "DELIVERED"
     finally:
         release_send.set()
+        release_mark_delivered.set()
         await tg_http.aclose()
         await up_http.aclose()
         store.close()
@@ -1239,3 +1275,131 @@ def test_historical_scan_sync_case_6b_outside_cont_asymmetric_mfe_mae() -> None:
     assert flags["break_invalidation_timing"] == "same_405m_close"
     assert ev.mfe_1bar_ticks == pytest.approx(40.0)
     assert ev.mae_1bar_ticks == pytest.approx(20.0)
+
+
+async def test_reclass_preserves_ttl_retry_budget_and_resets_same_close_flip(
+    tmp_path: Path,
+) -> None:
+    """P1-002 / P1-003: Reclass keeps orig TTL/attempts; 6A->6B on same bar_close resets MFE."""
+    store = SqliteStore(tmp_path / "meta.db")
+    store.initialize()
+    try:
+        t1 = _et_ts(2026, 11, 10, 9, 0)
+        _, t1_close = bucket_bounds(t1, "135m", root_symbol="MES")
+        orig_expires = t1_close + 60
+
+        # (a) Reclassify before orig_expires preserves orig_expires and orig_attempts/max_attempts.
+        z_a = _sample_zone("LOW", zone_id="z-ttl-keep", activated_at_close_utc=t1)
+        bar_same_close = OHLCVBar(t1, 5995.0, 5996.0, 5985.0, 5988.0, 100.0, is_closed=True)
+        evt_a = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=z_a.contract_id,
+            calculation_version="bt7h_v3",
+            zone_id=z_a.zone_id,
+            bar_135m_time_utc=t1,
+        )
+        r_a1 = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_a,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=z_a.contract_id,
+            zone=z_a,
+            case_type="CASE_6A_CLOSE_BREAK_INSIDE",
+            curr_135m=bar_same_close,
+            bar_135m_close_utc=t1_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="LONG",
+            payload_text="6A initial",
+            created_at_utc=t1_close + 1,
+            expires_at_utc=orig_expires,
+            max_attempts=5,
+        )
+        assert r_a1.outbox_result is not None
+        out_a1_id = r_a1.outbox_result.record.id
+        with sqlite3.connect(tmp_path / "meta.db") as conn:
+            conn.execute(
+                "UPDATE alert_outbox SET attempt_count = 2 WHERE id = ?",
+                (out_a1_id,),
+            )
+            conn.commit()
+        # Seed historical MFE/MAE on exact same bar_close.
+        await store.upsert_bt7h_historical_events_batch(
+            [
+                Bt7hHistoricalEventInput(
+                    event_id=evt_a,
+                    provider="topstepx",
+                    live_mode=True,
+                    symbol="MES",
+                    contract_id=z_a.contract_id,
+                    calculation_version="bt7h_v3",
+                    zone=z_a,
+                    case_type="CASE_6A_CLOSE_BREAK_INSIDE",
+                    curr_135m=bar_same_close,
+                    bar_135m_close_utc=t1_close,
+                    snapshot=_sample_snapshot(),
+                    updated_at_utc=t1_close + 5,
+                    mfe_1bar_ticks=15.0,
+                    mae_1bar_ticks=7.0,
+                    horizon_1bar_complete=True,
+                )
+            ]
+        )
+
+        r_a2 = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_a,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=z_a.contract_id,
+            zone=z_a,
+            case_type="CASE_6B_CLOSE_BREAK_OUTSIDE",
+            curr_135m=bar_same_close,
+            bar_135m_close_utc=t1_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="SHORT",
+            payload_text="6B same-close reclass",
+            created_at_utc=t1_close + 10,
+            expires_at_utc=t1_close + 7200,
+            max_attempts=9,
+        )
+        assert r_a2.outbox_result is not None
+        assert r_a2.outbox_result.inserted is True
+        assert r_a2.outbox_result.record.expires_at_utc == orig_expires
+        assert r_a2.outbox_result.record.attempt_count == 2
+        assert r_a2.outbox_result.record.max_attempts == 5
+        # Same bar_close FADE -> CONT direction flip MUST still clear MFE/MAE.
+        assert r_a2.event.mfe_1bar_ticks is None
+        assert r_a2.event.mae_1bar_ticks is None
+        assert r_a2.event.observed_historical is False
+
+        # (b) Reclassify at/after orig_expires marks expired and inserts NO replacement PENDING row.
+        r_a3 = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_a,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=z_a.contract_id,
+            zone=z_a,
+            case_type="CASE_6A_CLOSE_BREAK_INSIDE",
+            curr_135m=bar_same_close,
+            bar_135m_close_utc=t1_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="LONG",
+            payload_text="6A after TTL",
+            created_at_utc=orig_expires,
+            expires_at_utc=orig_expires + 3600,
+        )
+        assert r_a3.outbox_result is not None
+        assert r_a3.outbox_result.inserted is False
+        assert r_a3.outbox_result.record.status == "EXPIRED"
+        assert await store.list_outbox_alerts(status="PENDING") == []
+    finally:
+        store.close()

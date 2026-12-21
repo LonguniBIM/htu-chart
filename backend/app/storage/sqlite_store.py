@@ -10374,57 +10374,53 @@ class SqliteStore:
                         and outbox_id not in self._in_flight_outbox_ids
                         and (existing_case_changed or existing_dir_changed)
                     ):
-                        conn.execute(
-                            """
-                            UPDATE alert_outbox
-                            SET status = 'EXPIRED',
-                                updated_at_utc = ?,
-                                last_error = 'Superseded by BT_7H live reclassification'
-                            WHERE id = ? AND status = 'PENDING'
-                            """,
-                            (safe_created, outbox_id),
-                        )
-                        replacement_ver = f"{outbox_strategy_version}:reclass:{outbox_id}"
-                        new_cursor = conn.execute(
-                            """
-                            INSERT OR IGNORE INTO alert_outbox (
-                                strategy_id, strategy_version, live_mode, contract_id, timeframe,
-                                bar_time, direction, alert_kind, payload_text, status,
-                                attempt_count, max_attempts, created_at_utc, expires_at_utc,
-                                next_attempt_at_utc, delivered_at_utc, updated_at_utc, last_error
-                            ) VALUES (
-                                ?, ?, ?, ?, '135m', ?, ?, 'ENTRY', ?, 'PENDING',
-                                0, ?, ?, ?, ?, NULL, ?, NULL
+                        orig_expires = int(existing_outbox["expires_at_utc"])
+                        orig_attempts = int(existing_outbox["attempt_count"])
+                        orig_max_attempts = int(existing_outbox["max_attempts"])
+                        if safe_created >= orig_expires:
+                            conn.execute(
+                                """
+                                UPDATE alert_outbox
+                                SET status = 'EXPIRED',
+                                    updated_at_utc = ?,
+                                    last_error = 'Expired before BT_7H live reclassification'
+                                WHERE id = ? AND status = 'PENDING'
+                                """,
+                                (safe_created, outbox_id),
                             )
-                            """,
-                            (
-                                clean_strategy,
-                                replacement_ver,
-                                int(live_mode),
-                                clean_contract,
-                                safe_bar_time,
-                                clean_dir,
-                                payload_text,
-                                max_attempts,
-                                safe_created,
-                                safe_expires,
-                                safe_created,
-                                safe_created,
-                            ),
-                        )
-                        new_inserted = new_cursor.rowcount == 1
-                        if new_inserted and new_cursor.lastrowid is not None:
-                            new_outbox_row = conn.execute(
+                            expired_row = conn.execute(
                                 f"{self._ALERT_OUTBOX_SELECT} WHERE id = ?",
-                                (new_cursor.lastrowid,),
+                                (outbox_id,),
                             ).fetchone()
+                            if expired_row is not None:
+                                outbox_result = EnqueueAlertResult(
+                                    inserted=False,
+                                    record=self._row_to_alert_outbox_record(expired_row),
+                                )
                         else:
-                            new_outbox_row = conn.execute(
-                                f"""
-                                {self._ALERT_OUTBOX_SELECT}
-                                WHERE strategy_id = ? AND strategy_version = ? AND live_mode = ?
-                                  AND contract_id = ? AND timeframe = '135m'
-                                  AND bar_time = ? AND direction = ?
+                            conn.execute(
+                                """
+                                UPDATE alert_outbox
+                                SET status = 'EXPIRED',
+                                    updated_at_utc = ?,
+                                    last_error = 'Superseded by BT_7H live reclassification'
+                                WHERE id = ? AND status = 'PENDING'
+                                """,
+                                (safe_created, outbox_id),
+                            )
+                            replacement_ver = f"{outbox_strategy_version}:reclass:{outbox_id}"
+                            new_cursor = conn.execute(
+                                """
+                                INSERT OR IGNORE INTO alert_outbox (
+                                    strategy_id, strategy_version, live_mode, contract_id,
+                                    timeframe, bar_time, direction, alert_kind, payload_text,
+                                    status, attempt_count, max_attempts, created_at_utc,
+                                    expires_at_utc, next_attempt_at_utc, delivered_at_utc,
+                                    updated_at_utc, last_error
+                                ) VALUES (
+                                    ?, ?, ?, ?, '135m', ?, ?, 'ENTRY', ?, 'PENDING',
+                                    ?, ?, ?, ?, ?, NULL, ?, NULL
+                                )
                                 """,
                                 (
                                     clean_strategy,
@@ -10433,29 +10429,60 @@ class SqliteStore:
                                     clean_contract,
                                     safe_bar_time,
                                     clean_dir,
+                                    payload_text,
+                                    orig_attempts,
+                                    orig_max_attempts,
+                                    safe_created,
+                                    min(safe_expires, orig_expires),
+                                    safe_created,
+                                    safe_created,
                                 ),
+                            )
+                            new_inserted = new_cursor.rowcount == 1
+                            if new_inserted and new_cursor.lastrowid is not None:
+                                new_outbox_row = conn.execute(
+                                    f"{self._ALERT_OUTBOX_SELECT} WHERE id = ?",
+                                    (new_cursor.lastrowid,),
+                                ).fetchone()
+                            else:
+                                new_outbox_row = conn.execute(
+                                    f"""
+                                    {self._ALERT_OUTBOX_SELECT}
+                                    WHERE strategy_id = ? AND strategy_version = ? AND live_mode = ?
+                                      AND contract_id = ? AND timeframe = '135m'
+                                      AND bar_time = ? AND direction = ?
+                                    """,
+                                    (
+                                        clean_strategy,
+                                        replacement_ver,
+                                        int(live_mode),
+                                        clean_contract,
+                                        safe_bar_time,
+                                        clean_dir,
+                                    ),
+                                ).fetchone()
+                            if new_outbox_row is None:
+                                raise RuntimeError(
+                                    "Failed to read alert_outbox row after BT_7H reclassification"
+                                )
+                            outbox_id = int(new_outbox_row["id"])
+                            conn.execute(
+                                "UPDATE bt7h_zone_alert_claims SET outbox_id = ? WHERE id = ?",
+                                (outbox_id, int(claim_row["id"])),
+                            )
+                            claim_row = conn.execute(
+                                self._BT7H_CLAIMS_SELECT_BY_ID_SQL,
+                                (int(claim_row["id"]),),
                             ).fetchone()
-                        if new_outbox_row is None:
-                            raise RuntimeError(
-                                "Failed to read alert_outbox row after BT_7H reclassification"
+                            if claim_row is None:
+                                raise RuntimeError(
+                                    "Failed to re-read bt7h_zone_alert_claims "
+                                    "after reclassification"
+                                )
+                            outbox_result = EnqueueAlertResult(
+                                inserted=new_inserted,
+                                record=self._row_to_alert_outbox_record(new_outbox_row),
                             )
-                        outbox_id = int(new_outbox_row["id"])
-                        conn.execute(
-                            "UPDATE bt7h_zone_alert_claims SET outbox_id = ? WHERE id = ?",
-                            (outbox_id, int(claim_row["id"])),
-                        )
-                        claim_row = conn.execute(
-                            self._BT7H_CLAIMS_SELECT_BY_ID_SQL,
-                            (int(claim_row["id"]),),
-                        ).fetchone()
-                        if claim_row is None:
-                            raise RuntimeError(
-                                "Failed to re-read bt7h_zone_alert_claims after reclassification"
-                            )
-                        outbox_result = EnqueueAlertResult(
-                            inserted=new_inserted,
-                            record=self._row_to_alert_outbox_record(new_outbox_row),
-                        )
                     elif existing_outbox is not None:
                         outbox_result = EnqueueAlertResult(
                             inserted=False,
