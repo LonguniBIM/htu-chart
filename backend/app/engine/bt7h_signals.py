@@ -26,7 +26,7 @@ from app.engine.indicators import (
     format_gate_405m_cci_display,
     step_trend_magic,
 )
-from app.engine.instruments import infer_asset_class, infer_root_symbol
+from app.engine.instruments import AssetClass, infer_asset_class, infer_root_symbol
 from app.engine.ohlcv import DEFAULT_MAX_FUTURE_SKEW_SEC, OHLCVBar, validate_ohlcv_bar
 from app.engine.session_calendar import (
     NY_TZ,
@@ -45,9 +45,11 @@ BT7HCaseType = Literal[
     "CASE_3_MEDIUM_REVERSE",
     "CASE_4_WEAK_REVERSE",
     "CASE_5_POST_BREAK",
+    "CASE_6A_CLOSE_BREAK_INSIDE",
+    "CASE_6B_CLOSE_BREAK_OUTSIDE",
     "CASE_6_CLOSE_BREAK",
 ]
-BT7HClaimGroup = Literal["REVERSE", "BREAK"]
+BT7HClaimGroup = Literal["REVERSE", "BREAK", "UNIFIED"]
 BT7HBreakTiming = Literal["POST_BREAK", "CLOSE_BREAK"]
 BT7HSessionBucket = Literal["ASIA", "LONDON", "NY_RTH", "NY_PM"]
 
@@ -62,6 +64,21 @@ BT7H_REVERSE_CASES: frozenset[BT7HCaseType] = frozenset(
 BT7H_BREAK_CASES: frozenset[BT7HCaseType] = frozenset(
     {
         "CASE_5_POST_BREAK",
+        "CASE_6A_CLOSE_BREAK_INSIDE",
+        "CASE_6B_CLOSE_BREAK_OUTSIDE",
+        "CASE_6_CLOSE_BREAK",
+    }
+)
+BT7H_FADE_CASES: frozenset[BT7HCaseType] = frozenset(
+    {
+        *BT7H_REVERSE_CASES,
+        "CASE_6A_CLOSE_BREAK_INSIDE",
+    }
+)
+BT7H_CONT_CASES: frozenset[BT7HCaseType] = frozenset(
+    {
+        "CASE_5_POST_BREAK",
+        "CASE_6B_CLOSE_BREAK_OUTSIDE",
         "CASE_6_CLOSE_BREAK",
     }
 )
@@ -79,6 +96,8 @@ _CASE_COLOR_ICONS: dict[BT7HCaseType, str] = {
     "CASE_3_MEDIUM_REVERSE": "🟢",
     "CASE_4_WEAK_REVERSE": "🔵",
     "CASE_5_POST_BREAK": "🟣",
+    "CASE_6A_CLOSE_BREAK_INSIDE": "⚡",
+    "CASE_6B_CLOSE_BREAK_OUTSIDE": "🚀",
     "CASE_6_CLOSE_BREAK": "⚡",
 }
 
@@ -180,6 +199,8 @@ def _matching_bt7h_135m_cases(
     zone: BT7HZone,
     prev_135m: OHLCVBar,
     curr_135m: OHLCVBar,
+    *,
+    asset_class: AssetClass = "FUT",
 ) -> tuple[BT7HCaseType, ...]:
     """Evaluate all four BT_7H Case 1-4 predicates independently without short-circuiting."""
     if not isinstance(zone, BT7HZone):
@@ -188,6 +209,8 @@ def _matching_bt7h_135m_cases(
         raise ValueError("prev_135m must be an OHLCVBar")
     if not isinstance(curr_135m, OHLCVBar):
         raise ValueError("curr_135m must be an OHLCVBar")
+    if asset_class not in {"FUT", "FX"}:
+        raise ValueError(f"Unsupported asset_class: {asset_class!r}")
 
     if not prev_135m.is_closed or not curr_135m.is_closed:
         return ()
@@ -214,7 +237,7 @@ def _matching_bt7h_135m_cases(
             matches.append("CASE_2_STRONG_REVERSE")
         if (prev_close < mid or curr_open < mid) and not swept_from_above and curr_close > mid:
             matches.append("CASE_3_MEDIUM_REVERSE")
-        if prev_close < mid and curr_open <= mid and curr_close > curr_open and curr_close <= mid:
+        if asset_class == "FUT" and prev_close < mid and curr_close <= mid:
             matches.append("CASE_4_WEAK_REVERSE")
         return tuple(matches)
 
@@ -227,42 +250,51 @@ def _matching_bt7h_135m_cases(
             matches.append("CASE_2_STRONG_REVERSE")
         if (prev_close > mid or curr_open > mid) and not swept_from_below and curr_close < mid:
             matches.append("CASE_3_MEDIUM_REVERSE")
-        if prev_close > mid and curr_open >= mid and curr_close < curr_open and curr_close >= mid:
+        if asset_class == "FUT" and prev_close > mid and curr_close >= mid:
             matches.append("CASE_4_WEAK_REVERSE")
         return tuple(matches)
 
     raise ValueError(f"Unsupported zone.kind: {zone.kind!r}")
 
 
-def bt7h_claim_group_for_case(case_type: BT7HCaseType) -> BT7HClaimGroup:
-    """Return the independent per-zone alert claim group ('REVERSE' or 'BREAK') for a case."""
+def bt7h_claim_group_for_case(
+    case_type: BT7HCaseType,
+    *,
+    calculation_version: str = BT7H_CALCULATION_VERSION,
+) -> BT7HClaimGroup:
+    """Return per-zone alert claim group ('UNIFIED' for bt7h_v3, legacy 'REVERSE'/'BREAK' else)."""
+    if case_type not in BT7H_REVERSE_CASES and case_type not in BT7H_BREAK_CASES:
+        raise ValueError(f"Unsupported case_type: {case_type!r}")
+    if calculation_version.strip() == "bt7h_v3" and case_type != "CASE_6_CLOSE_BREAK":
+        return "UNIFIED"
     if case_type in BT7H_REVERSE_CASES:
         return "REVERSE"
-    if case_type in BT7H_BREAK_CASES:
-        return "BREAK"
-    raise ValueError(f"Unsupported case_type: {case_type!r}")
+    return "BREAK"
 
 
 def bt7h_direction_for_case(
     zone_kind: Literal["HIGH", "LOW"],
     case_type: BT7HCaseType,
 ) -> Literal["LONG", "SHORT"]:
-    """Return trade direction ('LONG' or 'SHORT') for a zone_kind and BT_7H case_type."""
+    """Return Smart-6 trade direction ('LONG' or 'SHORT') for a zone_kind and case_type."""
     if zone_kind not in {"HIGH", "LOW"}:
         raise ValueError(f"Unsupported zone_kind: {zone_kind!r}")
-    claim_group = bt7h_claim_group_for_case(case_type)
-    if claim_group == "REVERSE":
+    if case_type in BT7H_FADE_CASES:
         return "LONG" if zone_kind == "LOW" else "SHORT"
-    return "SHORT" if zone_kind == "LOW" else "LONG"
+    if case_type in BT7H_CONT_CASES:
+        return "SHORT" if zone_kind == "LOW" else "LONG"
+    raise ValueError(f"Unsupported case_type: {case_type!r}")
 
 
 def classify_bt7h_135m_case(
     zone: BT7HZone,
     prev_135m: OHLCVBar,
     curr_135m: OHLCVBar,
+    *,
+    asset_class: AssetClass = "FUT",
 ) -> BT7HCaseType | None:
     """Classify closed 135m revert against an eligible BT_7H zone across Cases 1-4."""
-    matches = _matching_bt7h_135m_cases(zone, prev_135m, curr_135m)
+    matches = _matching_bt7h_135m_cases(zone, prev_135m, curr_135m, asset_class=asset_class)
     if len(matches) > 1:
         raise RuntimeError(f"Overlapping BT_7H Case 1-4 predicates matched: {matches}")
     return matches[0] if matches else None
@@ -274,8 +306,15 @@ def classify_bt7h_135m_break_case(
     curr_135m: OHLCVBar,
     *,
     break_timing: BT7HBreakTiming,
-) -> Literal["CASE_5_POST_BREAK", "CASE_6_CLOSE_BREAK"] | None:
-    """Classify closed 135m breakout pullback against a freshly invalidated 405m BT_7H zone."""
+) -> (
+    Literal[
+        "CASE_5_POST_BREAK",
+        "CASE_6A_CLOSE_BREAK_INSIDE",
+        "CASE_6B_CLOSE_BREAK_OUTSIDE",
+    ]
+    | None
+):
+    """Classify closed 135m breakout against a freshly invalidated 405m BT_7H zone (Mode A)."""
     if not isinstance(zone, BT7HZone):
         raise ValueError("zone must be a BT7HZone")
     if not isinstance(prev_135m, OHLCVBar):
@@ -297,33 +336,31 @@ def classify_bt7h_135m_break_case(
 
     mid = float(zone.mid)
     prev_close = float(prev_135m.close)
-    curr_open = float(curr_135m.open)
     curr_high = float(curr_135m.high)
     curr_low = float(curr_135m.low)
     curr_close = float(curr_135m.close)
 
-    if zone.kind == "LOW":
-        close_ok = (curr_close <= mid) if break_timing == "POST_BREAK" else (curr_close < mid)
-        matched = (
-            prev_close < mid
-            and curr_open <= mid
-            and curr_close > curr_open
-            and close_ok
-            and curr_high >= float(zone.bot)
-        )
-    else:
-        close_ok = (curr_close >= mid) if break_timing == "POST_BREAK" else (curr_close > mid)
-        matched = (
-            prev_close > mid
-            and curr_open >= mid
-            and curr_close < curr_open
-            and close_ok
-            and curr_low <= float(zone.top)
-        )
+    if break_timing == "POST_BREAK":
+        if zone.kind == "LOW":
+            return "CASE_5_POST_BREAK" if (prev_close < mid and curr_close <= mid) else None
+        return "CASE_5_POST_BREAK" if (prev_close > mid and curr_close >= mid) else None
 
-    if not matched:
+    # CLOSE_BREAK (Mode A: OUTSIDE_ZONE split between 6A_INSIDE fade and 6B_OUTSIDE cont)
+    if zone.kind == "LOW":
+        if not (prev_close < mid and curr_close < mid):
+            return None
+        return (
+            "CASE_6A_CLOSE_BREAK_INSIDE"
+            if curr_high >= float(zone.bot)
+            else "CASE_6B_CLOSE_BREAK_OUTSIDE"
+        )
+    if not (prev_close > mid and curr_close > mid):
         return None
-    return "CASE_5_POST_BREAK" if break_timing == "POST_BREAK" else "CASE_6_CLOSE_BREAK"
+    return (
+        "CASE_6A_CLOSE_BREAK_INSIDE"
+        if curr_low <= float(zone.top)
+        else "CASE_6B_CLOSE_BREAK_OUTSIDE"
+    )
 
 
 def compute_bt7h_event_id(
@@ -917,7 +954,7 @@ def format_bt7h_telegram_message(
     zone_table = _build_zone_table(zone)
     tm_table = _build_tm_table(snapshot)
 
-    if bt7h_claim_group_for_case(case_type) == "BREAK":
+    if case_type in BT7H_BREAK_CASES:
         safe_direction = html.escape(bt7h_direction_for_case(zone.kind, case_type), quote=False)
         case_line = (
             f"{case_icon} {safe_case_type} · {safe_direction} (405m INVALIDATED)"

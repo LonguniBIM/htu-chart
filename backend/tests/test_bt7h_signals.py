@@ -147,8 +147,8 @@ def _closed_series(
         ("LOW", (6000, 6001, 5995, 5996), (5997, 6000.5, 5996.5, 6000), "CASE_4_WEAK_REVERSE"),
         # LOW non-match: prev.close == mid (not < mid), curr.low > mid
         ("LOW", (5998, 6001, 5997, 6000), (6001, 6004, 6000.5, 6003), None),
-        # LOW non-match: prev.close < mid, curr bearish with close <= mid
-        ("LOW", (6000, 6001, 5995, 5996), (5999, 6000, 5994, 5995), None),
+        # LOW Case 4 (v3 colorless/no-proximity): prev.close < mid, curr.close <= mid on FUT
+        ("LOW", (6000, 6001, 5995, 5996), (5999, 6000, 5994, 5995), "CASE_4_WEAK_REVERSE"),
         # BT_7H_HIGH Cases 1-4 + boundaries (symmetric mirror)
         ("HIGH", (5995, 5999, 5994, 5998), (5999, 6002, 5996, 5997), "CASE_1_SUPER_REVERSE"),
         # HIGH Case 1 boundary: high == mid, open < mid, close < open < mid
@@ -175,8 +175,8 @@ def _closed_series(
         ("HIGH", (6000, 6005, 5999, 6004), (6003, 6003.5, 5999.5, 6000), "CASE_4_WEAK_REVERSE"),
         # HIGH non-match: prev.close == mid (not > mid), curr.high < mid
         ("HIGH", (6002, 6003, 5999, 6000), (5999, 5999.5, 5996, 5997), None),
-        # HIGH non-match: prev.close > mid, curr bullish with close >= mid
-        ("HIGH", (6000, 6005, 5999, 6004), (6001, 6006, 6000, 6005), None),
+        # HIGH Case 4 (v3 colorless/no-proximity): prev.close > mid, curr.close >= mid on FUT
+        ("HIGH", (6000, 6005, 5999, 6004), (6001, 6006, 6000, 6005), "CASE_4_WEAK_REVERSE"),
     ],
 )
 def test_classify_bt7h_135m_case_matrix_and_boundaries(
@@ -243,15 +243,13 @@ def _assert_low_regime_invariants(
             assert curr_low > mid
     elif result == "CASE_4_WEAK_REVERSE":
         assert prev_close < mid
-        assert curr_open <= mid
-        assert curr_close > curr_open
         assert curr_close <= mid
     else:
         assert result is None
         if curr_close > mid:
             assert prev_close >= mid and curr_open >= mid and curr_low > mid
         else:
-            assert not (prev_close < mid and curr_open <= mid and curr_close > curr_open)
+            assert prev_close >= mid
 
 
 def _assert_high_regime_invariants(
@@ -284,15 +282,13 @@ def _assert_high_regime_invariants(
             assert curr_high < mid
     elif result == "CASE_4_WEAK_REVERSE":
         assert prev_close > mid
-        assert curr_open >= mid
-        assert curr_close < curr_open
         assert curr_close >= mid
     else:
         assert result is None
         if curr_close < mid:
             assert prev_close <= mid and curr_open <= mid and curr_high < mid
         else:
-            assert not (prev_close > mid and curr_open >= mid and curr_close < curr_open)
+            assert prev_close <= mid
 
 
 def test_classify_bt7h_135m_case_exhaustive_disjointness_reachability_and_symmetry() -> None:
@@ -393,7 +389,7 @@ def test_classify_bt7h_135m_case_fails_closed_on_overlapping_predicates(
     monkeypatch.setattr(
         bt7h_signals,
         "_matching_bt7h_135m_cases",
-        lambda _z, _p, _c: ("CASE_1_SUPER_REVERSE", "CASE_3_MEDIUM_REVERSE"),
+        lambda _z, _p, _c, **_kw: ("CASE_1_SUPER_REVERSE", "CASE_3_MEDIUM_REVERSE"),
     )
     with pytest.raises(RuntimeError, match="Overlapping BT_7H Case 1-4 predicates matched"):
         classify_bt7h_135m_case(zone, prev_bar, curr_bar)
@@ -1194,10 +1190,10 @@ def test_telegram_tm_table_open_right_no_jagged_border_red_repro() -> None:
 
 
 def test_bt7h_claim_group_and_direction_helpers() -> None:
-    """Contract: bt7h_claim_group_for_case partitions CASE_1..4 into REVERSE and CASE_5..6
-    into BREAK, and bt7h_direction_for_case inverts polarity on BREAK vs REVERSE.
+    """Contract: bt7h_claim_group_for_case returns UNIFIED for bt7h_v3 and legacy REVERSE/BREAK
+    for bt7h_v2; bt7h_direction_for_case enforces Smart-6 (6A FADE, 5/6B CONT).
 
-    Defect caught: Breakout signals mapped to REVERSE claim group or inverted trade direction.
+    Defect caught: Legacy claim group leak into bt7h_v3 or inverted Smart-6 trade direction.
     """
     for rev_case in (
         "CASE_1_SUPER_REVERSE",
@@ -1206,15 +1202,29 @@ def test_bt7h_claim_group_and_direction_helpers() -> None:
         "CASE_4_WEAK_REVERSE",
     ):
         c = cast(BT7HCaseType, rev_case)
-        assert bt7h_claim_group_for_case(c) == "REVERSE"
+        assert bt7h_claim_group_for_case(c) == "UNIFIED"
+        assert bt7h_claim_group_for_case(c, calculation_version="bt7h_v2") == "REVERSE"
         assert bt7h_direction_for_case("LOW", c) == "LONG"
         assert bt7h_direction_for_case("HIGH", c) == "SHORT"
 
-    for brk_case in ("CASE_5_POST_BREAK", "CASE_6_CLOSE_BREAK"):
+    assert bt7h_claim_group_for_case("CASE_6A_CLOSE_BREAK_INSIDE") == "UNIFIED"
+    assert (
+        bt7h_claim_group_for_case("CASE_6A_CLOSE_BREAK_INSIDE", calculation_version="bt7h_v2")
+        == "BREAK"
+    )
+    assert bt7h_direction_for_case("LOW", "CASE_6A_CLOSE_BREAK_INSIDE") == "LONG"
+    assert bt7h_direction_for_case("HIGH", "CASE_6A_CLOSE_BREAK_INSIDE") == "SHORT"
+
+    for brk_case in ("CASE_5_POST_BREAK", "CASE_6B_CLOSE_BREAK_OUTSIDE"):
         c = cast(BT7HCaseType, brk_case)
-        assert bt7h_claim_group_for_case(c) == "BREAK"
+        assert bt7h_claim_group_for_case(c) == "UNIFIED"
+        assert bt7h_claim_group_for_case(c, calculation_version="bt7h_v2") == "BREAK"
         assert bt7h_direction_for_case("LOW", c) == "SHORT"
         assert bt7h_direction_for_case("HIGH", c) == "LONG"
+
+    assert bt7h_claim_group_for_case("CASE_6_CLOSE_BREAK", calculation_version="bt7h_v2") == "BREAK"
+    assert bt7h_direction_for_case("LOW", "CASE_6_CLOSE_BREAK") == "SHORT"
+    assert bt7h_direction_for_case("HIGH", "CASE_6_CLOSE_BREAK") == "LONG"
 
     with pytest.raises(ValueError, match="Unsupported case_type"):
         bt7h_claim_group_for_case(cast(BT7HCaseType, "CASE_99_BOGUS"))
@@ -1223,12 +1233,12 @@ def test_bt7h_claim_group_and_direction_helpers() -> None:
 
 
 def test_classify_bt7h_135m_break_case_truth_table_and_symmetry() -> None:
-    """Contract: classify_bt7h_135m_break_case enforces zone proximity (curr_high >= bot for
-    LOW, curr_low <= top for HIGH), strict CLOSE_BREAK close inequality (curr_close < mid vs
-    curr_close > mid), inclusive POST_BREAK mid equality, and exact LOW<->HIGH mirror symmetry.
+    """Contract: classify_bt7h_135m_break_case implements bt7h_v3 Mode A (OUTSIDE_ZONE) with no
+    color/proximity filter, splitting CLOSE_BREAK into 6A (touching/inside) vs 6B (outside),
+    suppressing POST_BREAK_FAKEOUT, and maintaining exact LOW<->HIGH mirror symmetry.
 
-    Defect caught: Far-outside candles triggering false break alerts, CLOSE_BREAK accepting
-    curr_close == mid, or broken HIGH mirror symmetry.
+    Defect caught: Legacy color/proximity filters remaining active, fakeout alerts firing,
+    wrong 6A/6B boundary inequality, or broken HIGH mirror symmetry.
     """
     # LOW zone: [5990, 6010], mid = 6000
     low_zone = _sample_zone("LOW", mid=6000.0)
@@ -1237,7 +1247,7 @@ def test_classify_bt7h_135m_break_case_truth_table_and_symmetry() -> None:
     t0 = _et_ts(2025, 1, 13, 18, 0)
     t1 = t0 + 8_100
 
-    # LOW: weak bullish pullback inside/touching zone, prev_close < 6000, open <= 6000, close > open
+    # LOW: prev_close < 6000
     prev_below = _bar(t0, 5995.0, 5999.0, 5990.0, 5994.0)
     curr_touch_eq_mid = _bar(t1, 5994.0, 6000.0, 5993.0, 6000.0)
     assert (
@@ -1258,10 +1268,11 @@ def test_classify_bt7h_135m_break_case_truth_table_and_symmetry() -> None:
         classify_bt7h_135m_break_case(
             low_zone, prev_below, curr_close_below_mid, break_timing="CLOSE_BREAK"
         )
-        == "CASE_6_CLOSE_BREAK"
+        == "CASE_6A_CLOSE_BREAK_INSIDE"
     )
 
-    # Exact boundary curr_high == zone.bot (5990) passes; curr_high=5989.75 < 5990 rejected
+    # Exact boundary curr_high == zone.bot (5990) -> 6A; curr_high=5989.75 < 5990 -> 6B;
+    # POST_BREAK fires CASE_5 for both (no proximity filter).
     curr_exact_bot = _bar(t1, 5985.0, 5990.0, 5984.0, 5989.0)
     curr_far_below = _bar(t1, 5985.0, 5989.75, 5984.0, 5989.0)
     assert (
@@ -1274,17 +1285,29 @@ def test_classify_bt7h_135m_break_case_truth_table_and_symmetry() -> None:
         classify_bt7h_135m_break_case(
             low_zone, prev_below, curr_far_below, break_timing="POST_BREAK"
         )
-        is None
+        == "CASE_5_POST_BREAK"
+    )
+    assert (
+        classify_bt7h_135m_break_case(
+            low_zone, prev_below, curr_exact_bot, break_timing="CLOSE_BREAK"
+        )
+        == "CASE_6A_CLOSE_BREAK_INSIDE"
+    )
+    assert (
+        classify_bt7h_135m_break_case(
+            low_zone, prev_below, curr_far_below, break_timing="CLOSE_BREAK"
+        )
+        == "CASE_6B_CLOSE_BREAK_OUTSIDE"
     )
 
-    # Non-bullish or close > mid rejected
+    # Bearish candle still triggers C5 (color filter removed); fakeout close > mid rejected.
     curr_bear = _bar(t1, 5996.0, 5997.0, 5992.0, 5994.0)
     curr_reclaim = _bar(t1, 5994.0, 6002.0, 5993.0, 6001.0)
     assert (
         classify_bt7h_135m_break_case(
             low_zone, prev_below, curr_bear, break_timing="POST_BREAK"
         )
-        is None
+        == "CASE_5_POST_BREAK"
     )
     assert (
         classify_bt7h_135m_break_case(

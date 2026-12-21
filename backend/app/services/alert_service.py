@@ -51,6 +51,7 @@ from app.engine.instruments import (
     INSTRUMENTS,
     StorageDatasetKey,
     get_instrument_spec,
+    infer_asset_class,
     infer_root_symbol,
 )
 from app.engine.ohlcv import OHLCVBar
@@ -1020,7 +1021,12 @@ class AlertService:
         for zone, break_timing in candidates:
             case_type: BT7HCaseType | None
             if break_timing is None:
-                case_type = classify_bt7h_135m_case(zone, prev_135m, curr_135m)
+                case_type = classify_bt7h_135m_case(
+                    zone,
+                    prev_135m,
+                    curr_135m,
+                    asset_class=infer_asset_class(root_symbol, contract_id),
+                )
             else:
                 case_type = classify_bt7h_135m_break_case(
                     zone, prev_135m, curr_135m, break_timing=break_timing

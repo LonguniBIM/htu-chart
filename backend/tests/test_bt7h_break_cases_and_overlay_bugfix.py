@@ -295,16 +295,15 @@ async def test_bt7h_live_alert_and_historical_scan_parity_for_case5_and_case6_br
             )
 
         delivery_stats = await alert_svc.process_once()
-        # Exactly 2 Telegram alerts: 1 REVERSE (CASE_1) + 1 BREAK (CASE_6); CASE_5 suppressed!
-        assert delivery_stats.delivered == 2
-        assert len(sent_messages) == 2
+        # bt7h_v3 Unified 1-Claim: only first touch (CASE_1) enqueues Telegram; 6A & C5 logged only.
+        assert delivery_stats.delivered == 1
+        assert len(sent_messages) == 1
         assert "CASE_1_SUPER_REVERSE" in sent_messages[0]
-        assert "CASE_6_CLOSE_BREAK · SHORT (405m INVALIDATED)" in sent_messages[1]
 
         live_events = await live_db.list_bt7h_signal_events(contract_id=cid)
         assert [(e.case_type, e.is_first_in_zone, e.telegram_sent) for e in live_events] == [
             ("CASE_1_SUPER_REVERSE", True, True),
-            ("CASE_6_CLOSE_BREAK", True, True),
+            ("CASE_6A_CLOSE_BREAK_INSIDE", False, False),
             ("CASE_5_POST_BREAK", False, False),
         ]
 
@@ -324,9 +323,9 @@ async def test_bt7h_live_alert_and_historical_scan_parity_for_case5_and_case6_br
         ] == [
             (e.event_id, e.case_type, e.zone_id, e.bar_135m_time_utc) for e in live_events
         ]
-        # Verify break quality_flags parity with exact literal values
+        # Verify Smart-6 break quality_flags parity (6A inside LOW -> LONG fade; C5 -> SHORT cont)
         expected_break_flags = [
-            ("CASE_6_CLOSE_BREAK", "same_405m_close", "SHORT"),
+            ("CASE_6A_CLOSE_BREAK_INSIDE", "same_405m_close", "LONG"),
             ("CASE_5_POST_BREAK", "prev_405m_close", "SHORT"),
         ]
         for (expected_case, expected_timing, expected_dir), live_ev, hist_ev in zip(
@@ -472,22 +471,19 @@ async def test_bt7h_live_alert_and_historical_scan_parity_for_high_zone_long_bre
             )
 
         delivery_stats = await alert_svc.process_once()
-        assert delivery_stats.delivered == 2
-        assert len(sent_messages) == 2
+        # bt7h_v3 Unified 1-Claim: only first touch (CASE_1) enqueues Telegram; 6A & C5 logged only.
+        assert delivery_stats.delivered == 1
+        assert len(sent_messages) == 1
         assert "CASE_1_SUPER_REVERSE" in sent_messages[0]
-        assert "CASE_6_CLOSE_BREAK · LONG (405m INVALIDATED)" in sent_messages[1]
 
         outbox_rows = await live_db.list_outbox_alerts()
-        assert len(outbox_rows) == 2
-        rev_outbox = next(r for r in outbox_rows if not r.strategy_version.endswith(":break"))
-        brk_outbox = next(r for r in outbox_rows if r.strategy_version.endswith(":break"))
-        assert rev_outbox.direction == "SHORT"
-        assert brk_outbox.direction == "LONG"
+        assert len(outbox_rows) == 1
+        assert outbox_rows[0].direction == "SHORT"
 
         live_events = await live_db.list_bt7h_signal_events(contract_id=cid)
         assert [(e.case_type, e.is_first_in_zone, e.telegram_sent) for e in live_events] == [
             ("CASE_1_SUPER_REVERSE", True, True),
-            ("CASE_6_CLOSE_BREAK", True, True),
+            ("CASE_6A_CLOSE_BREAK_INSIDE", False, False),
             ("CASE_5_POST_BREAK", False, False),
         ]
 
@@ -508,7 +504,7 @@ async def test_bt7h_live_alert_and_historical_scan_parity_for_high_zone_long_bre
         ]
 
         expected_break_flags = [
-            ("CASE_6_CLOSE_BREAK", "same_405m_close", "LONG"),
+            ("CASE_6A_CLOSE_BREAK_INSIDE", "same_405m_close", "SHORT"),
             ("CASE_5_POST_BREAK", "prev_405m_close", "LONG"),
         ]
         for (expected_case, expected_timing, expected_dir), live_ev, hist_ev in zip(
@@ -523,14 +519,15 @@ async def test_bt7h_live_alert_and_historical_scan_parity_for_high_zone_long_bre
             assert lf["signal_direction"] == expected_dir
             assert hf["signal_direction"] == expected_dir
 
-        # Independent LONG MFE/MAE verification (tick_size = 0.25):
-        # CASE_6 (entry=6009.0), +1 bar = idx_c5 [low=6005.0, high=6011.0]:
-        # LONG MFE = (6011 - 6009)/0.25 = 8.0, MAE = (6009 - 6005)/0.25 = 16.0.
+        # Independent Smart-6 MFE/MAE verification (tick_size = 0.25):
+        # CASE_6A inside HIGH -> SHORT fade (entry=6009.0),
+        # +1 bar = idx_c5 [low=6005.0, high=6011.0]:
+        # SHORT MFE = (6009 - 6005)/0.25 = 16.0, MAE = (6011 - 6009)/0.25 = 8.0.
         hist_c6 = hist_events[1]
-        assert hist_c6.mfe_1bar_ticks == pytest.approx(8.0)
-        assert hist_c6.mae_1bar_ticks == pytest.approx(16.0)
-        assert hist_c6.mfe_3bar_ticks == pytest.approx((6020.0 - 6009.0) / 0.25)
-        assert hist_c6.mae_3bar_ticks == pytest.approx((6009.0 - 6003.0) / 0.25)
+        assert hist_c6.mfe_1bar_ticks == pytest.approx(16.0)
+        assert hist_c6.mae_1bar_ticks == pytest.approx(8.0)
+        assert hist_c6.mfe_3bar_ticks == pytest.approx((6009.0 - 6003.0) / 0.25)
+        assert hist_c6.mae_3bar_ticks == pytest.approx((6020.0 - 6009.0) / 0.25)
 
         # CASE_5 (entry=6005.0), +1 bar = idx_c5+1 [low=6003.0, high=6015.0]:
         # LONG MFE = (6015 - 6005)/0.25 = 40.0, MAE = (6005 - 6003)/0.25 = 8.0.

@@ -13,7 +13,7 @@ from app.engine.instruments import infer_root_symbol
 from app.engine.ohlcv import OHLCVBar
 from app.engine.session_calendar import bucket_bounds
 
-BT7H_CALCULATION_VERSION = "bt7h_v2"
+BT7H_CALCULATION_VERSION = "bt7h_v3"
 BT7H_DEFAULT_COLOR = "#a855f7"
 
 
@@ -87,7 +87,7 @@ class BT7HPendingZone:
 
 @dataclass(frozen=True)
 class BT7HState:
-    """Checkpoint-serializable forward state for the 405m BT_7H v2 state machine."""
+    """Checkpoint-serializable forward state for the 405m BT_7H v3 state machine."""
 
     active_highs: tuple[BT7HZone, ...] = ()
     active_lows: tuple[BT7HZone, ...] = ()
@@ -208,7 +208,7 @@ def step_bt7h_state(
     calculation_version: str = BT7H_CALCULATION_VERSION,
     history_truncated: bool | None = None,
 ) -> tuple[BT7HState, list[BT7HZone]]:
-    """Advance the BT_7H v2 state machine by one closed 405m bar without mutating prior state."""
+    """Advance the BT_7H v3 state machine by one closed 405m bar without mutating prior state."""
     if not isinstance(live_mode, bool):
         raise ValueError(f"live_mode must be a bool, got {type(live_mode).__name__}")
     cur = BT7HState() if state is None else state

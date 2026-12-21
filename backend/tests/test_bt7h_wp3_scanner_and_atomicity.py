@@ -998,9 +998,10 @@ async def test_wp3_cold_start_15m_bootstrap_warms_405m_and_alerts_without_405m_p
                 AggregatedBarEvent(cid, True, "135m", curr_135, root_symbol="MES"),
                 tag=None,
             )
-            assert len(res) == 1
+            # bt7h_v3 drops color filter on CASE_5_POST_BREAK, so invalidated HIGH also alerts.
+            assert len(res) == 2
             await alert_svc.process_once()
-            assert len(sent_texts) == 1
+            assert len(sent_texts) == 2
             row_405m = next(
                 line for line in sent_texts[0].splitlines() if line.startswith(" 405m │")
             )
@@ -1034,7 +1035,7 @@ async def test_wp3_cold_start_15m_bootstrap_warms_405m_and_alerts_without_405m_p
             assert expected_tm.value == pytest.approx(5996.0)
 
             events = await sqlite_store.list_bt7h_signal_events(contract_id=cid)
-            assert len(events) == 1
+            assert len(events) == 2
             assert events[0].tm_405m_dir == "BULL"
             assert events[0].tm_405m_value == pytest.approx(expected_tm.value)
             await live_feed.stop()
@@ -2530,6 +2531,7 @@ async def test_wp3_concurrent_zone_claim_gather_and_idempotent_resend(
             contract_id=cid,
             calculation_version=BT7H_CALCULATION_VERSION,
             zone_id=low_zone.zone_id,
+            claim_group="UNIFIED",
         )
         assert claim_rec is not None and claim_rec.outbox_id == outbox_rows[0].id
 
@@ -3541,7 +3543,7 @@ async def test_sqlite_legacy_bt7h_schema_migration_preserves_rows_indexes_and_id
             provider="topstepx",
             live_mode=True,
             contract_id="CON.F.US.MES.Z26",
-            calculation_version=BT7H_CALCULATION_VERSION,
+            calculation_version="bt7h_v2",
             zone_id="z-legacy",
         )
         assert legacy_claim is not None
@@ -3575,7 +3577,7 @@ async def test_sqlite_legacy_bt7h_schema_migration_preserves_rows_indexes_and_id
             provider="topstepx",
             live_mode=True,
             contract_id="CON.F.US.MES.Z26",
-            calculation_version=BT7H_CALCULATION_VERSION,
+            calculation_version="bt7h_v2",
             bar1_time_utc=t0,
             bar2_time_utc=t0,
             activated_at_close_utc=b1_end,
@@ -3694,7 +3696,7 @@ async def test_sqlite_legacy_bt7h_schema_migration_preserves_rows_indexes_and_id
             provider="topstepx",
             live_mode=True,
             contract_id="CON.F.US.MES.Z26",
-            calculation_version=BT7H_CALCULATION_VERSION,
+            calculation_version="bt7h_v2",
             zone_id="z-legacy",
             claim_group="REVERSE",
         )
@@ -3702,7 +3704,7 @@ async def test_sqlite_legacy_bt7h_schema_migration_preserves_rows_indexes_and_id
             provider="topstepx",
             live_mode=True,
             contract_id="CON.F.US.MES.Z26",
-            calculation_version=BT7H_CALCULATION_VERSION,
+            calculation_version="bt7h_v2",
             zone_id="z-legacy",
             claim_group="BREAK",
         )
@@ -3736,7 +3738,7 @@ async def test_wp3_bt7h_per_zone_one_reverse_plus_one_break_claim_and_outbox(
         provider="topstepx",
         live_mode=True,
         contract_id=cid,
-        calculation_version=BT7H_CALCULATION_VERSION,
+        calculation_version="bt7h_v2",
         bar1_time_utc=t0,
         bar2_time_utc=t0,
         activated_at_close_utc=b1_end,
@@ -3837,7 +3839,7 @@ async def test_wp3_bt7h_per_zone_one_reverse_plus_one_break_claim_and_outbox(
             bar_135m_close_utc=b_rev_end,
             snapshot=snap_rev,
             strategy_id=BT7H_STRATEGY_ID,
-            strategy_version=BT7H_CALCULATION_VERSION,
+            strategy_version="bt7h_v2",
             direction="LONG",
             payload_text="rev alert",
             created_at_utc=b_rev_end,
@@ -3848,7 +3850,7 @@ async def test_wp3_bt7h_per_zone_one_reverse_plus_one_break_claim_and_outbox(
         assert res_rev.outbox_result is not None
         assert (
             res_rev.outbox_result.record.strategy_version
-            == f"{BT7H_CALCULATION_VERSION}:{zone.zone_id}"
+            == f"bt7h_v2:{zone.zone_id}"
         )
 
         # CASE_6_CLOSE_BREAK on same zone claims independent BREAK alert
@@ -3864,7 +3866,7 @@ async def test_wp3_bt7h_per_zone_one_reverse_plus_one_break_claim_and_outbox(
             bar_135m_close_utc=b2_end,
             snapshot=snap_rev,
             strategy_id=BT7H_STRATEGY_ID,
-            strategy_version=BT7H_CALCULATION_VERSION,
+            strategy_version="bt7h_v2",
             direction="SHORT",
             payload_text="c6 alert",
             created_at_utc=b2_end,
@@ -3875,7 +3877,7 @@ async def test_wp3_bt7h_per_zone_one_reverse_plus_one_break_claim_and_outbox(
         assert res_c6.outbox_result is not None
         assert (
             res_c6.outbox_result.record.strategy_version
-            == f"{BT7H_CALCULATION_VERSION}:{zone.zone_id}:break"
+            == f"bt7h_v2:{zone.zone_id}:break"
         )
 
         # CASE_5_POST_BREAK on #1 of next 405m bar is logged; zero 2nd BREAK Telegram
@@ -3891,7 +3893,7 @@ async def test_wp3_bt7h_per_zone_one_reverse_plus_one_break_claim_and_outbox(
             bar_135m_close_utc=b_c5_end,
             snapshot=snap_rev,
             strategy_id=BT7H_STRATEGY_ID,
-            strategy_version=BT7H_CALCULATION_VERSION,
+            strategy_version="bt7h_v2",
             direction="SHORT",
             payload_text="c5 alert",
             created_at_utc=b_c5_end,
@@ -4202,7 +4204,7 @@ async def test_sqlite_bt7h_concurrent_migration_race_preserves_break_claims(
         provider="topstepx",
         live_mode=True,
         contract_id="CON.F.US.MES.Z26",
-        calculation_version=BT7H_CALCULATION_VERSION,
+        calculation_version="bt7h_v2",
         bar1_time_utc=t0,
         bar2_time_utc=t0,
         activated_at_close_utc=b1_end,
@@ -4291,7 +4293,7 @@ async def test_sqlite_bt7h_concurrent_migration_race_preserves_break_claims(
             provider="topstepx",
             live_mode=True,
             contract_id="CON.F.US.MES.Z26",
-            calculation_version=BT7H_CALCULATION_VERSION,
+            calculation_version="bt7h_v2",
             zone_id="z-legacy",
             claim_group="REVERSE",
         )
@@ -4299,7 +4301,7 @@ async def test_sqlite_bt7h_concurrent_migration_race_preserves_break_claims(
             provider="topstepx",
             live_mode=True,
             contract_id="CON.F.US.MES.Z26",
-            calculation_version=BT7H_CALCULATION_VERSION,
+            calculation_version="bt7h_v2",
             zone_id="z-legacy",
             claim_group="BREAK",
         )
@@ -4318,12 +4320,11 @@ async def test_sqlite_bt7h_concurrent_migration_race_preserves_break_claims(
 async def test_sqlite_bt7h_legacy_5col_unique_with_claim_group_col_normalizes_to_reverse(
     tmp_path: Path,
 ) -> None:
-    """Contract: Legacy bt7h_zone_alert_claims with pre-existing claim_group column under the
-    5-column UNIQUE index normalizes all migrated rows to claim_group='REVERSE' while preserving
-    row id and outbox_id.
+    """Contract: Under bt7h_v3 Q3 preservation, migrating a legacy claims table that already
+    carries claim_group preserves the existing claim_group value verbatim (no overwrite) while
+    keeping row id and outbox_id.
 
-    Defect caught: BT7H-P1-002 keeping non-REVERSE claim_group values from a partial/legacy
-    5-column UNIQUE schema.
+    Defect caught: Destructive overwrite of existing bt7h_v2 claim_group values during migration.
     """
     db_path = tmp_path / "legacy_5col_with_col.db"
     _seed_legacy_bt7h_db(
@@ -4340,7 +4341,7 @@ async def test_sqlite_bt7h_legacy_5col_unique_with_claim_group_col_normalizes_to
             provider="topstepx",
             live_mode=True,
             contract_id="CON.F.US.MES.Z26",
-            calculation_version=BT7H_CALCULATION_VERSION,
+            calculation_version="bt7h_v2",
             zone_id="z-legacy",
             claim_group="REVERSE",
         )
@@ -4348,15 +4349,15 @@ async def test_sqlite_bt7h_legacy_5col_unique_with_claim_group_col_normalizes_to
             provider="topstepx",
             live_mode=True,
             contract_id="CON.F.US.MES.Z26",
-            calculation_version=BT7H_CALCULATION_VERSION,
+            calculation_version="bt7h_v2",
             zone_id="z-legacy",
             claim_group="BREAK",
         )
-        assert rev_claim is not None
-        assert rev_claim.claim_group == "REVERSE"
-        assert rev_claim.id == 7
-        assert rev_claim.outbox_id == 1
-        assert brk_claim is None
+        assert rev_claim is None
+        assert brk_claim is not None
+        assert brk_claim.claim_group == "BREAK"
+        assert brk_claim.id == 7
+        assert brk_claim.outbox_id == 1
     finally:
         store.close()
 
@@ -4453,7 +4454,7 @@ async def test_sqlite_bt7h_hybrid_schema_with_both_6col_and_5col_unique_migrates
             provider="topstepx",
             live_mode=True,
             contract_id="CON.F.US.MES.Z26",
-            calculation_version=BT7H_CALCULATION_VERSION,
+            calculation_version="bt7h_v2",
             bar1_time_utc=t0,
             bar2_time_utc=t0,
             activated_at_close_utc=b1_end,
@@ -4516,7 +4517,7 @@ async def test_sqlite_bt7h_hybrid_schema_with_both_6col_and_5col_unique_migrates
             provider="topstepx",
             live_mode=True,
             contract_id="CON.F.US.MES.Z26",
-            calculation_version=BT7H_CALCULATION_VERSION,
+            calculation_version="bt7h_v2",
             zone_id="z-legacy",
             claim_group="REVERSE",
         )
@@ -4524,7 +4525,7 @@ async def test_sqlite_bt7h_hybrid_schema_with_both_6col_and_5col_unique_migrates
             provider="topstepx",
             live_mode=True,
             contract_id="CON.F.US.MES.Z26",
-            calculation_version=BT7H_CALCULATION_VERSION,
+            calculation_version="bt7h_v2",
             zone_id="z-legacy",
             claim_group="BREAK",
         )
@@ -4666,7 +4667,7 @@ async def test_sqlite_bt7h_hybrid_schema_with_permuted_or_subset_legacy_unique_m
             provider="topstepx",
             live_mode=True,
             contract_id="CON.F.US.MES.Z26",
-            calculation_version=BT7H_CALCULATION_VERSION,
+            calculation_version="bt7h_v2",
             bar1_time_utc=t0,
             bar2_time_utc=t0,
             activated_at_close_utc=b1_end,
@@ -4729,7 +4730,7 @@ async def test_sqlite_bt7h_hybrid_schema_with_permuted_or_subset_legacy_unique_m
             provider="topstepx",
             live_mode=True,
             contract_id="CON.F.US.MES.Z26",
-            calculation_version=BT7H_CALCULATION_VERSION,
+            calculation_version="bt7h_v2",
             zone_id="z-legacy",
             claim_group="REVERSE",
         )
@@ -4737,7 +4738,7 @@ async def test_sqlite_bt7h_hybrid_schema_with_permuted_or_subset_legacy_unique_m
             provider="topstepx",
             live_mode=True,
             contract_id="CON.F.US.MES.Z26",
-            calculation_version=BT7H_CALCULATION_VERSION,
+            calculation_version="bt7h_v2",
             zone_id="z-legacy",
             claim_group="BREAK",
         )
@@ -5400,7 +5401,7 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
             provider="topstepx",
             live_mode=True,
             contract_id=cid,
-            calculation_version=BT7H_CALCULATION_VERSION,
+            calculation_version="bt7h_v2",
             bar1_time_utc=t0,
             bar2_time_utc=bar2_time,
             activated_at_close_utc=b1_end,
@@ -5811,7 +5812,7 @@ async def test_sqlite_bt7h_live_to_historical_reclassification_relinks_outbox_an
             provider="topstepx",
             live_mode=True,
             contract_id=cid,
-            calculation_version=BT7H_CALCULATION_VERSION,
+            calculation_version="bt7h_v2",
             zone_id=zone_rev_to_brk.zone_id,
             claim_group="BREAK",
         ) is None
@@ -5899,7 +5900,7 @@ async def test_sqlite_bt7h_three_step_live_reverse_hist_break_live_break_expires
         provider="topstepx",
         live_mode=True,
         contract_id=cid,
-        calculation_version=BT7H_CALCULATION_VERSION,
+        calculation_version="bt7h_v2",
         bar1_time_utc=t0,
         bar2_time_utc=t0,
         activated_at_close_utc=b1_end,
@@ -6124,7 +6125,7 @@ async def test_sqlite_bt7h_partial_6col_unique_index_migrates_and_enforces_singl
             provider="topstepx",
             live_mode=True,
             contract_id=cid,
-            calculation_version=BT7H_CALCULATION_VERSION,
+            calculation_version="bt7h_v2",
             bar1_time_utc=t0,
             bar2_time_utc=t0,
             activated_at_close_utc=b1_end,

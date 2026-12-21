@@ -2818,8 +2818,8 @@ async def test_coalesce_upgrades_queued_backfill_false_to_true_even_when_queue_f
             assert final_job["backfill"] is True
             assert len(sync_calls) == 1
             assert sync_calls[0] == DEFAULT_MIN_BAR_TIMESTAMP
-            assert final_job["events_detected"] == 1
-            assert final_job["events_inserted"] == 1
+            assert final_job["events_detected"] == 2
+            assert final_job["events_inserted"] == 2
         finally:
             await bounded_svc.stop()
             app.state.bt7h_dataset_service = orig_svc
@@ -3145,8 +3145,8 @@ async def test_coalesce_upgrades_already_running_backfill_false_to_true(
             assert final_job["backfill"] is True
             assert len(sync_calls) == 1
             assert sync_calls[0] == DEFAULT_MIN_BAR_TIMESTAMP
-            assert final_job["events_detected"] == 1
-            assert final_job["events_inserted"] == 1
+            assert final_job["events_detected"] == 2
+            assert final_job["events_inserted"] == 2
         finally:
             release_pass1.set()
             await svc.stop()
@@ -3753,7 +3753,7 @@ async def test_bt7h_historical_scan_case5_case6_and_breakout_mfe_mae(tmp_path: P
         assert scan_res["events_inserted"] == 2
 
         c6_page = await svc.query_events(
-            contract_id=cid, live_mode=False, case_type="CASE_6_CLOSE_BREAK"
+            contract_id=cid, live_mode=False, case_type="CASE_6A_CLOSE_BREAK_INSIDE"
         )
         c5_page = await svc.query_events(
             contract_id=cid, live_mode=False, case_type="CASE_5_POST_BREAK"
@@ -3766,20 +3766,20 @@ async def test_bt7h_historical_scan_case5_case6_and_breakout_mfe_mae(tmp_path: P
         assert c6.zone_kind == "LOW"
         assert c6.bar_135m_time_utc == bars_135m[idx_c6].time
         assert json.loads(c6.quality_flags_json)["break_invalidation_timing"] == "same_405m_close"
-        assert json.loads(c6.quality_flags_json)["signal_direction"] == "SHORT"
-        # For CASE_6 at idx_c6 (ref=6002.0, SHORT):
-        #   +1 [idx_c5]: min_low=6000 -> MFE=(6002-6000)/0.25=8.0, MAE=(6005-6002)/0.25=12.0
-        #   +3 [idx_c5..+2]: min_low=5991 -> MFE=(6002-5991)/0.25=44.0, max_high=6006 -> MAE=16.0
-        #   +6 [idx_c5..+5]: min_low=5987 -> MFE=(6002-5987)/0.25=60.0, max_high=6008 -> MAE=24.0
+        assert json.loads(c6.quality_flags_json)["signal_direction"] == "LONG"
+        # Smart-6 CASE_6A inside LOW -> LONG fade at idx_c6 (ref=6002.0):
+        #   +1 [idx_c5]: max_high=6005 -> MFE=(6005-6002)/0.25=12.0, min_low=6000 -> MAE=8.0
+        #   +3 [idx_c5..+2]: max_high=6006 -> MFE=16.0, min_low=5991 -> MAE=44.0
+        #   +6 [idx_c5..+5]: max_high=6008 -> MFE=24.0, min_low=5987 -> MAE=60.0
         assert c6.horizon_1bar_complete is True
-        assert c6.mfe_1bar_ticks == pytest.approx(8.0)
-        assert c6.mae_1bar_ticks == pytest.approx(12.0)
+        assert c6.mfe_1bar_ticks == pytest.approx(12.0)
+        assert c6.mae_1bar_ticks == pytest.approx(8.0)
         assert c6.horizon_3bar_complete is True
-        assert c6.mfe_3bar_ticks == pytest.approx(44.0)
-        assert c6.mae_3bar_ticks == pytest.approx(16.0)
+        assert c6.mfe_3bar_ticks == pytest.approx(16.0)
+        assert c6.mae_3bar_ticks == pytest.approx(44.0)
         assert c6.horizon_6bar_complete is True
-        assert c6.mfe_6bar_ticks == pytest.approx(60.0)
-        assert c6.mae_6bar_ticks == pytest.approx(24.0)
+        assert c6.mfe_6bar_ticks == pytest.approx(24.0)
+        assert c6.mae_6bar_ticks == pytest.approx(60.0)
 
         assert c5.zone_kind == "LOW"
         assert c5.bar_135m_time_utc == bars_135m[idx_c5].time
