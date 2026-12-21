@@ -632,7 +632,7 @@ async def test_wp3_alert_service_complete_405m_validation_and_1st_per_zone_teleg
     bar_135_2 = OHLCVBar(t_135_2, 6004.0, 6004.5, 5996.0, 5997.0, 115.0, is_closed=True)
     _, t_135_3 = bucket_bounds(t_135_2, "135m", root_symbol="MES")
     _, t_135_3_end = bucket_bounds(t_135_3, "135m", root_symbol="MES")
-    bar_135_3 = OHLCVBar(t_135_3, 5997.5, 6004.0, 6000.5, 6003.0, 120.0, is_closed=True)
+    bar_135_3 = OHLCVBar(t_135_3, 5997.5, 6004.0, 5997.0, 6003.0, 120.0, is_closed=True)
 
     # Write a future 405m bar at b3_open (bucket_end b3_end > t_135_3_end) to test causal guard.
     future_405_3 = OHLCVBar(b3_open, 6010.0, 6011.0, 5980.0, 5985.0, 700.0, is_closed=True)

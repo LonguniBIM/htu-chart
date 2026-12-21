@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
@@ -1581,7 +1582,7 @@ async def test_round5_cancel_safe_acquire_retry_reclass_and_inflight_reclaim(
         still_pending = await store.get_outbox_alert(outbox_id)
         assert still_pending is not None and still_pending.status == "PENDING"
 
-        # (3) While in-flight, reclassify 6A LONG -> 6B SHORT, then trigger transient retry.
+        # (3) While in-flight, reclassify 6A LONG -> 6B SHORT atomically in SQLite.
         reclass = await store.record_bt7h_live_event_and_claim_outbox(
             event_id=evt_legacy,
             provider="topstepx",
@@ -1596,11 +1597,28 @@ async def test_round5_cancel_safe_acquire_retry_reclass_and_inflight_reclaim(
             strategy_id="bt7h_135m_revert",
             strategy_version="bt7h_v3",
             direction="SHORT",
-            payload_text="6B SHORT deferred onto retry",
+            payload_text="6B SHORT persisted in-place",
             created_at_utc=t_legacy_close + 5,
             expires_at_utc=t_post_close + 3600,
         )
-        assert reclass.outbox_result is not None and reclass.outbox_result.inserted is False
+        assert reclass.outbox_result is not None
+        assert reclass.outbox_result.inserted is False
+        assert reclass.outbox_result.record.id == outbox_id
+        assert reclass.outbox_result.record.direction == "SHORT"
+        assert reclass.outbox_result.record.payload_text == "6B SHORT persisted in-place"
+        assert f":reclass:{outbox_id}:" in reclass.outbox_result.record.strategy_version
+
+        # Crash durability: reopening a fresh SqliteStore sees the updated PENDING row directly.
+        reopened = SqliteStore(tmp_path / "meta.db")
+        reopened.initialize()
+        try:
+            persisted = await reopened.get_outbox_alert(outbox_id)
+            assert persisted is not None
+            assert persisted.status == "PENDING"
+            assert persisted.direction == "SHORT"
+            assert persisted.payload_text == "6B SHORT persisted in-place"
+        finally:
+            reopened.close()
 
         status = await store.mark_outbox_retry(
             outbox_id, t_legacy_close + 6, t_legacy_close + 16, "transient 502"
@@ -1611,10 +1629,9 @@ async def test_round5_cancel_safe_acquire_retry_reclass_and_inflight_reclaim(
         assert retried is not None
         assert retried.status == "PENDING"
         assert retried.direction == "SHORT"
-        assert retried.payload_text == "6B SHORT deferred onto retry"
-        assert ":retry:1" in retried.strategy_version
+        assert retried.payload_text == "6B SHORT persisted in-place"
 
-        # (4) BT7H-P1-01 / P2-F07-001: rollback during in-flight reclass does not leak deferred.
+        # (4) Rollback atomicity: failing event upsert rolls back in-place outbox UPDATE too.
         re_acq = await store.acquire_pending_outbox_for_dispatch(outbox_id)
         assert re_acq is not None
         with patch.object(
@@ -1635,23 +1652,17 @@ async def test_round5_cancel_safe_acquire_retry_reclass_and_inflight_reclaim(
                     strategy_id="bt7h_135m_revert",
                     strategy_version="bt7h_v3",
                     direction="LONG",
-                    payload_text="rolled-back LONG must not leak",
+                    payload_text="rolled-back LONG must not persist",
                     created_at_utc=t_legacy_close + 7,
                     expires_at_utc=t_post_close + 3600,
                 )
-        status_after_rb = await store.mark_outbox_retry(
-            outbox_id, t_legacy_close + 8, t_legacy_close + 18, "transient 503"
-        )
-        assert status_after_rb == "PENDING"
         kept = await store.get_outbox_alert(outbox_id)
         assert kept is not None
         assert kept.direction == "SHORT"
-        assert kept.payload_text == "6B SHORT deferred onto retry"
+        assert kept.payload_text == "6B SHORT persisted in-place"
 
-        # (5) BT7H-P1-02 / P2-F07-002: clear_outbox_in_flight applies deferred reclass if PENDING.
-        re_acq_2 = await store.acquire_pending_outbox_for_dispatch(outbox_id)
-        assert re_acq_2 is not None
-        reclass_cancel = await store.record_bt7h_live_event_and_claim_outbox(
+        # (5) In-flight 6A -> 6B -> 6A revert + dispatch cancellation leaves updated PENDING row.
+        reclass_back = await store.record_bt7h_live_event_and_claim_outbox(
             event_id=evt_legacy,
             provider="topstepx",
             live_mode=True,
@@ -1665,18 +1676,135 @@ async def test_round5_cancel_safe_acquire_retry_reclass_and_inflight_reclaim(
             strategy_id="bt7h_135m_revert",
             strategy_version="bt7h_v3",
             direction="LONG",
-            payload_text="6A LONG applied on cancel clear",
+            payload_text="6A LONG reverted in-flight",
             created_at_utc=t_legacy_close + 10,
             expires_at_utc=t_post_close + 3600,
         )
-        assert reclass_cancel.outbox_result is not None
-        assert reclass_cancel.outbox_result.inserted is False
-        # Simulate dispatch task cancelled before persisting status: finally calls clear.
+        assert reclass_back.outbox_result is not None
+        assert reclass_back.outbox_result.inserted is False
+        assert reclass_back.outbox_result.record.id == outbox_id
         store.clear_outbox_in_flight(outbox_id)
         after_clear = await store.get_outbox_alert(outbox_id)
         assert after_clear is not None
         assert after_clear.status == "PENDING"
         assert after_clear.direction == "LONG"
-        assert after_clear.payload_text == "6A LONG applied on cancel clear"
+        assert after_clear.payload_text == "6A LONG reverted in-flight"
+    finally:
+        store.close()
+
+
+def test_malformed_ohlc_and_zone_bounds_rejected() -> None:
+    """BT7H-P1-03: Malformed OHLC bars and inverted zone bounds fail closed."""
+    t_prev = _et_ts(2026, 11, 10, 9, 0)
+    t_curr = t_prev + 8_100
+    zone = _sample_zone("LOW", zone_id="z-ohlc-check", activated_at_close_utc=t_prev)
+    prev_ok = OHLCVBar(t_prev, 5998.0, 5999.0, 5994.0, 5995.0, 100.0, is_closed=True)
+    bad_high = OHLCVBar(t_curr, 5997.0, 5989.0, 5985.0, 5988.0, 100.0, is_closed=True)
+    with pytest.raises(ValueError, match="curr_135m\\.high"):
+        classify_bt7h_135m_break_case(zone, prev_ok, bad_high, break_timing="CLOSE_BREAK")
+
+    bad_low = OHLCVBar(t_curr, 5995.0, 5996.0, 5990.0, 5988.0, 100.0, is_closed=True)
+    with pytest.raises(ValueError, match="curr_135m\\.low"):
+        classify_bt7h_135m_break_case(zone, prev_ok, bad_low, break_timing="CLOSE_BREAK")
+
+    bad_prev = OHLCVBar(t_prev, 5998.0, 5999.0, 6001.0, 5995.0, 100.0, is_closed=True)
+    curr_ok = OHLCVBar(t_curr, 5995.0, 5996.0, 5985.0, 5988.0, 100.0, is_closed=True)
+    with pytest.raises(ValueError, match="prev_135m\\.low"):
+        classify_bt7h_135m_break_case(zone, bad_prev, curr_ok, break_timing="CLOSE_BREAK")
+
+    bad_zone = replace(zone, bot=6005.0, mid=6000.0, top=6010.0)
+    with pytest.raises(ValueError, match="zone bounds"):
+        classify_bt7h_135m_break_case(bad_zone, prev_ok, curr_ok, break_timing="CLOSE_BREAK")
+
+
+@pytest.mark.asyncio
+async def test_same_case_same_close_refreshes_ohlcv_and_preserves_excursions(
+    tmp_path: Path,
+) -> None:
+    """BT7H-P2-R04-002: Same-case + same-close live upsert updates OHLCV, keeps MFE/MAE."""
+    store = SqliteStore(tmp_path / "meta.db")
+    store.initialize()
+    try:
+        t1 = _et_ts(2026, 11, 10, 9, 0)
+        _, t1_close = bucket_bounds(t1, "135m", root_symbol="MES")
+        zone = _sample_zone("LOW", zone_id="z-refresh-ohlcv", activated_at_close_utc=t1)
+        evt_id = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=zone.contract_id,
+            calculation_version="bt7h_v3",
+            zone_id=zone.zone_id,
+            bar_135m_time_utc=t1,
+        )
+        bar_v1 = OHLCVBar(t1, 5995.0, 5996.0, 5985.0, 5988.0, 100.0, is_closed=True)
+        bar_v2 = OHLCVBar(t1, 5995.0, 5999.0, 5982.0, 5988.0, 275.0, is_closed=True)
+
+        await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone.contract_id,
+            zone=zone,
+            case_type="CASE_6A_CLOSE_BREAK_INSIDE",
+            curr_135m=bar_v1,
+            bar_135m_close_utc=t1_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="LONG",
+            payload_text="6A initial",
+            created_at_utc=t1_close + 1,
+            expires_at_utc=t1_close + 3600,
+        )
+        await store.upsert_bt7h_historical_events_batch(
+            [
+                Bt7hHistoricalEventInput(
+                    event_id=evt_id,
+                    provider="topstepx",
+                    live_mode=True,
+                    symbol="MES",
+                    contract_id=zone.contract_id,
+                    calculation_version="bt7h_v3",
+                    zone=zone,
+                    case_type="CASE_6A_CLOSE_BREAK_INSIDE",
+                    curr_135m=bar_v1,
+                    bar_135m_close_utc=t1_close,
+                    snapshot=_sample_snapshot(),
+                    updated_at_utc=t1_close + 5,
+                    mfe_1bar_ticks=14.0,
+                    mae_1bar_ticks=6.0,
+                    horizon_1bar_complete=True,
+                )
+            ]
+        )
+
+        refreshed = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone.contract_id,
+            zone=zone,
+            case_type="CASE_6A_CLOSE_BREAK_INSIDE",
+            curr_135m=bar_v2,
+            bar_135m_close_utc=t1_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="LONG",
+            payload_text="6A initial",
+            created_at_utc=t1_close + 10,
+            expires_at_utc=t1_close + 3600,
+        )
+        ev = refreshed.event
+        assert ev.bar_high == 5999.0
+        assert ev.bar_low == 5982.0
+        assert ev.bar_volume == 275.0
+        assert ev.bar_close == 5988.0
+        assert ev.mfe_1bar_ticks == 14.0
+        assert ev.mae_1bar_ticks == 6.0
+        assert ev.horizon_1bar_complete is True
+        assert ev.observed_historical is True
     finally:
         store.close()

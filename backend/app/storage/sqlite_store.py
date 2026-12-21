@@ -744,7 +744,6 @@ class SqliteStore:
         self._active_repair_keys: dict[StorageDatasetKey, int] = {}
         self._active_repair_fences: set[int] = set()
         self._in_flight_outbox_ids: set[int] = set()
-        self._pending_in_flight_reclass: dict[int, tuple[str, str]] = {}
 
     def mark_outbox_in_flight(self, outbox_id: int) -> None:
         """Mark an outbox row as actively dispatching under self._lock."""
@@ -752,40 +751,9 @@ class SqliteStore:
             self._in_flight_outbox_ids.add(int(outbox_id))
 
     def clear_outbox_in_flight(self, outbox_id: int) -> None:
-        """Clear an outbox row from in-flight tracking, applying deferred reclass if PENDING."""
-        safe_id = int(outbox_id)
+        """Clear an outbox row from in-flight dispatch tracking under self._lock."""
         with self._lock:
-            self._in_flight_outbox_ids.discard(safe_id)
-            pending = self._pending_in_flight_reclass.get(safe_id)
-            if pending is None or self._conn is None:
-                return
-            conn = self._conn
-            try:
-                row = conn.execute(
-                    "SELECT status, strategy_version FROM alert_outbox WHERE id = ?",
-                    (safe_id,),
-                ).fetchone()
-                if row is not None and str(row["status"]) == "PENDING":
-                    reclass_dir, reclass_payload = pending
-                    new_ver = (
-                        f"{row['strategy_version']}:reclass:{safe_id}:{uuid.uuid4().hex[:8]}"
-                    )
-                    conn.execute(
-                        """
-                        UPDATE alert_outbox
-                        SET direction = ?,
-                            payload_text = ?,
-                            strategy_version = ?
-                        WHERE id = ? AND status = 'PENDING'
-                        """,
-                        (reclass_dir, reclass_payload, new_ver, safe_id),
-                    )
-                    conn.commit()
-                self._pending_in_flight_reclass.pop(safe_id, None)
-            except BaseException:
-                if conn.in_transaction:
-                    conn.rollback()
-                raise
+            self._in_flight_outbox_ids.discard(int(outbox_id))
 
     def _acquire_pending_outbox_for_dispatch_sync(
         self,
@@ -832,9 +800,7 @@ class SqliteStore:
             with self._lock:
                 cancel_flag.set()
                 if claimed_flag.is_set():
-                    safe_id = int(outbox_id)
-                    self._in_flight_outbox_ids.discard(safe_id)
-                    self._pending_in_flight_reclass.pop(safe_id, None)
+                    self._in_flight_outbox_ids.discard(int(outbox_id))
             raise
 
     def claim_active_repair(self, key: StorageDatasetKey) -> None:
@@ -6678,7 +6644,6 @@ class SqliteStore:
             )
             conn.commit()
             self._in_flight_outbox_ids.discard(safe_id)
-            self._pending_in_flight_reclass.pop(safe_id, None)
             return cursor.rowcount == 1
 
     async def mark_outbox_delivered(self, alert_id: int, now_utc: int) -> bool:
@@ -6726,61 +6691,27 @@ class SqliteStore:
                 new_status = "PENDING"
                 effective_next = min(max(safe_next, safe_now), expires_at_utc)
 
-            pending_reclass = (
-                self._pending_in_flight_reclass.get(safe_id)
-                if new_status == "PENDING"
-                else None
+            cursor = conn.execute(
+                """
+                UPDATE alert_outbox
+                SET status = ?,
+                    attempt_count = ?,
+                    next_attempt_at_utc = ?,
+                    updated_at_utc = ?,
+                    last_error = ?
+                WHERE id = ? AND status = 'PENDING'
+                """,
+                (
+                    new_status,
+                    next_attempt_count,
+                    effective_next,
+                    safe_now,
+                    bounded_error,
+                    safe_id,
+                ),
             )
-            if pending_reclass is not None:
-                reclass_dir, reclass_payload = pending_reclass
-                cursor = conn.execute(
-                    """
-                    UPDATE alert_outbox
-                    SET status = ?,
-                        attempt_count = ?,
-                        next_attempt_at_utc = ?,
-                        updated_at_utc = ?,
-                        last_error = ?,
-                        direction = ?,
-                        payload_text = ?,
-                        strategy_version = strategy_version || ':retry:' || ?
-                    WHERE id = ? AND status = 'PENDING'
-                    """,
-                    (
-                        new_status,
-                        next_attempt_count,
-                        effective_next,
-                        safe_now,
-                        bounded_error,
-                        reclass_dir,
-                        reclass_payload,
-                        str(next_attempt_count),
-                        safe_id,
-                    ),
-                )
-            else:
-                cursor = conn.execute(
-                    """
-                    UPDATE alert_outbox
-                    SET status = ?,
-                        attempt_count = ?,
-                        next_attempt_at_utc = ?,
-                        updated_at_utc = ?,
-                        last_error = ?
-                    WHERE id = ? AND status = 'PENDING'
-                    """,
-                    (
-                        new_status,
-                        next_attempt_count,
-                        effective_next,
-                        safe_now,
-                        bounded_error,
-                        safe_id,
-                    ),
-                )
             conn.commit()
             self._in_flight_outbox_ids.discard(safe_id)
-            self._pending_in_flight_reclass.pop(safe_id, None)
             return new_status if cursor.rowcount == 1 else None
 
     async def mark_outbox_retry(
@@ -6827,7 +6758,6 @@ class SqliteStore:
             )
             conn.commit()
             self._in_flight_outbox_ids.discard(safe_id)
-            self._pending_in_flight_reclass.pop(safe_id, None)
             return cursor.rowcount == 1
 
     async def mark_outbox_failed(
@@ -6871,7 +6801,6 @@ class SqliteStore:
             )
             conn.commit()
             self._in_flight_outbox_ids.discard(safe_id)
-            self._pending_in_flight_reclass.pop(safe_id, None)
             return cursor.rowcount == 1
 
     async def mark_outbox_expired(
@@ -9277,318 +9206,58 @@ class SqliteStore:
                     THEN bt7h_signal_events.is_first_in_zone
                 ELSE excluded.is_first_in_zone
             END,
-            bar_open = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.bar_open
-                ELSE bt7h_signal_events.bar_open
-            END,
-            bar_high = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.bar_high
-                ELSE bt7h_signal_events.bar_high
-            END,
-            bar_low = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.bar_low
-                ELSE bt7h_signal_events.bar_low
-            END,
-            bar_close = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.bar_close
-                ELSE bt7h_signal_events.bar_close
-            END,
-            bar_volume = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.bar_volume
-                ELSE bt7h_signal_events.bar_volume
-            END,
-            sweep_depth_ticks = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.sweep_depth_ticks
-                ELSE bt7h_signal_events.sweep_depth_ticks
-            END,
-            wick_ratio = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.wick_ratio
-                ELSE bt7h_signal_events.wick_ratio
-            END,
-            body_ratio = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.body_ratio
-                ELSE bt7h_signal_events.body_ratio
-            END,
-            tm_15m_value = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.tm_15m_value
-                ELSE bt7h_signal_events.tm_15m_value
-            END,
-            tm_15m_dir = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.tm_15m_dir
-                ELSE bt7h_signal_events.tm_15m_dir
-            END,
-            tm_15m_dist_ticks = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.tm_15m_dist_ticks
-                ELSE bt7h_signal_events.tm_15m_dist_ticks
-            END,
-            tm_15m_bars_since_flip = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.tm_15m_bars_since_flip
-                ELSE bt7h_signal_events.tm_15m_bars_since_flip
-            END,
-            cci_15m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.cci_15m
-                ELSE bt7h_signal_events.cci_15m
-            END,
-            atr_15m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.atr_15m
-                ELSE bt7h_signal_events.atr_15m
-            END,
-            vol_15m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.vol_15m
-                ELSE bt7h_signal_events.vol_15m
-            END,
-            vol_sma20_15m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.vol_sma20_15m
-                ELSE bt7h_signal_events.vol_sma20_15m
-            END,
-            vol_ratio_15m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.vol_ratio_15m
-                ELSE bt7h_signal_events.vol_ratio_15m
-            END,
-            bar_15m_dir = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.bar_15m_dir
-                ELSE bt7h_signal_events.bar_15m_dir
-            END,
-            source_15m_bar_close_utc = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.source_15m_bar_close_utc
-                ELSE bt7h_signal_events.source_15m_bar_close_utc
-            END,
-            tm_45m_value = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.tm_45m_value
-                ELSE bt7h_signal_events.tm_45m_value
-            END,
-            tm_45m_dir = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.tm_45m_dir
-                ELSE bt7h_signal_events.tm_45m_dir
-            END,
-            tm_45m_dist_ticks = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.tm_45m_dist_ticks
-                ELSE bt7h_signal_events.tm_45m_dist_ticks
-            END,
-            tm_45m_bars_since_flip = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.tm_45m_bars_since_flip
-                ELSE bt7h_signal_events.tm_45m_bars_since_flip
-            END,
-            cci_45m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.cci_45m
-                ELSE bt7h_signal_events.cci_45m
-            END,
-            atr_45m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.atr_45m
-                ELSE bt7h_signal_events.atr_45m
-            END,
-            vol_45m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.vol_45m
-                ELSE bt7h_signal_events.vol_45m
-            END,
-            vol_sma20_45m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.vol_sma20_45m
-                ELSE bt7h_signal_events.vol_sma20_45m
-            END,
-            vol_ratio_45m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.vol_ratio_45m
-                ELSE bt7h_signal_events.vol_ratio_45m
-            END,
-            bar_45m_dir = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.bar_45m_dir
-                ELSE bt7h_signal_events.bar_45m_dir
-            END,
-            source_45m_bar_close_utc = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.source_45m_bar_close_utc
-                ELSE bt7h_signal_events.source_45m_bar_close_utc
-            END,
-            tm_135m_value = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.tm_135m_value
-                ELSE bt7h_signal_events.tm_135m_value
-            END,
-            tm_135m_dir = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.tm_135m_dir
-                ELSE bt7h_signal_events.tm_135m_dir
-            END,
-            tm_135m_dist_ticks = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.tm_135m_dist_ticks
-                ELSE bt7h_signal_events.tm_135m_dist_ticks
-            END,
-            tm_135m_bars_since_flip = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.tm_135m_bars_since_flip
-                ELSE bt7h_signal_events.tm_135m_bars_since_flip
-            END,
-            cci_135m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.cci_135m
-                ELSE bt7h_signal_events.cci_135m
-            END,
-            atr_135m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.atr_135m
-                ELSE bt7h_signal_events.atr_135m
-            END,
-            vol_135m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.vol_135m
-                ELSE bt7h_signal_events.vol_135m
-            END,
-            vol_sma20_135m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.vol_sma20_135m
-                ELSE bt7h_signal_events.vol_sma20_135m
-            END,
-            vol_ratio_135m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.vol_ratio_135m
-                ELSE bt7h_signal_events.vol_ratio_135m
-            END,
-            bar_135m_dir = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.bar_135m_dir
-                ELSE bt7h_signal_events.bar_135m_dir
-            END,
-            source_135m_bar_close_utc = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.source_135m_bar_close_utc
-                ELSE bt7h_signal_events.source_135m_bar_close_utc
-            END,
-            tm_405m_value = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.tm_405m_value
-                ELSE bt7h_signal_events.tm_405m_value
-            END,
-            tm_405m_dir = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.tm_405m_dir
-                ELSE bt7h_signal_events.tm_405m_dir
-            END,
-            tm_405m_dist_ticks = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.tm_405m_dist_ticks
-                ELSE bt7h_signal_events.tm_405m_dist_ticks
-            END,
-            tm_405m_bars_since_flip = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.tm_405m_bars_since_flip
-                ELSE bt7h_signal_events.tm_405m_bars_since_flip
-            END,
-            cci_405m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.cci_405m
-                ELSE bt7h_signal_events.cci_405m
-            END,
-            atr_405m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.atr_405m
-                ELSE bt7h_signal_events.atr_405m
-            END,
-            vol_405m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.vol_405m
-                ELSE bt7h_signal_events.vol_405m
-            END,
-            vol_sma20_405m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.vol_sma20_405m
-                ELSE bt7h_signal_events.vol_sma20_405m
-            END,
-            vol_ratio_405m = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.vol_ratio_405m
-                ELSE bt7h_signal_events.vol_ratio_405m
-            END,
-            bar_405m_dir = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.bar_405m_dir
-                ELSE bt7h_signal_events.bar_405m_dir
-            END,
-            source_405m_bar_close_utc = CASE
-                WHEN bt7h_signal_events.case_type != excluded.case_type
-                    OR bt7h_signal_events.bar_close != excluded.bar_close
-                    THEN excluded.source_405m_bar_close_utc
-                ELSE bt7h_signal_events.source_405m_bar_close_utc
-            END,
+            bar_open = excluded.bar_open,
+            bar_high = excluded.bar_high,
+            bar_low = excluded.bar_low,
+            bar_close = excluded.bar_close,
+            bar_volume = excluded.bar_volume,
+            sweep_depth_ticks = excluded.sweep_depth_ticks,
+            wick_ratio = excluded.wick_ratio,
+            body_ratio = excluded.body_ratio,
+            tm_15m_value = excluded.tm_15m_value,
+            tm_15m_dir = excluded.tm_15m_dir,
+            tm_15m_dist_ticks = excluded.tm_15m_dist_ticks,
+            tm_15m_bars_since_flip = excluded.tm_15m_bars_since_flip,
+            cci_15m = excluded.cci_15m,
+            atr_15m = excluded.atr_15m,
+            vol_15m = excluded.vol_15m,
+            vol_sma20_15m = excluded.vol_sma20_15m,
+            vol_ratio_15m = excluded.vol_ratio_15m,
+            bar_15m_dir = excluded.bar_15m_dir,
+            source_15m_bar_close_utc = excluded.source_15m_bar_close_utc,
+            tm_45m_value = excluded.tm_45m_value,
+            tm_45m_dir = excluded.tm_45m_dir,
+            tm_45m_dist_ticks = excluded.tm_45m_dist_ticks,
+            tm_45m_bars_since_flip = excluded.tm_45m_bars_since_flip,
+            cci_45m = excluded.cci_45m,
+            atr_45m = excluded.atr_45m,
+            vol_45m = excluded.vol_45m,
+            vol_sma20_45m = excluded.vol_sma20_45m,
+            vol_ratio_45m = excluded.vol_ratio_45m,
+            bar_45m_dir = excluded.bar_45m_dir,
+            source_45m_bar_close_utc = excluded.source_45m_bar_close_utc,
+            tm_135m_value = excluded.tm_135m_value,
+            tm_135m_dir = excluded.tm_135m_dir,
+            tm_135m_dist_ticks = excluded.tm_135m_dist_ticks,
+            tm_135m_bars_since_flip = excluded.tm_135m_bars_since_flip,
+            cci_135m = excluded.cci_135m,
+            atr_135m = excluded.atr_135m,
+            vol_135m = excluded.vol_135m,
+            vol_sma20_135m = excluded.vol_sma20_135m,
+            vol_ratio_135m = excluded.vol_ratio_135m,
+            bar_135m_dir = excluded.bar_135m_dir,
+            source_135m_bar_close_utc = excluded.source_135m_bar_close_utc,
+            tm_405m_value = excluded.tm_405m_value,
+            tm_405m_dir = excluded.tm_405m_dir,
+            tm_405m_dist_ticks = excluded.tm_405m_dist_ticks,
+            tm_405m_bars_since_flip = excluded.tm_405m_bars_since_flip,
+            cci_405m = excluded.cci_405m,
+            atr_405m = excluded.atr_405m,
+            vol_405m = excluded.vol_405m,
+            vol_sma20_405m = excluded.vol_sma20_405m,
+            vol_ratio_405m = excluded.vol_ratio_405m,
+            bar_405m_dir = excluded.bar_405m_dir,
+            source_405m_bar_close_utc = excluded.source_405m_bar_close_utc,
             mfe_1bar_ticks = CASE
                 WHEN (
                     bt7h_signal_events.case_type IN (
@@ -10420,7 +10089,6 @@ class SqliteStore:
                 is_first_in_zone = str(claim_row["first_event_id"]) == clean_event_id
                 outbox_id: int | None = None
                 outbox_result: EnqueueAlertResult | None = None
-                deferred_in_flight_reclass: tuple[int, str, str] | None = None
 
                 if claimed_now:
                     outbox_cursor = conn.execute(
@@ -10636,8 +10304,29 @@ class SqliteStore:
                                 or existing_dir_changed
                                 or existing_payload_changed
                             )
+                            and safe_created < int(existing_outbox["expires_at_utc"])
                         ):
-                            deferred_in_flight_reclass = (outbox_id, clean_dir, payload_text)
+                            in_flight_ver = (
+                                f"{outbox_strategy_version}:reclass:{outbox_id}:"
+                                f"{uuid.uuid4().hex[:8]}"
+                            )
+                            conn.execute(
+                                """
+                                UPDATE alert_outbox
+                                SET direction = ?,
+                                    payload_text = ?,
+                                    strategy_version = ?,
+                                    updated_at_utc = ?
+                                WHERE id = ? AND status = 'PENDING'
+                                """,
+                                (clean_dir, payload_text, in_flight_ver, safe_created, outbox_id),
+                            )
+                            updated_outbox_row = conn.execute(
+                                f"{self._ALERT_OUTBOX_SELECT} WHERE id = ?",
+                                (outbox_id,),
+                            ).fetchone()
+                            if updated_outbox_row is not None:
+                                existing_outbox = updated_outbox_row
                         outbox_result = EnqueueAlertResult(
                             inserted=False,
                             record=self._row_to_alert_outbox_record(existing_outbox),
@@ -10665,9 +10354,6 @@ class SqliteStore:
                     raise RuntimeError("Failed to read bt7h_signal_events after upsert")
 
                 conn.commit()
-                if deferred_in_flight_reclass is not None:
-                    d_oid, d_dir, d_payload = deferred_in_flight_reclass
-                    self._pending_in_flight_reclass[d_oid] = (d_dir, d_payload)
                 return Bt7hLiveEventClaimResult(
                     event=self._row_to_bt7h_signal_event(event_row),
                     claim=self._row_to_bt7h_zone_claim(claim_row),

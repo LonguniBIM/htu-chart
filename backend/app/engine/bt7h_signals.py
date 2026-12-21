@@ -200,11 +200,14 @@ def _validate_finite_bar_and_zone(
     prev_135m: OHLCVBar,
     curr_135m: OHLCVBar,
 ) -> None:
-    """Fail closed if any zone bound or 135m OHLC price needed for classification is non-finite."""
+    """Fail closed if any zone bound or 135m OHLC price is non-finite or structurally invalid."""
     for name, val in (
         ("zone.bot", zone.bot),
         ("zone.mid", zone.mid),
         ("zone.top", zone.top),
+        ("prev_135m.open", prev_135m.open),
+        ("prev_135m.high", prev_135m.high),
+        ("prev_135m.low", prev_135m.low),
         ("prev_135m.close", prev_135m.close),
         ("curr_135m.open", curr_135m.open),
         ("curr_135m.high", curr_135m.high),
@@ -213,6 +216,26 @@ def _validate_finite_bar_and_zone(
     ):
         if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
             raise ValueError(f"{name} must be finite, got {val!r}")
+    if not (float(zone.bot) <= float(zone.mid) <= float(zone.top)):
+        raise ValueError(
+            f"zone bounds must satisfy bot <= mid <= top, got "
+            f"({zone.bot!r}, {zone.mid!r}, {zone.top!r})"
+        )
+    for bar_name, bar in (("prev_135m", prev_135m), ("curr_135m", curr_135m)):
+        o_p = float(bar.open)
+        h_p = float(bar.high)
+        l_p = float(bar.low)
+        c_p = float(bar.close)
+        if l_p > h_p:
+            raise ValueError(f"{bar_name}.low ({l_p!r}) must be <= high ({h_p!r})")
+        if h_p < max(o_p, c_p):
+            raise ValueError(
+                f"{bar_name}.high ({h_p!r}) must be >= max(open, close) ({max(o_p, c_p)!r})"
+            )
+        if l_p > min(o_p, c_p):
+            raise ValueError(
+                f"{bar_name}.low ({l_p!r}) must be <= min(open, close) ({min(o_p, c_p)!r})"
+            )
 
 
 def _matching_bt7h_135m_cases(
