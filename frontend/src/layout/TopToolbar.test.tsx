@@ -291,6 +291,33 @@ describe("TopToolbar Scanner & Telegram controls", () => {
         "Scanner: DEGRADED (2/7)",
       );
     }
+
+    // 7/7 ready contracts with a symbol_errors entry must still show DEGRADED (7/7), not LIVE.
+    const allReadyWithError = makeSevenStatus((contracts) => {
+      for (const c of Object.values(contracts)) {
+        c.state = "LIVE";
+        c.ready = true;
+        c.last_135m_close_utc = 1794319200;
+      }
+      return { symbolErrors: { "6A": "Resolution failed" } };
+    });
+    rerender(
+      <TopToolbar
+        wsState="connected"
+        statusData={allReadyWithError}
+        contractsPendingRetry={false}
+        loadError={null}
+        onSelectLayout={vi.fn()}
+        onRetryContracts={vi.fn()}
+        onLogout={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("scanner-status-badge").textContent).toBe(
+      "Scanner: DEGRADED (7/7)",
+    );
+    expect(screen.getByTestId("scanner-status-badge").className).toContain(
+      "terminal-badge--degraded",
+    );
   });
 
   it("renders Scanner OFF with muted badge when scanner.enabled=true conflicts with alerts.scanner_enabled=false (P1-002)", () => {

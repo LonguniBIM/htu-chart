@@ -129,7 +129,8 @@ function formatScannerStatusSummary(statusData: StatusResponse | null): {
       tooltip: lines.join("\n"),
     };
   }
-  if (totalCount > 0 && readyCount === totalCount) {
+  const hasSymbolErrors = Object.keys(symbolErrors).length > 0;
+  if (totalCount > 0 && readyCount === totalCount && !hasSymbolErrors) {
     return {
       enabled: true,
       label: `Scanner: LIVE (${readyCount}/${totalCount})`,
@@ -137,7 +138,6 @@ function formatScannerStatusSummary(statusData: StatusResponse | null): {
       tooltip: lines.join("\n"),
     };
   }
-  const hasSymbolErrors = Object.keys(symbolErrors).length > 0;
   const nonReadyContracts = contracts.filter((c) => !(c.ready && c.state === "LIVE"));
   const allTrackedSymbolsPresent =
     symbols.length > 0

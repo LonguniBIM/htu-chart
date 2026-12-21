@@ -366,6 +366,7 @@ export interface PaneHydrationEntry {
   scopeKey: string;
   attempts: number;
   lastError?: string | null | undefined;
+  bootId?: string | null | undefined;
 }
 
 export interface ScheduleContextSyncOptions {
@@ -1979,6 +1980,7 @@ function abortPaneScopedControllers(paneId: string): AbortedPaneOps {
 
 const defaultIndicatorEnsureKeys = new Set<string>();
 const defaultIndicatorEnsureControllers = new Map<string, AbortController>();
+const indicatorHydratedBootIdByPane = new Map<string, string | null>();
 
 function abortAllAgentControllers(): void {
   clearContextSyncTimer();
@@ -2032,6 +2034,7 @@ function abortAllAgentControllers(): void {
   defaultIndicatorEnsureControllers.forEach((ctrl) => ctrl.abort());
   defaultIndicatorEnsureControllers.clear();
   defaultIndicatorEnsureKeys.clear();
+  indicatorHydratedBootIdByPane.clear();
   lastPaneLoadOutcome.clear();
   needsPostSyncHydration.clear();
   for (const cancel of paneHydrationRetryTimers.values()) {
@@ -2503,6 +2506,11 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           status: "hydrated",
           attempts: entryAfter.attempts + 1,
           lastError: null,
+          bootId:
+            indicatorHydratedBootIdByPane.get(paneId) ??
+            activeTableServerBootId ??
+            get().activeHealthBootId ??
+            null,
         });
         return;
       }
@@ -4311,6 +4319,13 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
                 appliedIncomingTables = true;
               }
               wroteState = true;
+              const resolvedBootId =
+                tokenBootId ?? activeTableServerBootId ?? state.activeHealthBootId ?? null;
+              const existingHydration = state.hydrationByPane[res.pane_id];
+              const shouldUpdateHydrationBootId =
+                existingHydration !== undefined &&
+                existingHydration.status === "hydrated" &&
+                existingHydration.bootId !== resolvedBootId;
               return {
                 contextRevision: bootChanged
                   ? res.context_revision
@@ -4323,6 +4338,17 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
                   ...state.replayCutoffUtcByPane,
                   [res.pane_id]: res.replay_cutoff_utc ?? null,
                 },
+                ...(shouldUpdateHydrationBootId
+                  ? {
+                      hydrationByPane: {
+                        ...state.hydrationByPane,
+                        [res.pane_id]: {
+                          ...existingHydration,
+                          bootId: resolvedBootId,
+                        },
+                      },
+                    }
+                  : {}),
                 ...(canApplyTables
                   ? {
                       tableCapacityStaleByPane: {
@@ -4357,6 +4383,10 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               lastPaneLoadOutcome.set(paneId, { kind: "stale" });
               return null;
             }
+            indicatorHydratedBootIdByPane.set(
+              res.pane_id,
+              tokenBootId ?? activeTableServerBootId ?? get().activeHealthBootId ?? null,
+            );
             const adoptedNewBoot =
               tokenBootId !== undefined &&
               activeTableServerBootId !== null &&
@@ -5694,9 +5724,31 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         return [];
       }
       const requestEpoch = stateAtStart.sessionEpoch;
-      const bootId =
-        stateAtStart.activeHealthBootId ?? activeTableServerBootId ?? "default";
-      const dedupKey = `${paneId}|${requestEpoch}|${bootId}`;
+      const activeBootId =
+        stateAtStart.activeHealthBootId ?? activeTableServerBootId ?? null;
+      if (activeBootId !== null) {
+        const hydratedBootId =
+          indicatorHydratedBootIdByPane.get(paneId) ??
+          stateAtStart.hydrationByPane[paneId]?.bootId ??
+          null;
+        if (hydratedBootId !== activeBootId) {
+          return [];
+        }
+      }
+      const bootId = activeBootId ?? "default";
+      const capturedGen = paneScopeGen.get(paneId) ?? 0;
+      const capturedHydrationGen = stateAtStart.hydrationByPane[paneId]?.gen ?? null;
+      const targetScopeKey =
+        paneTrackMeta.get(paneId)?.scopeKey ??
+        (workspacePane !== undefined
+          ? buildPaneScopeKey({
+              root_symbol: workspacePane.root_symbol,
+              contract_id: contractId,
+              timeframe: workspacePane.timeframe,
+              live_mode: workspacePane.live_mode,
+            })
+          : undefined);
+      const dedupKey = `${paneId}|${requestEpoch}|${bootId}|${targetScopeKey ?? "no-scope"}`;
       if (defaultIndicatorEnsureKeys.has(dedupKey)) {
         return [];
       }
@@ -5722,18 +5774,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
 
       const controller = new AbortController();
       defaultIndicatorEnsureControllers.set(dedupKey, controller);
-      const capturedGen = paneScopeGen.get(paneId) ?? 0;
-      const targetScopeKey =
-        paneTrackMeta.get(paneId)?.scopeKey ??
-        (workspacePane !== undefined
-          ? buildPaneScopeKey({
-              root_symbol: workspacePane.root_symbol,
-              contract_id: contractId,
-              timeframe: workspacePane.timeframe,
-              live_mode: workspacePane.live_mode,
-            })
-          : undefined);
       const appliedIds: string[] = [];
+      let completedCleanly = false;
+      let hadFailure = false;
 
       const isStale = (): boolean => {
         const cur = get();
@@ -5746,7 +5789,21 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         ) {
           return true;
         }
-        const curScopeKey = paneTrackMeta.get(paneId)?.scopeKey;
+        const curHydrationGen = cur.hydrationByPane[paneId]?.gen ?? null;
+        if (capturedHydrationGen !== null && curHydrationGen !== capturedHydrationGen) {
+          return true;
+        }
+        const curWsPane = cur.workspaceContext?.panes.find((p) => p.pane_id === paneId);
+        const curScopeKey =
+          paneTrackMeta.get(paneId)?.scopeKey ??
+          (curWsPane !== undefined && curWsPane.contract_id?.trim()
+            ? buildPaneScopeKey({
+                root_symbol: curWsPane.root_symbol,
+                contract_id: curWsPane.contract_id.trim(),
+                timeframe: curWsPane.timeframe,
+                live_mode: curWsPane.live_mode,
+              })
+            : undefined);
         return (
           curScopeKey !== undefined &&
           targetScopeKey !== undefined &&
@@ -5790,6 +5847,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               return appliedIds;
             }
             if (validated === undefined || !validated.valid) {
+              hadFailure = true;
               continue;
             }
 
@@ -5811,6 +5869,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               return appliedIds;
             }
             if (previewed === undefined || !previewed.preview_token) {
+              hadFailure = true;
               continue;
             }
 
@@ -5934,11 +5993,16 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               return appliedIds;
             }
             // Fail soft: background default auto-load never crashes or sets error state.
+            hadFailure = true;
             continue;
           }
         }
+        completedCleanly = !isStale();
         return appliedIds;
       } finally {
+        if (!completedCleanly || hadFailure) {
+          defaultIndicatorEnsureKeys.delete(dedupKey);
+        }
         if (defaultIndicatorEnsureControllers.get(dedupKey) === controller) {
           defaultIndicatorEnsureControllers.delete(dedupKey);
         }

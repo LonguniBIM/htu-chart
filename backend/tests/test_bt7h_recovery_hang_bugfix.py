@@ -915,3 +915,73 @@ async def test_degraded_batch_recovery_cancellation_never_strands_siblings_in_re
             await svc.stop()
     finally:
         sqlite_store.close()
+
+
+async def test_degraded_batch_recovery_same_tick_cancellation_never_strands_siblings(
+    tmp_path: Path,
+) -> None:
+    """Contract: Cancelling a shared batch_task in the SAME event-loop turn before
+    _run_degraded_batch_recovery executes its first coroutine step still cleans up
+    all siblings via done_callback so none stay stranded in RECOVERING.
+
+    Defect caught: Coroutine try/finally never executing on same-tick pre-start cancellation.
+    """
+    cid_c1 = "CON.F.US.MES.Z26"
+    cid_c2 = "CON.F.US.MNQ.Z26"
+    cid_c3 = "CON.F.US.MYM.Z26"
+    now_ts = _et_ts(2026, 11, 12, 12, 0, 0)
+    mono_ref = [300.0]
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=True,
+        alert_scanner_enabled=False,
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta_same_tick.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(tmp_path / "parquet_same_tick", sqlite_store=sqlite_store)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-tick"})
+            )
+        ) as auth_client:
+            auth = TopstepAuthService(settings, auth_client)
+            await auth.login("alice", "api-key")
+            svc = LiveFeedService(
+                settings,
+                auth,
+                cast(Any, object()),
+                parquet_store,
+                sqlite_store,
+                aggregator=BarAggregator(timeframes=("1m",)),
+                signalr_hub=cast(Any, _StubHub()),
+                recovery_timeframes=("1m",),
+                clock=lambda: now_ts,
+                monotonic_clock=lambda: mono_ref[0],
+            )
+            await svc.set_active_contracts([cid_c1, cid_c2, cid_c3], live_mode=False)
+            c1 = svc._contracts[cid_c1]
+            c2 = svc._contracts[cid_c2]
+            c3 = svc._contracts[cid_c3]
+            for c_state in (c1, c2, c3):
+                c_state.state = "DEGRADED"
+
+            # Launch AND cancel in the same event-loop turn before the coroutine starts.
+            batch_task = svc._launch_degraded_batch_recovery([c1, c2, c3])
+            assert batch_task is not None
+            batch_task.cancel()
+
+            with pytest.raises(asyncio.CancelledError):
+                await batch_task
+            await asyncio.sleep(0)
+
+            assert c1.state == "DEGRADED"
+            assert c2.state == "DEGRADED"
+            assert c3.state == "DEGRADED"
+            assert c1.last_degraded_at_mono == 300.0
+            assert c2.last_degraded_at_mono == 300.0
+            assert c3.last_degraded_at_mono == 300.0
+            await svc.stop()
+    finally:
+        sqlite_store.close()

@@ -10619,7 +10619,39 @@ class LiveFeedService:
         self._recovery_task = batch_task
         for c_state in targets:
             c_state.recovery_task = batch_task
+        batch_task.add_done_callback(
+            lambda task: self._cleanup_stranded_batch_recovery_targets(targets, task)
+        )
         return batch_task
+
+    def _cleanup_stranded_batch_recovery_targets(
+        self,
+        targets: Sequence[ContractFeedRuntime],
+        batch_task: asyncio.Task[None] | None,
+        *,
+        start_idx: int = 0,
+    ) -> None:
+        if batch_task is None:
+            return
+        changed = False
+        for rem_state in targets[start_idx:]:
+            if self._contracts.get(rem_state.contract_id) is not rem_state:
+                continue
+            if rem_state.recovery_task is not batch_task:
+                continue
+            if rem_state.state != "RECOVERING":
+                continue
+            if self._hub.has_pending_subscription(rem_state.contract_id):
+                rem_state.state = "DISCONNECTED"
+                changed = True
+                continue
+            rem_state.state = "DEGRADED"
+            rem_state.last_error = self._last_error
+            rem_state.last_degraded_at_mono = self._mono_clock()
+            changed = True
+        if changed:
+            self._recompute_aggregate_state()
+            self._broadcast_status()
 
     async def _run_degraded_batch_recovery(
         self,
@@ -10644,25 +10676,9 @@ class LiveFeedService:
                 )
                 start_idx = idx + 1
         finally:
-            changed = False
-            for rem_state in targets[start_idx:]:
-                if self._contracts.get(rem_state.contract_id) is not rem_state:
-                    continue
-                if rem_state.recovery_task is not current_task:
-                    continue
-                if rem_state.state != "RECOVERING":
-                    continue
-                if self._hub.has_pending_subscription(rem_state.contract_id):
-                    rem_state.state = "DISCONNECTED"
-                    changed = True
-                    continue
-                rem_state.state = "DEGRADED"
-                rem_state.last_error = self._last_error
-                rem_state.last_degraded_at_mono = self._mono_clock()
-                changed = True
-            if changed:
-                self._recompute_aggregate_state()
-                self._broadcast_status()
+            self._cleanup_stranded_batch_recovery_targets(
+                targets, current_task, start_idx=start_idx
+            )
 
     async def trigger_contract_recovery(
         self,
