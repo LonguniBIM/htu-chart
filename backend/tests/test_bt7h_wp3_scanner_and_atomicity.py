@@ -132,7 +132,7 @@ async def test_wp3_f01_scanner_persists_without_ws_and_handles_rollover_and_fail
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Contract: F-01 scanner subscribes MES/MNQ/MYM/MGC independently of WS and handles rollover.
+    """Contract: F-01 scanner subscribes all 7 FUT/FX roots independently of WS across rollovers.
 
     Defect caught: Closing last browser WS tab stopping SignalR hub or partial lookup failing all.
     """
@@ -239,6 +239,9 @@ async def test_wp3_f01_scanner_persists_without_ws_and_handles_rollover_and_fail
                 "CON.F.US.MES.Z26",
                 "CON.F.US.MNQ.Z26",
                 "CON.F.US.MYM.Z26",
+                "CON.F.US.6E.Z26",
+                "CON.F.US.6B.Z26",
+                "CON.F.US.6A.Z26",
             }
             snap = live_feed.get_status_snapshot()
             assert snap["scanner"]["enabled"] is True
@@ -260,6 +263,9 @@ async def test_wp3_f01_scanner_persists_without_ws_and_handles_rollover_and_fail
                 "CON.F.US.MES.Z26",
                 "CON.F.US.MNQ.Z26",
                 "CON.F.US.MYM.Z26",
+                "CON.F.US.6E.Z26",
+                "CON.F.US.6B.Z26",
+                "CON.F.US.6A.Z26",
             }
             assert stop_calls == 0
 
@@ -283,6 +289,9 @@ async def test_wp3_f01_scanner_persists_without_ws_and_handles_rollover_and_fail
                 "CON.F.US.MNQ.H27",
                 "CON.F.US.MYM.H27",
                 "CON.F.US.MGC.H27",
+                "CON.F.US.6E.H27",
+                "CON.F.US.6B.H27",
+                "CON.F.US.6A.H27",
             }
             assert all(
                 live_feed.get_status_snapshot()["contracts"][cid]["live_mode"] is True
@@ -810,7 +819,7 @@ async def test_wp3_scanner_toggle_on_via_app_triggers_contract_discovery(tmp_pat
 
             app.state.alert_service.set_scanner_enabled(True)
             for _ in range(100):
-                if len(app.state.live_feed_service.active_contracts) == 4:
+                if len(app.state.live_feed_service.active_contracts) == 7:
                     break
                 await asyncio.sleep(0.01)
 
@@ -819,6 +828,9 @@ async def test_wp3_scanner_toggle_on_via_app_triggers_contract_discovery(tmp_pat
                 "CON.F.US.MNQ.Z26",
                 "CON.F.US.MYM.Z26",
                 "CON.F.US.MGC.Z26",
+                "CON.F.US.6E.Z26",
+                "CON.F.US.6B.Z26",
+                "CON.F.US.6A.Z26",
             }
     finally:
         await tg_http.aclose()
