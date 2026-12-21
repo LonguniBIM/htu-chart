@@ -1979,7 +1979,10 @@ function abortPaneScopedControllers(paneId: string): AbortedPaneOps {
 }
 
 const defaultIndicatorEnsureKeys = new Set<string>();
-const defaultIndicatorEnsureControllers = new Map<string, AbortController>();
+const defaultIndicatorEnsureControllersByPane = new Map<
+  string,
+  { dedupKey: string; controller: AbortController }
+>();
 const indicatorHydratedBootIdByPane = new Map<string, string | null>();
 
 function abortAllAgentControllers(): void {
@@ -2031,8 +2034,8 @@ function abortAllAgentControllers(): void {
   paneIndicatorsControllers.clear();
   paneIndicatorsInFlight.clear();
   paneIndicatorsPendingReload.clear();
-  defaultIndicatorEnsureControllers.forEach((ctrl) => ctrl.abort());
-  defaultIndicatorEnsureControllers.clear();
+  defaultIndicatorEnsureControllersByPane.forEach((entry) => entry.controller.abort());
+  defaultIndicatorEnsureControllersByPane.clear();
   defaultIndicatorEnsureKeys.clear();
   indicatorHydratedBootIdByPane.clear();
   lastPaneLoadOutcome.clear();
@@ -5748,9 +5751,14 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               live_mode: workspacePane.live_mode,
             })
           : undefined);
-      const dedupKey = `${paneId}|${requestEpoch}|${bootId}|${targetScopeKey ?? "no-scope"}`;
+      const dedupKey = `${paneId}|${requestEpoch}|${bootId}|${targetScopeKey ?? "no-scope"}|${capturedGen}|${capturedHydrationGen ?? "none"}`;
       if (defaultIndicatorEnsureKeys.has(dedupKey)) {
         return [];
+      }
+
+      const prevActive = defaultIndicatorEnsureControllersByPane.get(paneId);
+      if (prevActive !== undefined && prevActive.dedupKey !== dedupKey) {
+        prevActive.controller.abort();
       }
 
       const existingIds = new Set(loadedIndicators.map((item) => item.indicator_id));
@@ -5773,7 +5781,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       }
 
       const controller = new AbortController();
-      defaultIndicatorEnsureControllers.set(dedupKey, controller);
+      defaultIndicatorEnsureControllersByPane.set(paneId, { dedupKey, controller });
       const appliedIds: string[] = [];
       let completedCleanly = false;
       let hadFailure = false;
@@ -5850,6 +5858,13 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               hadFailure = true;
               continue;
             }
+            if (
+              (get().dismissedDefaultIndicatorsByPane[paneId] ?? []).includes(
+                specIndicatorId,
+              )
+            ) {
+              continue;
+            }
 
             const previewed = await previewAgentIndicator(
               {
@@ -5870,6 +5885,13 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
             }
             if (previewed === undefined || !previewed.preview_token) {
               hadFailure = true;
+              continue;
+            }
+            if (
+              (get().dismissedDefaultIndicatorsByPane[paneId] ?? []).includes(
+                specIndicatorId,
+              )
+            ) {
               continue;
             }
 
@@ -6003,8 +6025,8 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         if (!completedCleanly || hadFailure) {
           defaultIndicatorEnsureKeys.delete(dedupKey);
         }
-        if (defaultIndicatorEnsureControllers.get(dedupKey) === controller) {
-          defaultIndicatorEnsureControllers.delete(dedupKey);
+        if (defaultIndicatorEnsureControllersByPane.get(paneId)?.controller === controller) {
+          defaultIndicatorEnsureControllersByPane.delete(paneId);
         }
       }
     },

@@ -871,12 +871,11 @@ async def test_degraded_batch_recovery_cancellation_never_strands_siblings_in_re
                 svc._contracts[cid].state = "LIVE"
 
             monkeypatch.setattr(svc, "_run_contract_recovery", _fake_run_contract_recovery)
-            broadcast_count = 0
+            broadcast_snapshots: list[dict[str, Any]] = []
             orig_broadcast = svc._broadcast_status
 
             def _counting_broadcast() -> None:
-                nonlocal broadcast_count
-                broadcast_count += 1
+                broadcast_snapshots.append(svc.get_status_snapshot())
                 orig_broadcast()
 
             monkeypatch.setattr(svc, "_broadcast_status", _counting_broadcast)
@@ -887,7 +886,7 @@ async def test_degraded_batch_recovery_cancellation_never_strands_siblings_in_re
 
             # Simulate c4 having already reached LIVE before batch cancellation.
             c4.state = "LIVE"
-            broadcasts_before_cancel = broadcast_count
+            broadcasts_before_cancel = len(broadcast_snapshots)
             mono_ref[0] = 275.5
 
             # Launch a scoped recovery on c1, which cancels the shared batch_task.
@@ -907,7 +906,12 @@ async def test_degraded_batch_recovery_cancellation_never_strands_siblings_in_re
             assert c4.state == "LIVE"
             assert c1.recovery_task is new_c1_task
             assert c1.state == "RECOVERING"
-            assert broadcast_count > broadcasts_before_cancel
+            assert len(broadcast_snapshots) > broadcasts_before_cancel
+            latest_contracts = broadcast_snapshots[-1]["contracts"]
+            assert latest_contracts[cid_c2]["state"] == "DEGRADED"
+            assert latest_contracts[cid_c3]["state"] == "DISCONNECTED"
+            assert latest_contracts[cid_c4]["state"] == "LIVE"
+            assert latest_contracts[cid_c1]["state"] == "RECOVERING"
 
             release_new_c1.set()
             await new_c1_task

@@ -12537,4 +12537,407 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     ]);
     expect(applyAgentIndicatorMock).toHaveBeenCalledTimes(3);
   });
+
+  it("re-ensures defaults on MES->MNQ->MES round-trip and WS reconnect hydrationGen bump (P1-001, P2-002)", async () => {
+    /**
+     * Contract: dedupKey includes capturedGen and capturedHydrationGen, and starting a newer
+     * ensure run aborts any superseded in-flight ensure controller for the same paneId.
+     * Therefore:
+     * (a) MES -> MNQ -> MES on the same pane re-ensures all 3 defaults when returning to MES.
+     * (b) WS reconnect (hydrationGen bump) while old preview is pending aborts the stale run
+     *     and applies missing defaults cleanly for the new hydration.
+     * Defect caught: Round-trip scope reuse or WS reconnect hydrationGen bump blocked by stale dedupKey.
+     */
+    useAgentStore.getState().reset();
+    validateAgentIndicatorMock.mockReset();
+    previewAgentIndicatorMock.mockReset();
+    applyAgentIndicatorMock.mockReset();
+
+    let rev = 1;
+    let blockNextPreview = false;
+    let blockedPreviewDeferred: ReturnType<typeof createDeferred<AgentPreviewIndicatorResponse>> | null = null;
+    let blockedSignal: AbortSignal | undefined;
+
+    validateAgentIndicatorMock.mockImplementation(async (req) => ({
+      valid: true,
+      validation_token: `val-${req.rule_spec?.indicator_id ?? "unknown"}`,
+      tier: req.tier,
+      spec_digest: `dig-${req.rule_spec?.indicator_id ?? "unknown"}`,
+      normalized_spec: req.rule_spec ?? null,
+      errors: [],
+      warnings: [],
+      custom_code_enabled: false,
+      sandbox_available: false,
+    }));
+    previewAgentIndicatorMock.mockImplementation(async (req, signal) => {
+      if (blockNextPreview) {
+        blockNextPreview = false;
+        blockedSignal = signal;
+        blockedPreviewDeferred = createDeferred<AgentPreviewIndicatorResponse>();
+        return blockedPreviewDeferred.promise;
+      }
+      return {
+        preview_token: `tok-${req.rule_spec?.indicator_id ?? "unknown"}`,
+        spec_digest: req.spec_digest ?? `dig-${req.rule_spec?.indicator_id ?? "unknown"}`,
+        tier: req.tier,
+        detection_kind: req.rule_spec?.detection_rule.kind ?? null,
+        workspace_id: req.workspace_id ?? "default",
+        pane_id: req.pane_id ?? "pane-1",
+        root_symbol: "MES",
+        contract_id: req.contract_id ?? "CON.F.US.MES.Z26",
+        timeframe: "135m",
+        bar_count: 100,
+        replay_cursor_time: null,
+        drawing_candidates: [],
+        lines: [],
+        markers: [],
+        boxes: [],
+      };
+    });
+    applyAgentIndicatorMock.mockImplementation(async (req) => {
+      rev += 1;
+      return {
+        applied: true,
+        mode: "live_indicator",
+        indicator_id: req.rule_spec?.indicator_id ?? "unknown",
+        name: req.rule_spec?.name ?? "Unknown",
+        tier: req.tier,
+        detection_kind: req.rule_spec?.detection_rule.kind ?? null,
+        spec_digest: req.spec_digest ?? `dig-${req.rule_spec?.indicator_id ?? "unknown"}`,
+        workspace_id: req.workspace_id ?? "default",
+        pane_id: req.pane_id ?? "pane-1",
+        context_revision: rev,
+        replay_cursor_time: null,
+        outputs: { lines: [], markers: [], boxes: [] },
+      };
+    });
+
+    const mkPane = (root: "MES" | "MNQ", cid: string) => ({
+      pane_id: "pane-1",
+      root_symbol: root,
+      contract_id: cid,
+      timeframe: "135m" as const,
+      live_mode: false,
+      playback_mode: "live" as const,
+      visible_time_range: null,
+      replay_cursor_time: null,
+      selected_object_ids: [] as string[],
+    });
+    const mesPane = mkPane("MES", "CON.F.US.MES.Z26");
+    const mnqPane = mkPane("MNQ", "CON.F.US.MNQ.Z26");
+
+    useAgentStore.getState().applyHealthSnapshot(
+      {
+        connected: true,
+        live: false,
+        boot_id: "boot-r2",
+        status_seq: 1,
+        hub_connected: true,
+        global_recovery_active: false,
+        feed_state: "LIVE",
+        contracts: {},
+      },
+      "ws",
+    );
+
+    // (a) MES -> MNQ -> MES round-trip
+    useAgentStore.setState({
+      workspaceContext: {
+        workspace_id: "default",
+        active_pane_id: "pane-1",
+        active_pane: mesPane,
+        context_revision: 1,
+        updated_at_utc: 1700000000,
+        panes: [mesPane],
+      },
+      indicatorsByPane: { "pane-1": [] },
+      hydrationByPane: {
+        "pane-1": {
+          status: "hydrated",
+          gen: 1,
+          scopeKey: "default|layout-1|pane-1|MES|CON.F.US.MES.Z26|135m|0",
+          attempts: 1,
+          bootId: "boot-r2",
+        },
+      },
+    });
+    expect(await useAgentStore.getState().ensureDefaultIndicatorsForPane("pane-1")).toEqual([
+      "agent-session-breaks",
+      "agent-trend-magic-20-5",
+      "agent-bt7h",
+    ]);
+
+    useAgentStore.setState({
+      workspaceContext: {
+        workspace_id: "default",
+        active_pane_id: "pane-1",
+        active_pane: mnqPane,
+        context_revision: 5,
+        updated_at_utc: 1700000001,
+        panes: [mnqPane],
+      },
+      indicatorsByPane: { "pane-1": [] },
+      hydrationByPane: {
+        "pane-1": {
+          status: "hydrated",
+          gen: 2,
+          scopeKey: "default|layout-1|pane-1|MNQ|CON.F.US.MNQ.Z26|135m|0",
+          attempts: 1,
+          bootId: "boot-r2",
+        },
+      },
+    });
+    expect(await useAgentStore.getState().ensureDefaultIndicatorsForPane("pane-1")).toEqual([
+      "agent-session-breaks",
+      "agent-trend-magic-20-5",
+      "agent-bt7h",
+    ]);
+
+    // Returning to MES with empty indicators and incremented hydrationGen re-ensures all 3.
+    useAgentStore.setState({
+      workspaceContext: {
+        workspace_id: "default",
+        active_pane_id: "pane-1",
+        active_pane: mesPane,
+        context_revision: 10,
+        updated_at_utc: 1700000002,
+        panes: [mesPane],
+      },
+      indicatorsByPane: { "pane-1": [] },
+      hydrationByPane: {
+        "pane-1": {
+          status: "hydrated",
+          gen: 3,
+          scopeKey: "default|layout-1|pane-1|MES|CON.F.US.MES.Z26|135m|0",
+          attempts: 1,
+          bootId: "boot-r2",
+        },
+      },
+    });
+    expect(await useAgentStore.getState().ensureDefaultIndicatorsForPane("pane-1")).toEqual([
+      "agent-session-breaks",
+      "agent-trend-magic-20-5",
+      "agent-bt7h",
+    ]);
+
+    // (b) WS reconnect (hydrationGen bump) while preview is pending aborts stale run and applies new.
+    applyAgentIndicatorMock.mockClear();
+    blockNextPreview = true;
+    useAgentStore.setState({
+      indicatorsByPane: { "pane-1": [] },
+      hydrationByPane: {
+        "pane-1": {
+          status: "hydrated",
+          gen: 4,
+          scopeKey: "default|layout-1|pane-1|MES|CON.F.US.MES.Z26|135m|0",
+          attempts: 1,
+          bootId: "boot-r2",
+        },
+      },
+    });
+    const staleEnsure = useAgentStore.getState().ensureDefaultIndicatorsForPane("pane-1");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(blockedPreviewDeferred).not.toBeNull();
+
+    // Bump hydrationGen (simulating WS reconnect restartPaneHydration) and start fresh ensure.
+    useAgentStore.setState({
+      indicatorsByPane: { "pane-1": [] },
+      hydrationByPane: {
+        "pane-1": {
+          status: "hydrated",
+          gen: 5,
+          scopeKey: "default|layout-1|pane-1|MES|CON.F.US.MES.Z26|135m|0",
+          attempts: 1,
+          bootId: "boot-r2",
+        },
+      },
+    });
+    const freshEnsure = useAgentStore.getState().ensureDefaultIndicatorsForPane("pane-1");
+    expect(blockedSignal?.aborted).toBe(true);
+    const freshApplied = await freshEnsure;
+    expect(freshApplied).toEqual([
+      "agent-session-breaks",
+      "agent-trend-magic-20-5",
+      "agent-bt7h",
+    ]);
+
+    blockedPreviewDeferred!.resolve({
+      preview_token: "tok-stale",
+      spec_digest: "dig-stale",
+      tier: "rule_spec",
+      detection_kind: "session_breaks",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: "CON.F.US.MES.Z26",
+      timeframe: "135m",
+      bar_count: 100,
+      replay_cursor_time: null,
+      drawing_candidates: [],
+      lines: [],
+      markers: [],
+      boxes: [],
+    });
+    await staleEnsure;
+    expect(applyAgentIndicatorMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("skips applyAgentIndicator when user dismisses default indicator while preview is pending (P1-002, P2-001)", async () => {
+    /**
+     * Contract: Re-checking dismissedDefaultIndicatorsByPane immediately before preview and
+     * apply ensures dismissing an indicator while validate/preview is in flight sends 0
+     * applyAgentIndicator requests for the dismissed indicator without failing the run.
+     * Defect caught: Applying a default indicator after the user removed it mid-flight.
+     */
+    useAgentStore.getState().reset();
+    validateAgentIndicatorMock.mockReset();
+    previewAgentIndicatorMock.mockReset();
+    applyAgentIndicatorMock.mockReset();
+    removeAgentIndicatorMock.mockReset();
+
+    const bt7hPreview = createDeferred<AgentPreviewIndicatorResponse>();
+    let rev = 1;
+    validateAgentIndicatorMock.mockImplementation(async (req) => ({
+      valid: true,
+      validation_token: `val-${req.rule_spec?.indicator_id ?? "unknown"}`,
+      tier: req.tier,
+      spec_digest: `dig-${req.rule_spec?.indicator_id ?? "unknown"}`,
+      normalized_spec: req.rule_spec ?? null,
+      errors: [],
+      warnings: [],
+      custom_code_enabled: false,
+      sandbox_available: false,
+    }));
+    previewAgentIndicatorMock.mockImplementation(async (req) => {
+      if (req.rule_spec?.indicator_id === "agent-bt7h") {
+        return bt7hPreview.promise;
+      }
+      return {
+        preview_token: `tok-${req.rule_spec?.indicator_id ?? "unknown"}`,
+        spec_digest: req.spec_digest ?? `dig-${req.rule_spec?.indicator_id ?? "unknown"}`,
+        tier: req.tier,
+        detection_kind: req.rule_spec?.detection_rule.kind ?? null,
+        workspace_id: req.workspace_id ?? "default",
+        pane_id: req.pane_id ?? "pane-1",
+        root_symbol: "MES",
+        contract_id: req.contract_id ?? "CON.F.US.MES.Z26",
+        timeframe: "135m",
+        bar_count: 100,
+        replay_cursor_time: null,
+        drawing_candidates: [],
+        lines: [],
+        markers: [],
+        boxes: [],
+      };
+    });
+    applyAgentIndicatorMock.mockImplementation(async (req) => {
+      rev += 1;
+      return {
+        applied: true,
+        mode: "live_indicator",
+        indicator_id: req.rule_spec?.indicator_id ?? "unknown",
+        name: req.rule_spec?.name ?? "Unknown",
+        tier: req.tier,
+        detection_kind: req.rule_spec?.detection_rule.kind ?? null,
+        spec_digest: req.spec_digest ?? `dig-${req.rule_spec?.indicator_id ?? "unknown"}`,
+        workspace_id: req.workspace_id ?? "default",
+        pane_id: req.pane_id ?? "pane-1",
+        context_revision: rev,
+        replay_cursor_time: null,
+        outputs: { lines: [], markers: [], boxes: [] },
+      };
+    });
+    removeAgentIndicatorMock.mockResolvedValueOnce({
+      removed: true,
+      indicator_id: "agent-bt7h",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 50,
+      indicators: [],
+    });
+
+    const pane1 = {
+      pane_id: "pane-1",
+      root_symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.Z26",
+      timeframe: "135m" as const,
+      live_mode: false,
+      playback_mode: "live" as const,
+      visible_time_range: null,
+      replay_cursor_time: null,
+      selected_object_ids: [] as string[],
+    };
+    useAgentStore.setState({
+      workspaceContext: {
+        workspace_id: "default",
+        active_pane_id: "pane-1",
+        active_pane: pane1,
+        context_revision: 1,
+        updated_at_utc: 1700000000,
+        panes: [pane1],
+      },
+      indicatorsByPane: { "pane-1": [] },
+      hydrationByPane: {
+        "pane-1": {
+          status: "hydrated",
+          gen: 1,
+          scopeKey: "default|layout-1|pane-1|MES|CON.F.US.MES.Z26|135m|0",
+          attempts: 1,
+          bootId: "boot-dismiss",
+        },
+      },
+    });
+    useAgentStore.getState().applyHealthSnapshot(
+      {
+        connected: true,
+        live: false,
+        boot_id: "boot-dismiss",
+        status_seq: 1,
+        hub_connected: true,
+        global_recovery_active: false,
+        feed_state: "LIVE",
+        contracts: {},
+      },
+      "ws",
+    );
+
+    const ensurePromise = useAgentStore.getState().ensureDefaultIndicatorsForPane("pane-1");
+    await vi.waitFor(() => {
+      expect(previewAgentIndicatorMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          rule_spec: expect.objectContaining({ indicator_id: "agent-bt7h" }),
+        }),
+        expect.any(AbortSignal),
+      );
+    });
+
+    // User dismisses agent-bt7h while its preview is still pending.
+    expect(await useAgentStore.getState().removeActiveIndicator("pane-1", "agent-bt7h")).toBe(true);
+    bt7hPreview.resolve({
+      preview_token: "tok-agent-bt7h",
+      spec_digest: "dig-agent-bt7h",
+      tier: "rule_spec",
+      detection_kind: "bt7h",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: "CON.F.US.MES.Z26",
+      timeframe: "135m",
+      bar_count: 100,
+      replay_cursor_time: null,
+      drawing_candidates: [],
+      lines: [],
+      markers: [],
+      boxes: [],
+    });
+
+    const applied = await ensurePromise;
+    expect(applied).toEqual(["agent-session-breaks", "agent-trend-magic-20-5"]);
+    const appliedIndicatorIds = applyAgentIndicatorMock.mock.calls.map(
+      (call) => call[0].rule_spec?.indicator_id,
+    );
+    expect(appliedIndicatorIds).not.toContain("agent-bt7h");
+    expect(appliedIndicatorIds).toEqual(["agent-session-breaks", "agent-trend-magic-20-5"]);
+  });
 });
