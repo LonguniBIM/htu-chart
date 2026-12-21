@@ -1486,3 +1486,132 @@ async def test_reclass_preserves_ttl_retry_budget_and_resets_same_close_flip(
             classify_bt7h_135m_break_case(z_p, prev_ok, nan_low, break_timing="CLOSE_BREAK")
     finally:
         store.close()
+
+
+async def test_round5_cancel_safe_acquire_retry_reclass_and_inflight_reclaim(
+    tmp_path: Path,
+) -> None:
+    """Round-5 concurrency invariants: cancel-safe acquire, retry reclass, in-flight reclaim."""
+    store = SqliteStore(tmp_path / "meta.db")
+    store.initialize()
+    try:
+        t_legacy = _et_ts(2026, 11, 10, 4, 30)
+        _, t_legacy_close = bucket_bounds(t_legacy, "135m", root_symbol="MES")
+        t_post = _et_ts(2026, 11, 10, 9, 0)
+        _, t_post_close = bucket_bounds(t_post, "135m", root_symbol="MES")
+        zone = _sample_zone("LOW", zone_id="z-r5-invariants", activated_at_close_utc=t_post)
+        bar_legacy = OHLCVBar(t_legacy, 5995.0, 5996.0, 5985.0, 5988.0, 100.0, is_closed=True)
+        bar_post = OHLCVBar(t_post, 5995.0, 5996.0, 5985.0, 5988.0, 120.0, is_closed=True)
+        evt_legacy = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=zone.contract_id,
+            calculation_version="bt7h_v3",
+            zone_id=zone.zone_id,
+            bar_135m_time_utc=t_legacy,
+        )
+        evt_post = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=zone.contract_id,
+            calculation_version="bt7h_v3",
+            zone_id=zone.zone_id,
+            bar_135m_time_utc=t_post,
+        )
+
+        # Seed a pre-activation claim + PENDING outbox row.
+        legacy = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_legacy,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone.contract_id,
+            zone=zone,
+            case_type="CASE_6A_CLOSE_BREAK_INSIDE",
+            curr_135m=bar_legacy,
+            bar_135m_close_utc=t_legacy_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="LONG",
+            payload_text="legacy 6A LONG",
+            created_at_utc=t_legacy_close + 1,
+            expires_at_utc=t_post_close + 3600,
+        )
+        assert legacy.outbox_result is not None
+        outbox_id = legacy.outbox_result.record.id
+
+        # (1) Cancel acquire_pending_outbox_for_dispatch mid-flight; next acquire must succeed.
+        orig_acquire = store._acquire_pending_outbox_for_dispatch_sync
+
+        def _cancelling_acquire(oid: int, cflag: object = None, clflag: object = None) -> object:
+            orig_acquire(oid, cflag, clflag)
+            raise asyncio.CancelledError
+
+        with patch.object(
+            store, "_acquire_pending_outbox_for_dispatch_sync", side_effect=_cancelling_acquire
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await store.acquire_pending_outbox_for_dispatch(outbox_id)
+
+        acquired = await store.acquire_pending_outbox_for_dispatch(outbox_id)
+        assert acquired is not None and acquired.id == outbox_id
+
+        # (2) While legacy_outbox_id is in-flight, post-zone reclaim MUST be skipped.
+        reclaim_attempt = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_post,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone.contract_id,
+            zone=zone,
+            case_type="CASE_1_SUPER_REVERSE",
+            curr_135m=bar_post,
+            bar_135m_close_utc=t_post_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="LONG",
+            payload_text="post-zone must defer while in-flight",
+            created_at_utc=t_post_close + 1,
+            expires_at_utc=t_post_close + 3600,
+        )
+        assert reclaim_attempt.claimed_first_in_zone is False
+        assert reclaim_attempt.outbox_result is None
+        still_pending = await store.get_outbox_alert(outbox_id)
+        assert still_pending is not None and still_pending.status == "PENDING"
+
+        # (3) While in-flight, reclassify 6A LONG -> 6B SHORT, then trigger transient retry.
+        reclass = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_legacy,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone.contract_id,
+            zone=zone,
+            case_type="CASE_6B_CLOSE_BREAK_OUTSIDE",
+            curr_135m=bar_legacy,
+            bar_135m_close_utc=t_legacy_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="SHORT",
+            payload_text="6B SHORT deferred onto retry",
+            created_at_utc=t_legacy_close + 5,
+            expires_at_utc=t_post_close + 3600,
+        )
+        assert reclass.outbox_result is not None and reclass.outbox_result.inserted is False
+
+        status = await store.mark_outbox_retry(
+            outbox_id, t_legacy_close + 6, t_legacy_close + 16, "transient 502"
+        )
+        store.clear_outbox_in_flight(outbox_id)
+        assert status == "PENDING"
+        retried = await store.get_outbox_alert(outbox_id)
+        assert retried is not None
+        assert retried.status == "PENDING"
+        assert retried.direction == "SHORT"
+        assert retried.payload_text == "6B SHORT deferred onto retry"
+        assert ":retry:1" in retried.strategy_version
+    finally:
+        store.close()

@@ -744,6 +744,7 @@ class SqliteStore:
         self._active_repair_keys: dict[StorageDatasetKey, int] = {}
         self._active_repair_fences: set[int] = set()
         self._in_flight_outbox_ids: set[int] = set()
+        self._pending_in_flight_reclass: dict[int, tuple[str, str]] = {}
 
     def mark_outbox_in_flight(self, outbox_id: int) -> None:
         """Mark an outbox row as actively dispatching under self._lock."""
@@ -751,17 +752,23 @@ class SqliteStore:
             self._in_flight_outbox_ids.add(int(outbox_id))
 
     def clear_outbox_in_flight(self, outbox_id: int) -> None:
-        """Clear an outbox row from active dispatch tracking under self._lock."""
+        """Clear an outbox row and any deferred reclass from tracking under self._lock."""
+        safe_id = int(outbox_id)
         with self._lock:
-            self._in_flight_outbox_ids.discard(int(outbox_id))
+            self._in_flight_outbox_ids.discard(safe_id)
+            self._pending_in_flight_reclass.pop(safe_id, None)
 
     def _acquire_pending_outbox_for_dispatch_sync(
         self,
         outbox_id: int,
+        cancel_flag: threading.Event | None = None,
+        claimed_flag: threading.Event | None = None,
     ) -> AlertOutboxRecord | None:
         safe_id = _validate_sqlite_int64(outbox_id, "outbox_id")
         with self._lock:
-            if safe_id in self._in_flight_outbox_ids:
+            if (cancel_flag is not None and cancel_flag.is_set()) or (
+                safe_id in self._in_flight_outbox_ids
+            ):
                 return None
             conn = self._ensure_conn_locked()
             row = conn.execute(
@@ -770,7 +777,11 @@ class SqliteStore:
             ).fetchone()
             if row is None or str(row["status"]) != "PENDING":
                 return None
+            if cancel_flag is not None and cancel_flag.is_set():
+                return None
             self._in_flight_outbox_ids.add(safe_id)
+            if claimed_flag is not None:
+                claimed_flag.set()
             return self._row_to_alert_outbox_record(row)
 
     async def acquire_pending_outbox_for_dispatch(
@@ -778,11 +789,24 @@ class SqliteStore:
         outbox_id: int,
     ) -> AlertOutboxRecord | None:
         """Atomically verify PENDING status and mark an outbox row in-flight under self._lock."""
-        return await self._run_arbiter(
-            self._acquire_pending_outbox_for_dispatch_sync,
-            outbox_id,
-            op_default_class=PriorityClass.P0,
-        )
+        cancel_flag = threading.Event()
+        claimed_flag = threading.Event()
+        try:
+            return await self._run_arbiter(
+                self._acquire_pending_outbox_for_dispatch_sync,
+                outbox_id,
+                cancel_flag,
+                claimed_flag,
+                op_default_class=PriorityClass.P0,
+            )
+        except BaseException:
+            with self._lock:
+                cancel_flag.set()
+                if claimed_flag.is_set():
+                    safe_id = int(outbox_id)
+                    self._in_flight_outbox_ids.discard(safe_id)
+                    self._pending_in_flight_reclass.pop(safe_id, None)
+            raise
 
     def claim_active_repair(self, key: StorageDatasetKey) -> None:
         """Increment active-repair reference count for key under _active_repair_lock."""
@@ -6671,18 +6695,58 @@ class SqliteStore:
                 new_status = "PENDING"
                 effective_next = min(max(safe_next, safe_now), expires_at_utc)
 
-            cursor = conn.execute(
-                """
-                UPDATE alert_outbox
-                SET status = ?,
-                    attempt_count = ?,
-                    next_attempt_at_utc = ?,
-                    updated_at_utc = ?,
-                    last_error = ?
-                WHERE id = ? AND status = 'PENDING'
-                """,
-                (new_status, next_attempt_count, effective_next, safe_now, bounded_error, safe_id),
+            pending_reclass = (
+                self._pending_in_flight_reclass.pop(safe_id, None)
+                if new_status == "PENDING"
+                else None
             )
+            if pending_reclass is not None:
+                reclass_dir, reclass_payload = pending_reclass
+                cursor = conn.execute(
+                    """
+                    UPDATE alert_outbox
+                    SET status = ?,
+                        attempt_count = ?,
+                        next_attempt_at_utc = ?,
+                        updated_at_utc = ?,
+                        last_error = ?,
+                        direction = ?,
+                        payload_text = ?,
+                        strategy_version = strategy_version || ':retry:' || ?
+                    WHERE id = ? AND status = 'PENDING'
+                    """,
+                    (
+                        new_status,
+                        next_attempt_count,
+                        effective_next,
+                        safe_now,
+                        bounded_error,
+                        reclass_dir,
+                        reclass_payload,
+                        str(next_attempt_count),
+                        safe_id,
+                    ),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    UPDATE alert_outbox
+                    SET status = ?,
+                        attempt_count = ?,
+                        next_attempt_at_utc = ?,
+                        updated_at_utc = ?,
+                        last_error = ?
+                    WHERE id = ? AND status = 'PENDING'
+                    """,
+                    (
+                        new_status,
+                        next_attempt_count,
+                        effective_next,
+                        safe_now,
+                        bounded_error,
+                        safe_id,
+                    ),
+                )
             conn.commit()
             return new_status if cursor.rowcount == 1 else None
 
@@ -10256,6 +10320,10 @@ class SqliteStore:
                     and not claimed_now
                     and safe_bar_time >= zone.activated_at_close_utc
                     and int(claim_row["first_bar_135m_time_utc"]) < zone.activated_at_close_utc
+                    and (
+                        claim_row["outbox_id"] is None
+                        or int(claim_row["outbox_id"]) not in self._in_flight_outbox_ids
+                    )
                 ):
                     legacy_first_event_id = str(claim_row["first_event_id"])
                     legacy_outbox_id = claim_row["outbox_id"]
@@ -10522,6 +10590,16 @@ class SqliteStore:
                                 record=self._row_to_alert_outbox_record(new_outbox_row),
                             )
                     elif existing_outbox is not None:
+                        if (
+                            str(existing_outbox["status"]) == "PENDING"
+                            and outbox_id in self._in_flight_outbox_ids
+                            and (
+                                existing_case_changed
+                                or existing_dir_changed
+                                or existing_payload_changed
+                            )
+                        ):
+                            self._pending_in_flight_reclass[outbox_id] = (clean_dir, payload_text)
                         outbox_result = EnqueueAlertResult(
                             inserted=False,
                             record=self._row_to_alert_outbox_record(existing_outbox),
