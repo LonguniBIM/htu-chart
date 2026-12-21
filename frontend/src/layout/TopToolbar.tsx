@@ -137,6 +137,28 @@ function formatScannerStatusSummary(statusData: StatusResponse | null): {
       tooltip: lines.join("\n"),
     };
   }
+  const hasSymbolErrors = Object.keys(symbolErrors).length > 0;
+  const nonReadyContracts = contracts.filter((c) => !(c.ready && c.state === "LIVE"));
+  const allTrackedSymbolsPresent =
+    symbols.length > 0
+      ? symbols.every((sym) =>
+          contracts.some((c) => (c.root_symbol ?? "").toUpperCase() === sym.toUpperCase()),
+        )
+      : contracts.length >= totalCount;
+  const allPendingRecovering =
+    !hasSymbolErrors &&
+    totalCount > 0 &&
+    allTrackedSymbolsPresent &&
+    nonReadyContracts.length > 0 &&
+    nonReadyContracts.every((c) => c.state === "RECOVERING");
+  if (allPendingRecovering) {
+    return {
+      enabled: true,
+      label: `Scanner: RECOVERING (${readyCount}/${totalCount})`,
+      className: "terminal-badge terminal-badge--degraded",
+      tooltip: lines.join("\n"),
+    };
+  }
   return {
     enabled: true,
     label: `Scanner: DEGRADED (${readyCount}/${totalCount})`,

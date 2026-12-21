@@ -99,6 +99,9 @@ export function App() {
   const isBacktestOpen = useBacktestStore((state) => state.isOpen);
   const isAgentOpen = useAgentStore((state) => state.isOpen);
   const agentVisibleRangesByPane = useAgentStore((state) => state.visibleRangesByPane);
+  const agentHydrationByPane = useAgentStore((state) => state.hydrationByPane);
+  const agentActiveHealthBootId = useAgentStore((state) => state.activeHealthBootId);
+  const agentSessionEpoch = useAgentStore((state) => state.sessionEpoch);
   const drawingSelectedByScope = useDrawingStore((state) => state.selectedByScope);
 
   const wsClient = useMemo(
@@ -1419,6 +1422,24 @@ export function App() {
       layout_id: activeLayout.id,
     });
   }, [activeLayout, agentContextUpdateRequest, isAgentSyncEnabled]);
+
+  useEffect(() => {
+    if (!isAgentSyncEnabled || activeLayout === null) {
+      return;
+    }
+    const agentState = useAgentStore.getState();
+    for (const pane of activeLayout.panes) {
+      if (agentHydrationByPane[pane.pane_id]?.status === "hydrated") {
+        void agentState.ensureDefaultIndicatorsForPane(pane.pane_id);
+      }
+    }
+  }, [
+    activeLayout,
+    agentActiveHealthBootId,
+    agentHydrationByPane,
+    agentSessionEpoch,
+    isAgentSyncEnabled,
+  ]);
 
   useEffect(() => {
     if (authStage !== "authenticated") {

@@ -10625,28 +10625,44 @@ class LiveFeedService:
         self,
         targets: Sequence[ContractFeedRuntime],
     ) -> None:
-        for idx, c_state in enumerate(targets):
-            if self._is_rate_limit_cooldown_active():
-                for rem_state in targets[idx:]:
-                    if self._hub.has_pending_subscription(rem_state.contract_id):
-                        rem_state.state = "DISCONNECTED"
-                        continue
-                    rem_state.state = "DEGRADED"
-                    rem_state.last_error = self._last_error
-                    rem_state.last_degraded_at_mono = self._mono_clock()
+        current_task = asyncio.current_task()
+        start_idx = 0
+        try:
+            for idx, c_state in enumerate(targets):
+                start_idx = idx
+                if self._is_rate_limit_cooldown_active():
+                    break
+                expected_global_gen, expected_contract_gen = (
+                    self._bump_contract_generation_and_cancel_live_tasks(
+                        c_state, cancel_recovery=False
+                    )
+                )
+                await self._run_contract_recovery(
+                    c_state.contract_id,
+                    expected_global_gen=expected_global_gen,
+                    expected_contract_gen=expected_contract_gen,
+                )
+                start_idx = idx + 1
+        finally:
+            changed = False
+            for rem_state in targets[start_idx:]:
+                if self._contracts.get(rem_state.contract_id) is not rem_state:
+                    continue
+                if rem_state.recovery_task is not current_task:
+                    continue
+                if rem_state.state != "RECOVERING":
+                    continue
+                if self._hub.has_pending_subscription(rem_state.contract_id):
+                    rem_state.state = "DISCONNECTED"
+                    changed = True
+                    continue
+                rem_state.state = "DEGRADED"
+                rem_state.last_error = self._last_error
+                rem_state.last_degraded_at_mono = self._mono_clock()
+                changed = True
+            if changed:
                 self._recompute_aggregate_state()
                 self._broadcast_status()
-                break
-            expected_global_gen, expected_contract_gen = (
-                self._bump_contract_generation_and_cancel_live_tasks(
-                    c_state, cancel_recovery=False
-                )
-            )
-            await self._run_contract_recovery(
-                c_state.contract_id,
-                expected_global_gen=expected_global_gen,
-                expected_contract_gen=expected_contract_gen,
-            )
 
     async def trigger_contract_recovery(
         self,

@@ -17,6 +17,7 @@ export function LayoutPicker({ onSelectLayout }: LayoutPickerProps) {
   const selectLayout = useLayoutStore((state) => state.selectLayout);
   const setTemplate = useLayoutStore((state) => state.setTemplate);
   const applyFxThreePanePreset = useLayoutStore((state) => state.applyFxThreePanePreset);
+  const applyFutFourPanePreset = useLayoutStore((state) => state.applyFutFourPanePreset);
   const saveActiveLayout = useLayoutStore((state) => state.saveActiveLayout);
   const saveLayoutAs = useLayoutStore((state) => state.saveLayoutAs);
   const renameActiveLayout = useLayoutStore((state) => state.renameActiveLayout);
@@ -179,6 +180,16 @@ export function LayoutPicker({ onSelectLayout }: LayoutPickerProps) {
           <div className="layout-picker__section">
             <div className="layout-picker__section-title">Quick Presets</div>
             <div className="layout-picker__row">
+              <button
+                type="button"
+                className="terminal-button"
+                data-preset-id="fut-4-grid"
+                aria-label="4-Pane FUT (MES / MNQ / MYM / MGC)"
+                disabled={activeLayout === null || saving}
+                onClick={() => applyFutFourPanePreset()}
+              >
+                4-Pane FUT (MES / MNQ / MYM / MGC)
+              </button>
               <button
                 type="button"
                 className="terminal-button"

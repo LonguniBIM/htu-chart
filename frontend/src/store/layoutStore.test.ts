@@ -988,4 +988,62 @@ describe("useLayoutStore (Phase 3 Part 2)", () => {
     expect(savedDefault?.template_id).toBe("4-grid-2x2");
     expect(savedDefault?.panes.map((p) => p.root_symbol)).toEqual(["MES", "MNQ", "MYM", "MGC"]);
   });
+
+  it("applies 4-Pane FUT preset (MES/MNQ/MYM/MGC) on 135m atomically without mutating saved layouts", () => {
+    /**
+     * Contract: applyFutFourPanePreset switches active draft to 4-grid-2x2 with MES/MNQ/MYM/MGC
+     * on 135m, preserves active pane live_mode, sets sync_config.symbol=false, activePaneId=pane-1,
+     * updates pane archives, marks dirty, bumps draftRevision, clears error, and leaves saved layouts untouched.
+     * Defect caught: Missing/partial FUT 4-pane preset or leaking draft changes into saved layouts.
+     */
+    const savedFx: LayoutRecord = makeFourPaneLayout({
+      id: "layout-fx-3",
+      name: "3 FX",
+      template_id: "3-cols",
+      panes: [
+        { pane_id: "pane-1", root_symbol: "6E", timeframe: "45m", live_mode: false, playback_mode: "live" },
+        { pane_id: "pane-2", root_symbol: "6B", timeframe: "45m", live_mode: true, playback_mode: "live" },
+        { pane_id: "pane-3", root_symbol: "6A", timeframe: "45m", live_mode: false, playback_mode: "live" },
+      ],
+      sync_config: {
+        symbol: true,
+        interval: true,
+        crosshair: true,
+        time: false,
+        dateRange: false,
+      },
+    });
+    useLayoutStore.getState().hydrateLayouts([savedFx]);
+    useLayoutStore.getState().selectPane("pane-2");
+    useLayoutStore.setState({ error: "Stale error" });
+    const revBefore = useLayoutStore.getState().draftRevision;
+
+    useLayoutStore.getState().applyFutFourPanePreset();
+    const state = useLayoutStore.getState();
+
+    expect(state.dirty).toBe(true);
+    expect(state.error).toBeNull();
+    expect(state.draftRevision).toBe(revBefore + 1);
+    expect(state.activePaneId).toBe("pane-1");
+    expect(state.activeLayout?.template_id).toBe("4-grid-2x2");
+    expect(state.activeLayout?.sync_config.symbol).toBe(false);
+    expect(state.activeLayout?.panes).toEqual([
+      { pane_id: "pane-1", root_symbol: "MES", timeframe: "135m", live_mode: true, playback_mode: "live" },
+      { pane_id: "pane-2", root_symbol: "MNQ", timeframe: "135m", live_mode: true, playback_mode: "live" },
+      { pane_id: "pane-3", root_symbol: "MYM", timeframe: "135m", live_mode: true, playback_mode: "live" },
+      { pane_id: "pane-4", root_symbol: "MGC", timeframe: "135m", live_mode: true, playback_mode: "live" },
+    ]);
+    expect(state.paneArchive["pane-1"]?.root_symbol).toBe("MES");
+    expect(state.paneArchive["pane-2"]?.root_symbol).toBe("MNQ");
+    expect(state.paneArchive["pane-3"]?.root_symbol).toBe("MYM");
+    expect(state.paneArchive["pane-4"]?.root_symbol).toBe("MGC");
+    expect(state.paneArchiveBySlot[0]?.root_symbol).toBe("MES");
+    expect(state.paneArchiveBySlot[1]?.root_symbol).toBe("MNQ");
+    expect(state.paneArchiveBySlot[2]?.root_symbol).toBe("MYM");
+    expect(state.paneArchiveBySlot[3]?.root_symbol).toBe("MGC");
+
+    const saved = state.layouts.find((item) => item.id === "layout-fx-3");
+    expect(saved?.template_id).toBe("3-cols");
+    expect(saved?.panes.map((p) => p.root_symbol)).toEqual(["6E", "6B", "6A"]);
+  });
 });

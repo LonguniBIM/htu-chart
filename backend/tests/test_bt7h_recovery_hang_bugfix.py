@@ -781,3 +781,137 @@ async def test_chart_settings_180_cap_and_bars_per_timeframe_clamping(tmp_path: 
     finally:
         await upstream.aclose()
         await tg_client.aclose()
+
+
+async def test_degraded_batch_recovery_cancellation_never_strands_siblings_in_recovering(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: When a shared _run_degraded_batch_recovery task is cancelled mid-batch
+    (e.g. because c1 is taken over by a scoped _launch_contract_recovery task), remaining
+    siblings (c2, c3) still pointing at the cancelled batch_task transition from RECOVERING
+    to DEGRADED (or DISCONNECTED when subscription is pending) with last_degraded_at_mono set,
+    without clobbering c1's newer recovery_task or any already-LIVE contract.
+
+    Defect caught: Shared batch_task cancellation leaving c2/c3 permanently stranded in RECOVERING.
+    """
+    cid_c1 = "CON.F.US.MES.Z26"
+    cid_c2 = "CON.F.US.MNQ.Z26"
+    cid_c3 = "CON.F.US.MYM.Z26"
+    cid_c4 = "CON.F.US.MGC.Z26"
+    now_ts = _et_ts(2026, 11, 12, 12, 0, 0)
+    mono_ref = [250.0]
+
+    class _PendingStubHub(_StubHub):
+        def __init__(self, pending_cids: set[str]) -> None:
+            super().__init__()
+            self._pending_cids = pending_cids
+
+        def has_pending_subscription(self, cid: str) -> bool:
+            return cid in self._pending_cids
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        signalr_enabled=True,
+        alert_scanner_enabled=False,
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta_batch_cancel.db")
+    sqlite_store.initialize()
+    try:
+        parquet_store = ParquetStore(tmp_path / "parquet_batch_cancel", sqlite_store=sqlite_store)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"success": True, "token": "jwt-batch"})
+            )
+        ) as auth_client:
+            auth = TopstepAuthService(settings, auth_client)
+            await auth.login("alice", "api-key")
+            hub = _PendingStubHub(pending_cids={cid_c3})
+            svc = LiveFeedService(
+                settings,
+                auth,
+                cast(Any, object()),
+                parquet_store,
+                sqlite_store,
+                aggregator=BarAggregator(timeframes=("1m",)),
+                signalr_hub=cast(Any, hub),
+                recovery_timeframes=("1m",),
+                clock=lambda: now_ts,
+                monotonic_clock=lambda: mono_ref[0],
+            )
+            await svc.set_active_contracts([cid_c1, cid_c2, cid_c3, cid_c4], live_mode=False)
+            c1 = svc._contracts[cid_c1]
+            c2 = svc._contracts[cid_c2]
+            c3 = svc._contracts[cid_c3]
+            c4 = svc._contracts[cid_c4]
+            for c_state in (c1, c2, c3, c4):
+                c_state.state = "DEGRADED"
+
+            c1_entered = asyncio.Event()
+            release_new_c1 = asyncio.Event()
+            call_count_c1 = 0
+
+            async def _fake_run_contract_recovery(
+                cid: str,
+                *,
+                expected_global_gen: int,
+                expected_contract_gen: int,
+                now_utc: int | None = None,
+            ) -> None:
+                nonlocal call_count_c1
+                del expected_global_gen, expected_contract_gen, now_utc
+                if cid == cid_c1:
+                    call_count_c1 += 1
+                    if call_count_c1 == 1:
+                        c1_entered.set()
+                        await asyncio.Event().wait()
+                    await release_new_c1.wait()
+                    c1.state = "LIVE"
+                    return
+                svc._contracts[cid].state = "LIVE"
+
+            monkeypatch.setattr(svc, "_run_contract_recovery", _fake_run_contract_recovery)
+            broadcast_count = 0
+            orig_broadcast = svc._broadcast_status
+
+            def _counting_broadcast() -> None:
+                nonlocal broadcast_count
+                broadcast_count += 1
+                orig_broadcast()
+
+            monkeypatch.setattr(svc, "_broadcast_status", _counting_broadcast)
+
+            batch_task = svc._launch_degraded_batch_recovery([c1, c2, c3, c4])
+            assert batch_task is not None
+            await asyncio.wait_for(c1_entered.wait(), timeout=2.0)
+
+            # Simulate c4 having already reached LIVE before batch cancellation.
+            c4.state = "LIVE"
+            broadcasts_before_cancel = broadcast_count
+            mono_ref[0] = 275.5
+
+            # Launch a scoped recovery on c1, which cancels the shared batch_task.
+            new_c1_task = svc._launch_contract_recovery(c1, reason="scoped_takeover")
+            assert new_c1_task is not None
+            assert new_c1_task is not batch_task
+
+            with pytest.raises(asyncio.CancelledError):
+                await batch_task
+
+            # c2 (no pending subscription) must transition to DEGRADED with timestamp set.
+            assert c2.state == "DEGRADED"
+            assert c2.last_degraded_at_mono == 275.5
+            # c3 (pending subscription) must transition to DISCONNECTED.
+            assert c3.state == "DISCONNECTED"
+            # c4 (already LIVE) and c1 (owned by newer recovery_task) must not be clobbered.
+            assert c4.state == "LIVE"
+            assert c1.recovery_task is new_c1_task
+            assert c1.state == "RECOVERING"
+            assert broadcast_count > broadcasts_before_cancel
+
+            release_new_c1.set()
+            await new_c1_task
+            assert c1.state == "LIVE"
+            await svc.stop()
+    finally:
+        sqlite_store.close()

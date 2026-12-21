@@ -52,6 +52,7 @@ import { AgentPanel } from "./AgentPanel";
 import {
   AGENT_CONTEXT_SYNC_DEBOUNCE_MS,
   AGENT_RULE_PRESETS,
+  DEFAULT_AUTO_INDICATOR_PRESETS,
   MAX_WS_SUBSCRIPTIONS_PER_CLIENT,
   MTF_FORMING_TICK_MIN_INTERVAL_MS,
   filterAgentOutputsByReplayCursor,
@@ -11991,5 +11992,201 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
       expect(stripped.rows[0]!.level).toBe(5012.5);
       expect(stripped.gate_405m).toBeUndefined();
     }
+  });
+
+  it("auto-loads default 3 indicators via validate->preview->apply, skips dismissed in session, deduplicates per bootId, and fails soft", async () => {
+    /**
+     * Contract: ensureDefaultIndicatorsForPane applies missing presets from
+     * DEFAULT_AUTO_INDICATOR_PRESETS (session_breaks, trend_magic, bt7h) using the backend's
+     * validate -> preview -> apply workflow, deduplicates per (paneId, sessionEpoch, bootId),
+     * skips indicators dismissed via removeActiveIndicator during the same browser session
+     * (even across server restart bootId changes), clears dismissed state on reset(), and
+     * fails soft on API errors without setting store error state.
+     * Defect caught: Missing default indicators on web open/restart, duplicate apply bursts,
+     * or re-applying indicators explicitly dismissed by the user in the same session.
+     */
+    expect(DEFAULT_AUTO_INDICATOR_PRESETS).toEqual([
+      "session_breaks",
+      "trend_magic",
+      "bt7h",
+    ]);
+
+    useAgentStore.getState().reset();
+    validateAgentIndicatorMock.mockReset();
+    previewAgentIndicatorMock.mockReset();
+    applyAgentIndicatorMock.mockReset();
+    removeAgentIndicatorMock.mockReset();
+
+    let rev = 10;
+    validateAgentIndicatorMock.mockImplementation(async (req) => ({
+      valid: true,
+      validation_token: `val-${req.rule_spec?.indicator_id ?? "unknown"}`,
+      tier: req.tier,
+      spec_digest: `dig-${req.rule_spec?.indicator_id ?? "unknown"}`,
+      detection_kind: req.rule_spec?.detection_rule.kind ?? null,
+      confirmation_timing: req.confirmation_timing,
+      repaint_allowed: req.repaint_allowed,
+      normalized_spec: req.rule_spec ?? null,
+      errors: [],
+      warnings: [],
+      custom_code_enabled: false,
+      sandbox_available: false,
+    }));
+    previewAgentIndicatorMock.mockImplementation(async (req) => ({
+      preview_token: `tok-${req.rule_spec?.indicator_id ?? "unknown"}`,
+      spec_digest: req.spec_digest ?? `dig-${req.rule_spec?.indicator_id ?? "unknown"}`,
+      tier: req.tier,
+      detection_kind: req.rule_spec?.detection_rule.kind ?? null,
+      workspace_id: req.workspace_id ?? "default",
+      pane_id: req.pane_id ?? "pane-1",
+      root_symbol: "MES",
+      contract_id: req.contract_id ?? "CON.F.US.MES.Z26",
+      timeframe: "135m",
+      bar_count: 100,
+      replay_cursor_time: null,
+      drawing_candidates: [],
+      lines: [],
+      markers: [],
+      boxes: [],
+    }));
+    applyAgentIndicatorMock.mockImplementation(async (req) => {
+      rev += 1;
+      return {
+        applied: true,
+        mode: "live_indicator",
+        indicator_id: req.rule_spec?.indicator_id ?? "unknown",
+        name: req.rule_spec?.name ?? "Unknown",
+        tier: req.tier,
+        detection_kind: req.rule_spec?.detection_rule.kind ?? null,
+        spec_digest: req.spec_digest ?? `dig-${req.rule_spec?.indicator_id ?? "unknown"}`,
+        workspace_id: req.workspace_id ?? "default",
+        pane_id: req.pane_id ?? "pane-1",
+        context_revision: rev,
+        replay_cursor_time: null,
+        outputs: { lines: [], markers: [], boxes: [] },
+      };
+    });
+
+    const pane1 = {
+      pane_id: "pane-1",
+      root_symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.Z26",
+      timeframe: "135m" as const,
+      live_mode: false,
+      playback_mode: "live" as const,
+      visible_time_range: null,
+      replay_cursor_time: null,
+      selected_object_ids: [] as string[],
+    };
+    const snapshot: AgentWorkspaceSnapshot = {
+      workspace_id: "default",
+      active_pane_id: "pane-1",
+      active_pane: pane1,
+      context_revision: 10,
+      updated_at_utc: 1700000000,
+      panes: [pane1],
+    };
+    useAgentStore.setState({
+      workspaceContext: snapshot,
+      indicatorsByPane: { "pane-1": [] },
+    });
+    useAgentStore.getState().applyHealthSnapshot(
+      {
+        connected: true,
+        live: false,
+        boot_id: "boot-1",
+        status_seq: 1,
+        hub_connected: true,
+        global_recovery_active: false,
+        feed_state: "LIVE",
+        contracts: {},
+      },
+      "ws",
+    );
+
+    const appliedFirst = await useAgentStore.getState().ensureDefaultIndicatorsForPane("pane-1");
+    expect(appliedFirst).toEqual([
+      "agent-session-breaks",
+      "agent-trend-magic-20-5",
+      "agent-bt7h",
+    ]);
+    expect(validateAgentIndicatorMock).toHaveBeenCalledTimes(3);
+    expect(previewAgentIndicatorMock).toHaveBeenCalledTimes(3);
+    expect(applyAgentIndicatorMock).toHaveBeenCalledTimes(3);
+    expect(
+      useAgentStore.getState().indicatorsByPane["pane-1"]?.map((i) => i.indicator_id),
+    ).toEqual(["agent-session-breaks", "agent-trend-magic-20-5", "agent-bt7h"]);
+
+    // Repeat call for same (paneId, sessionEpoch, bootId) is deduplicated (zero extra POSTs).
+    const appliedDup = await useAgentStore.getState().ensureDefaultIndicatorsForPane("pane-1");
+    expect(appliedDup).toEqual([]);
+    expect(applyAgentIndicatorMock).toHaveBeenCalledTimes(3);
+
+    // User explicitly removes agent-bt7h -> recorded in dismissedDefaultIndicatorsByPane.
+    removeAgentIndicatorMock.mockResolvedValueOnce({
+      removed: true,
+      indicator_id: "agent-bt7h",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      context_revision: 20,
+      indicators: (useAgentStore.getState().indicatorsByPane["pane-1"] ?? []).filter(
+        (i) => i.indicator_id !== "agent-bt7h",
+      ),
+    });
+    const removed = await useAgentStore.getState().removeActiveIndicator("pane-1", "agent-bt7h");
+    expect(removed).toBe(true);
+    expect(useAgentStore.getState().dismissedDefaultIndicatorsByPane["pane-1"]).toEqual([
+      "agent-bt7h",
+    ]);
+
+    // Simulate server restart (new bootId via health snapshot resets context_revision tracking
+    // and server lost indicators) -> re-applies session_breaks & trend_magic, but skips
+    // dismissed agent-bt7h within the same browser session.
+    validateAgentIndicatorMock.mockClear();
+    previewAgentIndicatorMock.mockClear();
+    applyAgentIndicatorMock.mockClear();
+    rev = 0;
+    useAgentStore.setState({
+      indicatorsByPane: { "pane-1": [] },
+    });
+    useAgentStore.getState().applyHealthSnapshot(
+      {
+        connected: true,
+        live: false,
+        boot_id: "boot-2",
+        status_seq: 1,
+        hub_connected: true,
+        global_recovery_active: false,
+        feed_state: "LIVE",
+        contracts: {},
+      },
+      "ws",
+    );
+    const appliedAfterRestart = await useAgentStore
+      .getState()
+      .ensureDefaultIndicatorsForPane("pane-1");
+    expect(appliedAfterRestart).toEqual([
+      "agent-session-breaks",
+      "agent-trend-magic-20-5",
+    ]);
+    expect(applyAgentIndicatorMock).toHaveBeenCalledTimes(2);
+
+    // Reset clears dismissedDefaultIndicatorsByPane (fresh page load / session).
+    useAgentStore.getState().reset();
+    expect(useAgentStore.getState().dismissedDefaultIndicatorsByPane).toEqual({});
+
+    // Fail-soft: validate/apply error does not throw or set store error state.
+    validateAgentIndicatorMock.mockRejectedValueOnce(new Error("Server unavailable"));
+    previewAgentIndicatorMock.mockRejectedValue(new Error("Preview failed"));
+    useAgentStore.setState({
+      workspaceContext: snapshot,
+      indicatorsByPane: { "pane-1": [] },
+      activeHealthBootId: "boot-3",
+    });
+    const appliedSoftFail = await useAgentStore
+      .getState()
+      .ensureDefaultIndicatorsForPane("pane-1");
+    expect(appliedSoftFail).toEqual([]);
+    expect(useAgentStore.getState().error).toBeNull();
   });
 });

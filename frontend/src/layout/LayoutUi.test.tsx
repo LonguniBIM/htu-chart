@@ -440,6 +440,56 @@ describe("LayoutPicker and SyncControls UI (Phase 3 Part 2)", () => {
     expect(saved?.template_id).toBe("4-grid-2x2");
     expect(saved?.panes.map((p) => p.root_symbol)).toEqual(["MES", "MNQ", "MYM", "MGC"]);
   });
+
+  it("applies 4-Pane FUT (MES / MNQ / MYM / MGC) quick preset from LayoutPicker", () => {
+    /**
+     * Contract: Clicking "4-Pane FUT (MES / MNQ / MYM / MGC)" (data-preset-id="fut-4-grid")
+     * switches the active draft to 4-grid-2x2 with MES/MNQ/MYM/MGC on 135m, activePaneId=pane-1,
+     * sync_config.symbol=false, and dirty=true without mutating the saved FX layout.
+     * Defect caught: Missing FUT quick-preset button, wrong data-preset-id, or broken wiring.
+     */
+    const fxLayout: LayoutRecord = {
+      ...makeDefaultLayout(),
+      id: "layout-fx-saved",
+      name: "FX View",
+      template_id: "3-cols",
+      panes: [
+        { pane_id: "pane-1", root_symbol: "6E", timeframe: "135m", live_mode: false, playback_mode: "live" },
+        { pane_id: "pane-2", root_symbol: "6B", timeframe: "135m", live_mode: false, playback_mode: "live" },
+        { pane_id: "pane-3", root_symbol: "6A", timeframe: "135m", live_mode: false, playback_mode: "live" },
+      ],
+      sync_config: {
+        symbol: true,
+        interval: true,
+        crosshair: true,
+        time: false,
+        dateRange: false,
+      },
+    };
+    useLayoutStore.getState().hydrateLayouts([fxLayout]);
+    useLayoutStore.getState().selectPane("pane-3");
+    render(<LayoutPicker />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Layout picker" }));
+    const futBtn = screen.getByRole("button", { name: "4-Pane FUT (MES / MNQ / MYM / MGC)" });
+    expect(futBtn.getAttribute("data-preset-id")).toBe("fut-4-grid");
+    fireEvent.click(futBtn);
+
+    const state = useLayoutStore.getState();
+    expect(state.dirty).toBe(true);
+    expect(state.activePaneId).toBe("pane-1");
+    expect(state.activeLayout?.template_id).toBe("4-grid-2x2");
+    expect(state.activeLayout?.sync_config.symbol).toBe(false);
+    expect(state.activeLayout?.panes.map((p) => [p.root_symbol, p.timeframe])).toEqual([
+      ["MES", "135m"],
+      ["MNQ", "135m"],
+      ["MYM", "135m"],
+      ["MGC", "135m"],
+    ]);
+    const saved = state.layouts.find((l) => l.id === "layout-fx-saved");
+    expect(saved?.template_id).toBe("3-cols");
+    expect(saved?.panes.map((p) => p.root_symbol)).toEqual(["6E", "6B", "6A"]);
+  });
 });
 
 function makeMockWsClient(): MarketWsClient {

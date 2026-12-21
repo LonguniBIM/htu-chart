@@ -295,6 +295,19 @@ export const AGENT_RULE_PRESETS: Record<AgentRulePresetKey, AgentRuleSpec> = {
   },
 };
 
+export const DEFAULT_AUTO_INDICATOR_PRESETS = [
+  "session_breaks",
+  "trend_magic",
+  "bt7h",
+] as const;
+
+const DEFAULT_AUTO_INDICATOR_IDS = new Set<string>(
+  DEFAULT_AUTO_INDICATOR_PRESETS.flatMap((key) => {
+    const id = AGENT_RULE_PRESETS[key].indicator_id;
+    return typeof id === "string" && id.length > 0 ? [id] : [];
+  }),
+);
+
 export const DEFAULT_CUSTOM_INDICATOR_CODE = [
   "def compute_indicator(bars, params=None):",
   '    """Causal indicator template returning lines, markers, and boxes."""',
@@ -397,6 +410,7 @@ export interface AgentStoreState {
   previewDraftFingerprint: string | null;
   indicatorsByPane: Record<string, AgentActiveIndicator[]>;
   indicatorScopeByPane: Record<string, string>;
+  dismissedDefaultIndicatorsByPane: Record<string, string[]>;
   replayCutoffUtcByPane: Record<string, number | null>;
   hydrationByPane: Record<string, PaneHydrationEntry>;
   hydrationGenByPane: Record<string, number>;
@@ -506,6 +520,7 @@ export interface AgentStoreState {
     drawingScope: DrawingScopeTarget | null,
   ) => Promise<AgentApplyIndicatorResponse | null>;
   removeActiveIndicator: (paneId: string, indicatorId: string) => Promise<boolean>;
+  ensureDefaultIndicatorsForPane: (paneId: string) => Promise<string[]>;
 
   undoAgentScope: (paneId: string, drawingScope: DrawingScopeTarget) => Promise<boolean>;
   redoAgentScope: (paneId: string, drawingScope: DrawingScopeTarget) => Promise<boolean>;
@@ -1962,6 +1977,9 @@ function abortPaneScopedControllers(paneId: string): AbortedPaneOps {
   return { preview, apply, undoRedo, capture, removeIds };
 }
 
+const defaultIndicatorEnsureKeys = new Set<string>();
+const defaultIndicatorEnsureControllers = new Map<string, AbortController>();
+
 function abortAllAgentControllers(): void {
   clearContextSyncTimer();
   clearAllPaneFormingFlushTimers();
@@ -2011,6 +2029,9 @@ function abortAllAgentControllers(): void {
   paneIndicatorsControllers.clear();
   paneIndicatorsInFlight.clear();
   paneIndicatorsPendingReload.clear();
+  defaultIndicatorEnsureControllers.forEach((ctrl) => ctrl.abort());
+  defaultIndicatorEnsureControllers.clear();
+  defaultIndicatorEnsureKeys.clear();
   lastPaneLoadOutcome.clear();
   needsPostSyncHydration.clear();
   for (const cancel of paneHydrationRetryTimers.values()) {
@@ -2987,6 +3008,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
     previewDraftFingerprint: null,
     indicatorsByPane: {},
     indicatorScopeByPane: {},
+    dismissedDefaultIndicatorsByPane: {},
     replayCutoffUtcByPane: {},
     hydrationByPane: {},
     hydrationGenByPane: {},
@@ -5591,6 +5613,9 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           });
           shouldReloadBt7hClosed =
             state.showClosedBt7h && normalizedIndicators.some(mayNeedBt7hClosedReload);
+          const prevDismissed = state.dismissedDefaultIndicatorsByPane[res.pane_id] ?? [];
+          const shouldRecordDismissed =
+            DEFAULT_AUTO_INDICATOR_IDS.has(indicatorId) && !prevDismissed.includes(indicatorId);
           return {
             removingId: state.removingId === indicatorId ? null : state.removingId,
             contextRevision: Math.max(state.contextRevision, res.context_revision),
@@ -5598,6 +5623,14 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               ...state.indicatorsByPane,
               [res.pane_id]: mergedIndicators,
             },
+            ...(shouldRecordDismissed
+              ? {
+                  dismissedDefaultIndicatorsByPane: {
+                    ...state.dismissedDefaultIndicatorsByPane,
+                    [res.pane_id]: [...prevDismissed, indicatorId],
+                  },
+                }
+              : {}),
             ...(scopeToStore !== undefined
               ? {
                   indicatorScopeByPane: {
@@ -5643,6 +5676,271 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
           set((state) => ({
             removingId: state.removingId === indicatorId ? null : state.removingId,
           }));
+        }
+      }
+    },
+
+    ensureDefaultIndicatorsForPane: async (paneId) => {
+      const stateAtStart = get();
+      const loadedIndicators = stateAtStart.indicatorsByPane[paneId];
+      if (loadedIndicators === undefined) {
+        return [];
+      }
+      const workspacePane = stateAtStart.workspaceContext?.panes.find(
+        (p) => p.pane_id === paneId,
+      );
+      const contractId = workspacePane?.contract_id?.trim() || null;
+      if (contractId === null) {
+        return [];
+      }
+      const requestEpoch = stateAtStart.sessionEpoch;
+      const bootId =
+        stateAtStart.activeHealthBootId ?? activeTableServerBootId ?? "default";
+      const dedupKey = `${paneId}|${requestEpoch}|${bootId}`;
+      if (defaultIndicatorEnsureKeys.has(dedupKey)) {
+        return [];
+      }
+
+      const existingIds = new Set(loadedIndicators.map((item) => item.indicator_id));
+      const dismissedIds = new Set(
+        stateAtStart.dismissedDefaultIndicatorsByPane[paneId] ?? [],
+      );
+      const missingPresets = DEFAULT_AUTO_INDICATOR_PRESETS.filter((presetKey) => {
+        const indicatorId = AGENT_RULE_PRESETS[presetKey].indicator_id;
+        return (
+          typeof indicatorId === "string" &&
+          indicatorId.length > 0 &&
+          !existingIds.has(indicatorId) &&
+          !dismissedIds.has(indicatorId)
+        );
+      });
+
+      defaultIndicatorEnsureKeys.add(dedupKey);
+      if (missingPresets.length === 0) {
+        return [];
+      }
+
+      const controller = new AbortController();
+      defaultIndicatorEnsureControllers.set(dedupKey, controller);
+      const capturedGen = paneScopeGen.get(paneId) ?? 0;
+      const targetScopeKey =
+        paneTrackMeta.get(paneId)?.scopeKey ??
+        (workspacePane !== undefined
+          ? buildPaneScopeKey({
+              root_symbol: workspacePane.root_symbol,
+              contract_id: contractId,
+              timeframe: workspacePane.timeframe,
+              live_mode: workspacePane.live_mode,
+            })
+          : undefined);
+      const appliedIds: string[] = [];
+
+      const isStale = (): boolean => {
+        const cur = get();
+        const curBootId = cur.activeHealthBootId ?? activeTableServerBootId ?? "default";
+        if (
+          controller.signal.aborted ||
+          cur.sessionEpoch !== requestEpoch ||
+          curBootId !== bootId ||
+          (paneScopeGen.get(paneId) ?? 0) !== capturedGen
+        ) {
+          return true;
+        }
+        const curScopeKey = paneTrackMeta.get(paneId)?.scopeKey;
+        return (
+          curScopeKey !== undefined &&
+          targetScopeKey !== undefined &&
+          curScopeKey !== targetScopeKey
+        );
+      };
+
+      try {
+        for (const presetKey of missingPresets) {
+          if (isStale()) {
+            return appliedIds;
+          }
+          const spec = AGENT_RULE_PRESETS[presetKey];
+          const specIndicatorId = spec.indicator_id;
+          if (typeof specIndicatorId !== "string" || specIndicatorId.length === 0) {
+            continue;
+          }
+          const curState = get();
+          if (
+            (curState.dismissedDefaultIndicatorsByPane[paneId] ?? []).includes(
+              specIndicatorId,
+            ) ||
+            (curState.indicatorsByPane[paneId] ?? []).some(
+              (item) => item.indicator_id === specIndicatorId,
+            )
+          ) {
+            continue;
+          }
+
+          try {
+            const validated = await validateAgentIndicator(
+              {
+                tier: "rule_spec",
+                rule_spec: spec,
+                confirmation_timing: "on_bar_close",
+                repaint_allowed: false,
+              },
+              controller.signal,
+            );
+            if (isStale()) {
+              return appliedIds;
+            }
+            if (validated === undefined || !validated.valid) {
+              continue;
+            }
+
+            const previewed = await previewAgentIndicator(
+              {
+                workspace_id: curState.workspaceId,
+                pane_id: paneId,
+                tier: "rule_spec",
+                rule_spec: spec,
+                confirmation_timing: "on_bar_close",
+                repaint_allowed: false,
+                spec_digest: validated.spec_digest,
+                contract_id: contractId,
+                include_mtf_table: false,
+              },
+              controller.signal,
+            );
+            if (isStale()) {
+              return appliedIds;
+            }
+            if (previewed === undefined || !previewed.preview_token) {
+              continue;
+            }
+
+            const res = await applyAgentIndicator(
+              {
+                workspace_id: curState.workspaceId,
+                pane_id: paneId,
+                tier: "rule_spec",
+                rule_spec: spec,
+                confirmation_timing: "on_bar_close",
+                repaint_allowed: false,
+                spec_digest: previewed.spec_digest,
+                preview_token: previewed.preview_token,
+                contract_id: contractId,
+                include_mtf_table: false,
+              },
+              controller.signal,
+            );
+            if (isStale()) {
+              return appliedIds;
+            }
+            if (res === undefined || res.mode !== "live_indicator") {
+              continue;
+            }
+            if (
+              (get().dismissedDefaultIndicatorsByPane[paneId] ?? []).includes(
+                specIndicatorId,
+              )
+            ) {
+              continue;
+            }
+
+            const prevRev = indicatorRevisionByPane.get(res.pane_id) ?? 0;
+            if (res.context_revision < prevRev) {
+              continue;
+            }
+            indicatorRevisionByPane.set(res.pane_id, res.context_revision);
+            const fallbackMtfSpec: AgentMtfTableSpec | undefined =
+              spec.detection_rule.kind === "trend_magic"
+                ? {
+                    eligible: spec.detection_rule.show_mtf_table ?? true,
+                    default_position:
+                      spec.detection_rule.mtf_table_position ?? "top_right",
+                    timeframes: spec.detection_rule.mtf_timeframes ?? [
+                      "405m",
+                      "135m",
+                      "45m",
+                      "15m",
+                    ],
+                  }
+                : undefined;
+            const resolvedMtfSpec =
+              res.mtf_table_spec !== undefined ? res.mtf_table_spec : fallbackMtfSpec;
+            const applyBaseOutputs = stripTablesFromOutputs(res.outputs);
+            const nextRecord: AgentActiveIndicator = {
+              indicator_id: res.indicator_id,
+              name: res.name,
+              tier: res.tier,
+              detection_kind:
+                res.detection_kind !== undefined
+                  ? res.detection_kind
+                  : spec.detection_rule.kind,
+              spec_digest: res.spec_digest,
+              confirmation_timing: "on_bar_close",
+              repaint_allowed: false,
+              applied_at_utc: Math.floor(Date.now() / 1000),
+              ...(resolvedMtfSpec !== undefined
+                ? { mtf_table_spec: resolvedMtfSpec }
+                : {}),
+              outputs: applyBaseOutputs,
+            };
+            set((state) => {
+              const existing = state.indicatorsByPane[res.pane_id] ?? [];
+              const filtered = existing.filter(
+                (item) => item.indicator_id !== res.indicator_id,
+              );
+              const paneMeta = resolvePaneMtfContext(res.pane_id, state);
+              const effectiveScopeKey = paneMeta.scopeKey ?? targetScopeKey;
+              const mergedIndicators = mergeCapabilityOnlyIndicators({
+                existingIndicators: existing,
+                incomingIndicators: [...filtered, nextRecord],
+                paneId: res.pane_id,
+                scopeKey: effectiveScopeKey,
+                playbackMode: paneMeta.playbackMode,
+                replayCursorTime: paneMeta.replayCursorTime,
+                mtfDemandGen: getPaneMtfDemandGen(res.pane_id),
+                trendMagicTableVisible:
+                  useChartSettingsStore.getState().trendMagicTableVisible,
+              });
+              return {
+                contextRevision: Math.max(
+                  state.contextRevision,
+                  res.context_revision,
+                ),
+                indicatorsByPane: {
+                  ...state.indicatorsByPane,
+                  [res.pane_id]: mergedIndicators,
+                },
+                ...(effectiveScopeKey !== undefined
+                  ? {
+                      indicatorScopeByPane: {
+                        ...state.indicatorScopeByPane,
+                        [res.pane_id]:
+                          extractIndicatorBindingScopeKey(effectiveScopeKey),
+                      },
+                    }
+                  : {}),
+              };
+            });
+            appliedIds.push(specIndicatorId);
+            if (
+              useChartSettingsStore.getState().trendMagicTableVisible &&
+              resolvedMtfSpec?.eligible === true
+            ) {
+              void get().requestPaneIndicatorsRefresh(res.pane_id, {
+                reason: "resync",
+              });
+            }
+          } catch (err: unknown) {
+            if (isAbortError(err) || isStale()) {
+              return appliedIds;
+            }
+            // Fail soft: background default auto-load never crashes or sets error state.
+            continue;
+          }
+        }
+        return appliedIds;
+      } finally {
+        if (defaultIndicatorEnsureControllers.get(dedupKey) === controller) {
+          defaultIndicatorEnsureControllers.delete(dedupKey);
         }
       }
     },
@@ -6104,6 +6402,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
         previewDraftFingerprint: null,
         indicatorsByPane: {},
         indicatorScopeByPane: {},
+        dismissedDefaultIndicatorsByPane: {},
         replayCutoffUtcByPane: {},
         hydrationByPane: {},
         hydrationGenByPane: {},

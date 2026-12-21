@@ -5385,4 +5385,60 @@ describe("App Replay & Backtest Integration (Phase 5 Part 2)", () => {
     expect(activeLayout?.template_id).toBe("4-grid-2x2");
     expect(activeLayout?.panes.map((p) => p.root_symbol)).toEqual(["MES", "MNQ", "MYM", "MGC"]);
   });
+
+  it("invokes ensureDefaultIndicatorsForPane when a pane transitions to hydrated", async () => {
+    /**
+     * Contract: Once App has agent sync enabled and a pane's hydrationByPane entry becomes
+     * "hydrated", App invokes useAgentStore.getState().ensureDefaultIndicatorsForPane(paneId)
+     * without raw timers or crashing.
+     * Defect caught: App.tsx failing to wire default 3-indicator auto-load after hydration.
+     */
+    const ensureSpy = vi
+      .spyOn(useAgentStore.getState(), "ensureDefaultIndicatorsForPane")
+      .mockResolvedValue([]);
+    fetchSessionMock.mockResolvedValue({ authenticated: true, csrf_token: "csrf-auto-ind" });
+    fetchStatusMock.mockResolvedValue({
+      connected: true,
+      live: false,
+      boot_id: "boot-auto-ind",
+      status_seq: 1,
+      hub_connected: true,
+      global_recovery_active: false,
+      feed_state: "LIVE",
+      contracts: {},
+      agent: { enabled: true },
+    } as unknown as StatusResponse);
+    listLayoutsMock.mockResolvedValue([SAMPLE_LAYOUT]);
+    fetchContractsMock.mockResolvedValue({
+      live: false,
+      contracts: {
+        MES: { selected: { id: "CON.F.US.MES.Z26", name: "MES" }, error_type: null, error: null },
+        MNQ: { selected: { id: "CON.F.US.MNQ.Z26", name: "MNQ" }, error_type: null, error: null },
+        MYM: { selected: { id: "CON.F.US.MYM.Z26", name: "MYM" }, error_type: null, error: null },
+        MGC: { selected: { id: "CON.F.US.MGC.Z26", name: "MGC" }, error_type: null, error: null },
+      },
+    } as unknown as ContractsResponse);
+
+    render(<App />);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    await act(async () => {
+      useAgentStore.setState({
+        hydrationByPane: {
+          "pane-1": {
+            status: "hydrated",
+            gen: 1,
+            scopeKey: "default|layout-1|pane-1|MES|CON.F.US.MES.Z26|5m|0",
+            attempts: 1,
+          },
+        },
+      });
+      await flushMicrotasks();
+    });
+
+    expect(ensureSpy).toHaveBeenCalledWith("pane-1");
+    ensureSpy.mockRestore();
+  });
 });

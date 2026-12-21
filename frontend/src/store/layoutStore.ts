@@ -39,6 +39,7 @@ export interface LayoutStoreState {
   selectPane: (paneId: string) => void;
   setTemplate: (templateId: LayoutTemplateId) => void;
   applyFxThreePanePreset: () => void;
+  applyFutFourPanePreset: () => void;
   setPaneSymbol: (paneId: string, rootSymbol: RootSymbol) => void;
   setPaneTimeframe: (paneId: string, timeframe: Timeframe) => void;
   toggleSync: (key: keyof SyncConfig) => void;
@@ -400,6 +401,56 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => ({
         },
       },
       activePaneId: resolveSurvivingActivePaneId(activePaneId, nextPanes),
+      paneArchive: nextArchive,
+      paneArchiveBySlot: nextArchiveBySlot,
+      dirty: true,
+      error: null,
+      draftRevision: state.draftRevision + 1,
+    }));
+  },
+
+  applyFutFourPanePreset: () => {
+    const { activeLayout, activePaneId, paneArchive, paneArchiveBySlot } = get();
+    if (activeLayout === null) {
+      return;
+    }
+    const nextArchive: Record<string, PaneConfig> = { ...paneArchive };
+    const nextArchiveBySlot: Record<number, PaneConfig> = { ...paneArchiveBySlot };
+    activeLayout.panes.forEach((pane, idx) => {
+      nextArchive[pane.pane_id] = clonePane(pane);
+      nextArchiveBySlot[idx] = clonePane(pane);
+    });
+
+    const referencePane =
+      activeLayout.panes.find((pane) => pane.pane_id === activePaneId) ??
+      activeLayout.panes[0];
+    const liveMode = referencePane?.live_mode ?? false;
+    const futSymbols: readonly RootSymbol[] = ["MES", "MNQ", "MYM", "MGC"];
+    const nextPanes: PaneConfig[] = futSymbols.map((rootSymbol, idx) => {
+      const paneId = `pane-${idx + 1}`;
+      const pane: PaneConfig = {
+        pane_id: paneId,
+        root_symbol: rootSymbol,
+        timeframe: "135m",
+        live_mode: liveMode,
+        playback_mode: "live",
+      };
+      nextArchive[paneId] = clonePane(pane);
+      nextArchiveBySlot[idx] = clonePane(pane);
+      return pane;
+    });
+
+    set((state) => ({
+      activeLayout: {
+        ...activeLayout,
+        template_id: "4-grid-2x2",
+        panes: nextPanes,
+        sync_config: {
+          ...activeLayout.sync_config,
+          symbol: false,
+        },
+      },
+      activePaneId: "pane-1",
       paneArchive: nextArchive,
       paneArchiveBySlot: nextArchiveBySlot,
       dirty: true,

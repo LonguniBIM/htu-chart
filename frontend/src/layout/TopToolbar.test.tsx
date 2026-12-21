@@ -175,6 +175,124 @@ describe("TopToolbar Scanner & Telegram controls", () => {
     expect(degBadge.getAttribute("title")).toContain("MGC: LIVE (not ready)");
   });
 
+  it("distinguishes Scanner: RECOVERING (2/7) from Scanner: DEGRADED (2/7)", () => {
+    /**
+     * Contract: When scanner is enabled with 2/7 ready, zero symbol_errors, all 7 symbols tracked,
+     * and all 5 non-ready contracts in state="RECOVERING", TopToolbar shows "Scanner: RECOVERING (2/7)".
+     * Any symbol_error, missing symbol, DEGRADED/DISCONNECTED contract, or LIVE(not ready) contract
+     * shows "Scanner: DEGRADED (2/7)".
+     * Defect caught: Reporting transient RECOVERING startups as persistent DEGRADED failures.
+     */
+    const allSeven = ["MES", "MNQ", "MYM", "MGC", "6E", "6B", "6A"] as const;
+    const makeSevenStatus = (
+      override: (contracts: Record<string, {
+        contract_id: string;
+        root_symbol: string;
+        state: string;
+        ready: boolean;
+        last_135m_close_utc: number | null;
+      }>) => { symbolErrors?: Record<string, string> },
+    ): StatusResponse => {
+      const contracts: Record<string, {
+        contract_id: string;
+        root_symbol: string;
+        state: string;
+        ready: boolean;
+        last_135m_close_utc: number | null;
+      }> = {};
+      allSeven.forEach((sym, idx) => {
+        const cid = `CON.F.US.${sym}.Z26`;
+        contracts[cid] = {
+          contract_id: cid,
+          root_symbol: sym,
+          state: idx < 2 ? "LIVE" : "RECOVERING",
+          ready: idx < 2,
+          last_135m_close_utc: idx < 2 ? 1794319200 : null,
+        };
+      });
+      const extra = override(contracts);
+      return makeBaseStatus({
+        scanner: {
+          enabled: true,
+          symbols: [...allSeven],
+          contracts,
+          ...(extra.symbolErrors ? { symbol_errors: extra.symbolErrors } : {}),
+        },
+      });
+    };
+
+    const { rerender } = render(
+      <TopToolbar
+        wsState="connected"
+        statusData={makeSevenStatus(() => ({}))}
+        contractsPendingRetry={false}
+        loadError={null}
+        onSelectLayout={vi.fn()}
+        onRetryContracts={vi.fn()}
+        onLogout={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("scanner-status-badge").textContent).toBe(
+      "Scanner: RECOVERING (2/7)",
+    );
+
+    // Adding a symbol error flips badge to DEGRADED.
+    rerender(
+      <TopToolbar
+        wsState="connected"
+        statusData={makeSevenStatus(() => ({ symbolErrors: { "6A": "Contract not found" } }))}
+        contractsPendingRetry={false}
+        loadError={null}
+        onSelectLayout={vi.fn()}
+        onRetryContracts={vi.fn()}
+        onLogout={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("scanner-status-badge").textContent).toBe(
+      "Scanner: DEGRADED (2/7)",
+    );
+
+    // Missing one tracked contract (even with remaining RECOVERING) flips badge to DEGRADED.
+    rerender(
+      <TopToolbar
+        wsState="connected"
+        statusData={makeSevenStatus((contracts) => {
+          delete contracts["CON.F.US.6A.Z26"];
+          return {};
+        })}
+        contractsPendingRetry={false}
+        loadError={null}
+        onSelectLayout={vi.fn()}
+        onRetryContracts={vi.fn()}
+        onLogout={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("scanner-status-badge").textContent).toBe(
+      "Scanner: DEGRADED (2/7)",
+    );
+
+    // Any single non-RECOVERING contract (DEGRADED, DISCONNECTED, LIVE not ready) flips badge to DEGRADED.
+    for (const nonRecState of ["DEGRADED", "DISCONNECTED", "LIVE"]) {
+      rerender(
+        <TopToolbar
+          wsState="connected"
+          statusData={makeSevenStatus((contracts) => {
+            contracts["CON.F.US.6B.Z26"]!.state = nonRecState;
+            return {};
+          })}
+          contractsPendingRetry={false}
+          loadError={null}
+          onSelectLayout={vi.fn()}
+          onRetryContracts={vi.fn()}
+          onLogout={vi.fn()}
+        />,
+      );
+      expect(screen.getByTestId("scanner-status-badge").textContent).toBe(
+        "Scanner: DEGRADED (2/7)",
+      );
+    }
+  });
+
   it("renders Scanner OFF with muted badge when scanner.enabled=true conflicts with alerts.scanner_enabled=false (P1-002)", () => {
     /**
      * Contract: Any false flag in either scanner.enabled or alerts.scanner_enabled (or missing
