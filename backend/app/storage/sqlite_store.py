@@ -752,11 +752,39 @@ class SqliteStore:
             self._in_flight_outbox_ids.add(int(outbox_id))
 
     def clear_outbox_in_flight(self, outbox_id: int) -> None:
-        """Clear an outbox row and any deferred reclass from tracking under self._lock."""
+        """Clear an outbox row from in-flight tracking, applying deferred reclass if PENDING."""
         safe_id = int(outbox_id)
         with self._lock:
             self._in_flight_outbox_ids.discard(safe_id)
-            self._pending_in_flight_reclass.pop(safe_id, None)
+            pending = self._pending_in_flight_reclass.pop(safe_id, None)
+            if pending is None or self._conn is None:
+                return
+            conn = self._conn
+            try:
+                row = conn.execute(
+                    "SELECT status, strategy_version FROM alert_outbox WHERE id = ?",
+                    (safe_id,),
+                ).fetchone()
+                if row is not None and str(row["status"]) == "PENDING":
+                    reclass_dir, reclass_payload = pending
+                    new_ver = (
+                        f"{row['strategy_version']}:reclass:{safe_id}:{uuid.uuid4().hex[:8]}"
+                    )
+                    conn.execute(
+                        """
+                        UPDATE alert_outbox
+                        SET direction = ?,
+                            payload_text = ?,
+                            strategy_version = ?
+                        WHERE id = ? AND status = 'PENDING'
+                        """,
+                        (reclass_dir, reclass_payload, new_ver, safe_id),
+                    )
+                    conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
 
     def _acquire_pending_outbox_for_dispatch_sync(
         self,
@@ -6648,6 +6676,8 @@ class SqliteStore:
                 (safe_now, safe_now, safe_id),
             )
             conn.commit()
+            self._in_flight_outbox_ids.discard(safe_id)
+            self._pending_in_flight_reclass.pop(safe_id, None)
             return cursor.rowcount == 1
 
     async def mark_outbox_delivered(self, alert_id: int, now_utc: int) -> bool:
@@ -6748,6 +6778,9 @@ class SqliteStore:
                     ),
                 )
             conn.commit()
+            self._in_flight_outbox_ids.discard(safe_id)
+            if new_status != "PENDING":
+                self._pending_in_flight_reclass.pop(safe_id, None)
             return new_status if cursor.rowcount == 1 else None
 
     async def mark_outbox_retry(
@@ -6793,6 +6826,8 @@ class SqliteStore:
                 (attempt_delta, safe_now, bounded_error, safe_id),
             )
             conn.commit()
+            self._in_flight_outbox_ids.discard(safe_id)
+            self._pending_in_flight_reclass.pop(safe_id, None)
             return cursor.rowcount == 1
 
     async def mark_outbox_failed(
@@ -6835,6 +6870,8 @@ class SqliteStore:
                 (safe_now, bounded_error, safe_id),
             )
             conn.commit()
+            self._in_flight_outbox_ids.discard(safe_id)
+            self._pending_in_flight_reclass.pop(safe_id, None)
             return cursor.rowcount == 1
 
     async def mark_outbox_expired(
@@ -10383,6 +10420,7 @@ class SqliteStore:
                 is_first_in_zone = str(claim_row["first_event_id"]) == clean_event_id
                 outbox_id: int | None = None
                 outbox_result: EnqueueAlertResult | None = None
+                deferred_in_flight_reclass: tuple[int, str, str] | None = None
 
                 if claimed_now:
                     outbox_cursor = conn.execute(
@@ -10599,7 +10637,7 @@ class SqliteStore:
                                 or existing_payload_changed
                             )
                         ):
-                            self._pending_in_flight_reclass[outbox_id] = (clean_dir, payload_text)
+                            deferred_in_flight_reclass = (outbox_id, clean_dir, payload_text)
                         outbox_result = EnqueueAlertResult(
                             inserted=False,
                             record=self._row_to_alert_outbox_record(existing_outbox),
@@ -10627,6 +10665,9 @@ class SqliteStore:
                     raise RuntimeError("Failed to read bt7h_signal_events after upsert")
 
                 conn.commit()
+                if deferred_in_flight_reclass is not None:
+                    d_oid, d_dir, d_payload = deferred_in_flight_reclass
+                    self._pending_in_flight_reclass[d_oid] = (d_dir, d_payload)
                 return Bt7hLiveEventClaimResult(
                     event=self._row_to_bt7h_signal_event(event_row),
                     claim=self._row_to_bt7h_zone_claim(claim_row),

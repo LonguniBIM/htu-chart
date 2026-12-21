@@ -1613,5 +1613,70 @@ async def test_round5_cancel_safe_acquire_retry_reclass_and_inflight_reclaim(
         assert retried.direction == "SHORT"
         assert retried.payload_text == "6B SHORT deferred onto retry"
         assert ":retry:1" in retried.strategy_version
+
+        # (4) BT7H-P1-01 / P2-F07-001: rollback during in-flight reclass does not leak deferred.
+        re_acq = await store.acquire_pending_outbox_for_dispatch(outbox_id)
+        assert re_acq is not None
+        with patch.object(
+            store, "_build_bt7h_insert_tuple", side_effect=RuntimeError("inject rollback")
+        ):
+            with pytest.raises(RuntimeError, match="inject rollback"):
+                await store.record_bt7h_live_event_and_claim_outbox(
+                    event_id=evt_legacy,
+                    provider="topstepx",
+                    live_mode=True,
+                    symbol="MES",
+                    contract_id=zone.contract_id,
+                    zone=zone,
+                    case_type="CASE_6A_CLOSE_BREAK_INSIDE",
+                    curr_135m=bar_legacy,
+                    bar_135m_close_utc=t_legacy_close,
+                    snapshot=_sample_snapshot(),
+                    strategy_id="bt7h_135m_revert",
+                    strategy_version="bt7h_v3",
+                    direction="LONG",
+                    payload_text="rolled-back LONG must not leak",
+                    created_at_utc=t_legacy_close + 7,
+                    expires_at_utc=t_post_close + 3600,
+                )
+        status_after_rb = await store.mark_outbox_retry(
+            outbox_id, t_legacy_close + 8, t_legacy_close + 18, "transient 503"
+        )
+        assert status_after_rb == "PENDING"
+        kept = await store.get_outbox_alert(outbox_id)
+        assert kept is not None
+        assert kept.direction == "SHORT"
+        assert kept.payload_text == "6B SHORT deferred onto retry"
+
+        # (5) BT7H-P1-02 / P2-F07-002: clear_outbox_in_flight applies deferred reclass if PENDING.
+        re_acq_2 = await store.acquire_pending_outbox_for_dispatch(outbox_id)
+        assert re_acq_2 is not None
+        reclass_cancel = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_legacy,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone.contract_id,
+            zone=zone,
+            case_type="CASE_6A_CLOSE_BREAK_INSIDE",
+            curr_135m=bar_legacy,
+            bar_135m_close_utc=t_legacy_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="LONG",
+            payload_text="6A LONG applied on cancel clear",
+            created_at_utc=t_legacy_close + 10,
+            expires_at_utc=t_post_close + 3600,
+        )
+        assert reclass_cancel.outbox_result is not None
+        assert reclass_cancel.outbox_result.inserted is False
+        # Simulate dispatch task cancelled before persisting status: finally calls clear.
+        store.clear_outbox_in_flight(outbox_id)
+        after_clear = await store.get_outbox_alert(outbox_id)
+        assert after_clear is not None
+        assert after_clear.status == "PENDING"
+        assert after_clear.direction == "LONG"
+        assert after_clear.payload_text == "6A LONG applied on cancel clear"
     finally:
         store.close()
