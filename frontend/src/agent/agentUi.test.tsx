@@ -13412,4 +13412,208 @@ describe("Chart Agent UI & Store (Phase 6 Part 2)", () => {
     expect(validateCalls).toBe(4);
     expect(applyAgentIndicatorMock).toHaveBeenCalledTimes(3);
   });
+
+  it("restarts ensure at new replay cursor before old preview resolves and retains dedupKey on completed soft-fail (G4 R5 P1-001, P1-002)", async () => {
+    /**
+     * Contract:
+     * (a) dedupKey includes playbackMode and replayCursorTime so advancing replay cursor while an
+     *     old preview is pending aborts the stale controller and immediately previews & applies at
+     *     the new cursor BEFORE the old preview resolves.
+     * (b) When a non-stale ensure pass finishes cleanly with soft-failed applyAgentIndicator POSTs,
+     *     dedupKey is retained so repeat calls for the same tuple send 0 duplicate POSTs.
+     * Defect caught: Blocked replay cursor recovery and retry-spam on failed apply POSTs.
+     */
+    useAgentStore.getState().reset();
+    validateAgentIndicatorMock.mockReset();
+    previewAgentIndicatorMock.mockReset();
+    applyAgentIndicatorMock.mockReset();
+
+    const oldPreview = createDeferred<AgentPreviewIndicatorResponse>();
+    let oldSignal: AbortSignal | undefined;
+    let holdOldPreview = true;
+    let rev = 10;
+
+    validateAgentIndicatorMock.mockImplementation(async (req) => ({
+      valid: true,
+      validation_token: `val-${req.rule_spec?.indicator_id ?? "unknown"}`,
+      tier: req.tier,
+      spec_digest: `dig-${req.rule_spec?.indicator_id ?? "unknown"}`,
+      normalized_spec: req.rule_spec ?? null,
+      errors: [],
+      warnings: [],
+      custom_code_enabled: false,
+      sandbox_available: false,
+    }));
+    previewAgentIndicatorMock.mockImplementation(async (req, signal) => {
+      if (holdOldPreview && req.replay_cursor_time === 1700010000) {
+        holdOldPreview = false;
+        oldSignal = signal;
+        return oldPreview.promise;
+      }
+      return {
+        preview_token: `tok-${req.rule_spec?.indicator_id ?? "unknown"}-${req.replay_cursor_time ?? "live"}`,
+        spec_digest: req.spec_digest ?? `dig-${req.rule_spec?.indicator_id ?? "unknown"}`,
+        tier: req.tier,
+        detection_kind: req.rule_spec?.detection_rule.kind ?? null,
+        workspace_id: req.workspace_id ?? "default",
+        pane_id: req.pane_id ?? "pane-1",
+        root_symbol: "MES",
+        contract_id: req.contract_id ?? "CON.F.US.MES.Z26",
+        timeframe: "135m",
+        bar_count: 100,
+        replay_cursor_time: req.replay_cursor_time ?? null,
+        drawing_candidates: [],
+        lines: [],
+        markers: [],
+        boxes: [],
+      };
+    });
+    applyAgentIndicatorMock.mockImplementation(async (req) => {
+      rev += 1;
+      return {
+        applied: true,
+        mode: "live_indicator",
+        indicator_id: req.rule_spec?.indicator_id ?? "unknown",
+        name: req.rule_spec?.name ?? "Unknown",
+        tier: req.tier,
+        detection_kind: req.rule_spec?.detection_rule.kind ?? null,
+        spec_digest: req.spec_digest ?? `dig-${req.rule_spec?.indicator_id ?? "unknown"}`,
+        workspace_id: req.workspace_id ?? "default",
+        pane_id: req.pane_id ?? "pane-1",
+        context_revision: rev,
+        replay_cursor_time: req.replay_cursor_time ?? null,
+        outputs: { lines: [], markers: [], boxes: [] },
+      };
+    });
+
+    const replayPane = {
+      pane_id: "pane-1",
+      root_symbol: "MES" as const,
+      contract_id: "CON.F.US.MES.Z26",
+      timeframe: "135m" as const,
+      live_mode: false,
+      playback_mode: "replay" as const,
+      visible_time_range: null,
+      replay_cursor_time: 1700010000,
+      selected_object_ids: [] as string[],
+    };
+    useAgentStore.getState().applyHealthSnapshot(
+      {
+        connected: true,
+        live: false,
+        boot_id: "boot-r5",
+        status_seq: 1,
+        hub_connected: true,
+        global_recovery_active: false,
+        feed_state: "LIVE",
+        contracts: {},
+      },
+      "ws",
+    );
+    useAgentStore.getState().applyWsContextUpdate({
+      type: "agent_context_update",
+      workspace_id: "default",
+      context_revision: 1,
+      active_pane_id: "pane-1",
+      active_pane: replayPane,
+      panes: [replayPane],
+      updated_at_utc: 1700010000,
+    });
+    useAgentStore.setState({
+      indicatorsByPane: { "pane-1": [] },
+      hydrationByPane: {
+        "pane-1": {
+          status: "hydrated",
+          gen: 1,
+          scopeKey: "default|layout-1|pane-1|MES|CON.F.US.MES.Z26|135m|0",
+          attempts: 1,
+          bootId: "boot-r5",
+        },
+      },
+    });
+
+    // (a) Hold preview pending at cursor 1700010000.
+    const oldRun = useAgentStore.getState().ensureDefaultIndicatorsForPane("pane-1");
+    await vi.waitFor(() => {
+      expect(oldSignal).toBeDefined();
+    });
+
+    // Advance cursor to 1700020000 and call ensure BEFORE releasing oldPreview.
+    const nextReplayPane = { ...replayPane, replay_cursor_time: 1700020000 };
+    useAgentStore.getState().applyWsContextUpdate({
+      type: "agent_context_update",
+      workspace_id: "default",
+      context_revision: 2,
+      active_pane_id: "pane-1",
+      active_pane: nextReplayPane,
+      panes: [nextReplayPane],
+      updated_at_utc: 1700020000,
+    });
+    const newRun = useAgentStore.getState().ensureDefaultIndicatorsForPane("pane-1");
+    expect(oldSignal?.aborted).toBe(true);
+    expect(await newRun).toEqual([
+      "agent-session-breaks",
+      "agent-trend-magic-20-5",
+      "agent-bt7h",
+    ]);
+    for (const call of applyAgentIndicatorMock.mock.calls) {
+      expect(call[0].replay_cursor_time).toBe(1700020000);
+    }
+
+    oldPreview.resolve({
+      preview_token: "tok-old-1700010000",
+      spec_digest: "dig-agent-session-breaks",
+      tier: "rule_spec",
+      detection_kind: "session_breaks",
+      workspace_id: "default",
+      pane_id: "pane-1",
+      root_symbol: "MES",
+      contract_id: "CON.F.US.MES.Z26",
+      timeframe: "135m",
+      bar_count: 100,
+      replay_cursor_time: 1700010000,
+      drawing_candidates: [],
+      lines: [],
+      markers: [],
+      boxes: [],
+    });
+    await oldRun;
+    expect(applyAgentIndicatorMock).toHaveBeenCalledTimes(3);
+
+    // (b) Completed pass where apply rejects retains dedupKey (0 duplicate apply POSTs on repeat).
+    applyAgentIndicatorMock.mockReset();
+    applyAgentIndicatorMock.mockRejectedValue(new Error("Apply HTTP 500"));
+    const livePane = {
+      ...replayPane,
+      playback_mode: "live" as const,
+      replay_cursor_time: null,
+    };
+    useAgentStore.getState().applyWsContextUpdate({
+      type: "agent_context_update",
+      workspace_id: "default",
+      context_revision: 50,
+      active_pane_id: "pane-1",
+      active_pane: livePane,
+      panes: [livePane],
+      updated_at_utc: 1700020100,
+    });
+    useAgentStore.setState({
+      indicatorsByPane: { "pane-1": [] },
+      hydrationByPane: {
+        "pane-1": {
+          status: "hydrated",
+          gen: 2,
+          scopeKey: "default|layout-1|pane-1|MES|CON.F.US.MES.Z26|135m|0",
+          attempts: 1,
+          bootId: "boot-r5",
+        },
+      },
+    });
+    expect(await useAgentStore.getState().ensureDefaultIndicatorsForPane("pane-1")).toEqual([]);
+    expect(applyAgentIndicatorMock).toHaveBeenCalledTimes(3);
+
+    // Second call on same tuple must send 0 additional apply POSTs.
+    expect(await useAgentStore.getState().ensureDefaultIndicatorsForPane("pane-1")).toEqual([]);
+    expect(applyAgentIndicatorMock).toHaveBeenCalledTimes(3);
+  });
 });

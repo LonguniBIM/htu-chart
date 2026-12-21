@@ -5768,7 +5768,7 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       if (!matchesHydrationScope(hydrationEntry.scopeKey, targetScopeKey)) {
         return [];
       }
-      const dedupKey = `${paneId}|${requestEpoch}|${bootId}|${targetScopeKey ?? "no-scope"}|${capturedGen}`;
+      const dedupKey = `${paneId}|${requestEpoch}|${bootId}|${targetScopeKey ?? "no-scope"}|${capturedGen}|${capturedPlaybackMode}|${capturedReplayCursorTime ?? "live"}`;
 
       const prevActive = defaultIndicatorEnsureControllersByPane.get(paneId);
       if (prevActive !== undefined) {
@@ -5807,7 +5807,6 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
       });
       const appliedIds: string[] = [];
       let completedCleanly = false;
-      let hadFailure = false;
 
       const shouldSkipPreset = (indicatorId: string): boolean => {
         const cur = get();
@@ -5893,7 +5892,6 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               return appliedIds;
             }
             if (validated === undefined || !validated.valid) {
-              hadFailure = true;
               continue;
             }
             if (shouldSkipPreset(specIndicatorId)) {
@@ -5921,7 +5919,6 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               return appliedIds;
             }
             if (previewed === undefined || !previewed.preview_token) {
-              hadFailure = true;
               continue;
             }
             if (shouldSkipPreset(specIndicatorId)) {
@@ -6047,14 +6044,13 @@ export const useAgentStore = create<AgentStoreState>((set, get) => {
               return appliedIds;
             }
             // Fail soft: background default auto-load never crashes or sets error state.
-            hadFailure = true;
             continue;
           }
         }
         completedCleanly = !isStale();
         return appliedIds;
       } finally {
-        if (!completedCleanly || hadFailure) {
+        if (!completedCleanly) {
           defaultIndicatorEnsureKeys.delete(dedupKey);
         }
         if (defaultIndicatorEnsureControllersByPane.get(paneId)?.controller === controller) {
