@@ -9,9 +9,13 @@ from pathlib import Path
 from typing import Literal, cast
 from unittest.mock import patch
 
+import httpx
 import pytest
 
-from app.engine.bt7h import BT7H_CALCULATION_VERSION, BT7HZone
+from app.config import Settings
+from app.engine.alert_engine import AlertEngine
+from app.engine.bar_aggregator import AggregatedBarEvent
+from app.engine.bt7h import BT7H_CALCULATION_VERSION, BT7HZone, compute_bt7h_zones
 from app.engine.bt7h_signals import (
     BT7H_SESSION_BUCKET_VERSION,
     BT7HBreakTiming,
@@ -25,10 +29,17 @@ from app.engine.bt7h_signals import (
     compute_bt7h_event_id,
     format_bt7h_telegram_message,
 )
+from app.engine.instruments import StorageDatasetKey
 from app.engine.ohlcv import OHLCVBar
-from app.engine.session_calendar import NY_TZ, bucket_bounds
+from app.engine.session_calendar import NY_TZ, bucket_bounds, first_bucket_open_at_or_after
+from app.notify.telegram import TelegramClient
+from app.services.alert_service import AlertService
 from app.services.bt7h_dataset_service import compute_forward_excursions
+from app.storage.parquet_store import ParquetStore
 from app.storage.sqlite_store import Bt7hHistoricalEventInput, SqliteStore
+from app.topstep.auth import TopstepAuthService
+
+_TEST_PASSWORD_HASH = "scrypt$16384$8$1$dGVzdHNhbHQ=$dGVzdGhhc2g="
 
 
 def _et_ts(year: int, month: int, day: int, hour: int, minute: int) -> int:
@@ -269,9 +280,12 @@ async def test_sqlite_migration_idempotent_preserves_v2_rows(tmp_path: Path) -> 
     db_path = tmp_path / "meta.db"
     _create_v2_schema_db(db_path)
 
+    store_1 = SqliteStore(db_path)
+    store_1.initialize()
+    store_1.close()
+
+    # Reopen a fresh SqliteStore instance so _inspect_bt7h_schema_locked executes again.
     store = SqliteStore(db_path)
-    store.initialize()
-    # Second initialize() must be a clean idempotent no-op.
     store.initialize()
     try:
         with sqlite3.connect(db_path) as conn:
@@ -309,7 +323,6 @@ async def test_sqlite_migration_idempotent_preserves_v2_rows(tmp_path: Path) -> 
         assert v2_event.calculation_version == "bt7h_v2"
         assert v2_event.case_type == "CASE_6_CLOSE_BREAK"
 
-        # New bt7h_v3 UNIFIED claim and CASE_6A/CASE_6B events must insert cleanly.
         assert BT7H_CALCULATION_VERSION == "bt7h_v3"
         zone = _sample_zone("LOW", zone_id="z-v3-new")
         t_bar = _et_ts(2026, 11, 10, 12, 0)
@@ -343,6 +356,36 @@ async def test_sqlite_migration_idempotent_preserves_v2_rows(tmp_path: Path) -> 
         )
         assert res.claim.claim_group == "UNIFIED"
         assert res.event.case_type == "CASE_6A_CLOSE_BREAK_INSIDE"
+
+        # Legacy CASE_6_CLOSE_BREAK is strictly rejected for bt7h_v3 writes.
+        bad_zone = _sample_zone("LOW", zone_id="z-v3-reject-legacy")
+        bad_ev_id = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=bad_zone.contract_id,
+            calculation_version="bt7h_v3",
+            zone_id=bad_zone.zone_id,
+            bar_135m_time_utc=t_bar,
+        )
+        with pytest.raises(ValueError, match="legacy bt7h_v2 only"):
+            await store.record_bt7h_live_event_and_claim_outbox(
+                event_id=bad_ev_id,
+                provider="topstepx",
+                live_mode=True,
+                symbol="MES",
+                contract_id=bad_zone.contract_id,
+                zone=bad_zone,
+                case_type="CASE_6_CLOSE_BREAK",
+                curr_135m=bar,
+                bar_135m_close_utc=t_close,
+                snapshot=_sample_snapshot(),
+                strategy_id="bt7h_135m_revert",
+                strategy_version="bt7h_v3",
+                direction="SHORT",
+                payload_text="must fail",
+                created_at_utc=t_close + 1,
+                expires_at_utc=t_close + 3600,
+            )
     finally:
         store.close()
 
@@ -350,7 +393,7 @@ async def test_sqlite_migration_idempotent_preserves_v2_rows(tmp_path: Path) -> 
 async def test_unified_single_claim_blocks_second_touch_across_reverse_and_break(
     tmp_path: Path,
 ) -> None:
-    """First touch (C1 or C5) claims UNIFIED; subsequent opposite-category touch is blocked."""
+    """Unified 1-claim blocks 2nd touch and handles PENDING live reclassifications cleanly."""
     store = SqliteStore(tmp_path / "meta.db")
     store.initialize()
     try:
@@ -426,8 +469,10 @@ async def test_unified_single_claim_blocks_second_touch_across_reverse_and_break
         assert res_a2.event.is_first_in_zone is False
         assert res_a2.outbox_result is None
 
-        # Verify direction-flip reset when same bar flips 6A (FADE) -> 6B (CONT).
+        # Zone B (PASS2-001): 6A (LONG, PENDING) -> live 6B (SHORT) expires old outbox &
+        # enqueues fresh SHORT outbox while updating claim.outbox_id.
         zone_b = _sample_zone("LOW", zone_id="z-unified-b", activated_at_close_utc=t1)
+        bar1_6b = OHLCVBar(t1, 5985.0, 5989.0, 5980.0, 5982.0, 180.0, is_closed=True)
         evt_b1 = compute_bt7h_event_id(
             provider="topstepx",
             live_mode=True,
@@ -436,33 +481,28 @@ async def test_unified_single_claim_blocks_second_touch_across_reverse_and_break
             zone_id=zone_b.zone_id,
             bar_135m_time_utc=t1,
         )
-        await store.upsert_bt7h_historical_events_batch(
-            [
-                Bt7hHistoricalEventInput(
-                    event_id=evt_b1,
-                    provider="topstepx",
-                    live_mode=True,
-                    symbol="MES",
-                    contract_id=zone_b.contract_id,
-                    calculation_version="bt7h_v3",
-                    zone=zone_b,
-                    case_type="CASE_6A_CLOSE_BREAK_INSIDE",
-                    curr_135m=bar1,
-                    bar_135m_close_utc=t1_close,
-                    snapshot=_sample_snapshot(
-                        extra_flags={
-                            "break_invalidation_timing": "same_405m_close",
-                            "signal_direction": "LONG",
-                        }
-                    ),
-                    updated_at_utc=t1_close + 10,
-                    mfe_1bar_ticks=12.0,
-                    mae_1bar_ticks=4.0,
-                    horizon_1bar_complete=True,
-                )
-            ]
+        first_6a = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_b1,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone_b.contract_id,
+            zone=zone_b,
+            case_type="CASE_6A_CLOSE_BREAK_INSIDE",
+            curr_135m=bar1,
+            bar_135m_close_utc=t1_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="LONG",
+            payload_text="6A LONG pending",
+            created_at_utc=t1_close + 1,
+            expires_at_utc=t1_close + 3600,
         )
-        flipped = await store.record_bt7h_live_event_and_claim_outbox(
+        assert first_6a.outbox_result is not None
+        old_outbox_id = first_6a.outbox_result.record.id
+
+        flipped_6b = await store.record_bt7h_live_event_and_claim_outbox(
             event_id=evt_b1,
             provider="topstepx",
             live_mode=True,
@@ -470,22 +510,93 @@ async def test_unified_single_claim_blocks_second_touch_across_reverse_and_break
             contract_id=zone_b.contract_id,
             zone=zone_b,
             case_type="CASE_6B_CLOSE_BREAK_OUTSIDE",
-            curr_135m=bar1,
+            curr_135m=bar1_6b,
             bar_135m_close_utc=t1_close,
             snapshot=_sample_snapshot(),
             strategy_id="bt7h_135m_revert",
             strategy_version="bt7h_v3",
             direction="SHORT",
-            payload_text="flip 6A->6B",
+            payload_text="6B SHORT superseding",
+            created_at_utc=t1_close + 5,
+            expires_at_utc=t1_close + 3600,
+        )
+        assert flipped_6b.event.case_type == "CASE_6B_CLOSE_BREAK_OUTSIDE"
+        assert flipped_6b.outbox_result is not None
+        assert flipped_6b.outbox_result.inserted is True
+        new_outbox_id = flipped_6b.outbox_result.record.id
+        assert new_outbox_id != old_outbox_id
+        assert flipped_6b.outbox_result.record.direction == "SHORT"
+        assert flipped_6b.claim.outbox_id == new_outbox_id
+        assert flipped_6b.event.outbox_id == new_outbox_id
+
+        old_outbox = await store.get_outbox_alert(old_outbox_id)
+        assert old_outbox is not None and old_outbox.status == "EXPIRED"
+
+        # Zone C (P1-01): same-direction CASE_5 -> CASE_6B live upsert updates OHLCV
+        # and clears stale MFE/MAE.
+        zone_c = _sample_zone("LOW", zone_id="z-unified-c", activated_at_close_utc=t1)
+        bar_c_old = OHLCVBar(t1, 5995.0, 5998.0, 5991.0, 5994.0, 100.0, is_closed=True)
+        bar_c_new = OHLCVBar(t1, 5984.0, 5988.0, 5979.0, 5981.0, 210.0, is_closed=True)
+        evt_c1 = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=zone_c.contract_id,
+            calculation_version="bt7h_v3",
+            zone_id=zone_c.zone_id,
+            bar_135m_time_utc=t1,
+        )
+        await store.upsert_bt7h_historical_events_batch(
+            [
+                Bt7hHistoricalEventInput(
+                    event_id=evt_c1,
+                    provider="topstepx",
+                    live_mode=True,
+                    symbol="MES",
+                    contract_id=zone_c.contract_id,
+                    calculation_version="bt7h_v3",
+                    zone=zone_c,
+                    case_type="CASE_5_POST_BREAK",
+                    curr_135m=bar_c_old,
+                    bar_135m_close_utc=t1_close,
+                    snapshot=_sample_snapshot(
+                        extra_flags={
+                            "break_invalidation_timing": "prev_405m_close",
+                            "signal_direction": "SHORT",
+                        }
+                    ),
+                    updated_at_utc=t1_close + 10,
+                    mfe_1bar_ticks=14.0,
+                    mae_1bar_ticks=3.0,
+                    horizon_1bar_complete=True,
+                )
+            ]
+        )
+        reclass_c = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_c1,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone_c.contract_id,
+            zone=zone_c,
+            case_type="CASE_6B_CLOSE_BREAK_OUTSIDE",
+            curr_135m=bar_c_new,
+            bar_135m_close_utc=t1_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="SHORT",
+            payload_text="same-dir reclass C5->6B",
             created_at_utc=t1_close + 20,
             expires_at_utc=t1_close + 3600,
         )
-        assert flipped.event.case_type == "CASE_6B_CLOSE_BREAK_OUTSIDE"
-        assert flipped.event.mfe_1bar_ticks is None
-        assert flipped.event.mae_1bar_ticks is None
-        assert flipped.event.observed_historical is False
+        assert reclass_c.event.case_type == "CASE_6B_CLOSE_BREAK_OUTSIDE"
+        assert reclass_c.event.bar_close == pytest.approx(5981.0)
+        assert reclass_c.event.bar_volume == pytest.approx(210.0)
+        assert reclass_c.event.mfe_1bar_ticks is None
+        assert reclass_c.event.mae_1bar_ticks is None
+        assert reclass_c.event.observed_historical is False
 
-        # Re-enrichment flipping back from 6B to CASE_1 clears break-only flags.
+        # Historical re-enrichment flipping 6B -> CASE_1 clears break-only flags and keeps claim.
         await store.upsert_bt7h_historical_events_batch(
             [
                 Bt7hHistoricalEventInput(
@@ -510,9 +621,8 @@ async def test_unified_single_claim_blocks_second_touch_across_reverse_and_break
         parsed_flags = json.loads(evt_after.quality_flags_json)
         assert "break_invalidation_timing" not in parsed_flags
         assert "signal_direction" not in parsed_flags
-        # Preserves live claim/outbox linkage inside UNIFIED.
         assert evt_after.is_first_in_zone is True
-        assert evt_after.outbox_id == flipped.event.outbox_id
+        assert evt_after.outbox_id == new_outbox_id
     finally:
         store.close()
 
@@ -524,11 +634,8 @@ def test_case_6a_inside_vs_6b_outside_mode_a_boundary() -> None:
 
     low_zone = _sample_zone("LOW", bot=5990.0, mid=6000.0, top=6010.0)
     prev_low = OHLCVBar(t_prev, 5998.0, 5999.0, 5994.0, 5995.0, 100.0, is_closed=True)
-    # Exact boundary curr_high == zone.bot, bearish red bar (color filter removed).
     curr_low_6a = OHLCVBar(t_curr, 5989.0, 5990.0, 5980.0, 5982.0, 100.0, is_closed=True)
-    # Strictly outside curr_high < zone.bot, bullish green bar far below zone.
     curr_low_6b = OHLCVBar(t_curr, 5950.0, 5989.75, 5945.0, 5975.0, 100.0, is_closed=True)
-    # Close at mid -> not strictly < mid -> None.
     curr_low_at_mid = OHLCVBar(t_curr, 5995.0, 6001.0, 5992.0, 6000.0, 100.0, is_closed=True)
 
     assert (
@@ -550,9 +657,7 @@ def test_case_6a_inside_vs_6b_outside_mode_a_boundary() -> None:
 
     high_zone = _sample_zone("HIGH", bot=5990.0, mid=6000.0, top=6010.0)
     prev_high = OHLCVBar(t_prev, 6002.0, 6006.0, 6001.0, 6005.0, 100.0, is_closed=True)
-    # Exact boundary curr_low == zone.top, bullish green bar (color filter removed).
     curr_high_6a = OHLCVBar(t_curr, 6011.0, 6020.0, 6010.0, 6018.0, 100.0, is_closed=True)
-    # Strictly outside curr_low > zone.top, bearish red bar far above zone.
     curr_high_6b = OHLCVBar(t_curr, 6050.0, 6055.0, 6010.25, 6025.0, 100.0, is_closed=True)
 
     assert (
@@ -570,7 +675,6 @@ def test_case_6a_inside_vs_6b_outside_mode_a_boundary() -> None:
     )
     assert bt7h_direction_for_case("HIGH", "CASE_6B_CLOSE_BREAK_OUTSIDE") == "LONG"
 
-    # Version-aware claim group mapping.
     for v3_case in (
         "CASE_1_SUPER_REVERSE",
         "CASE_4_WEAK_REVERSE",
@@ -586,10 +690,12 @@ def test_case_6a_inside_vs_6b_outside_mode_a_boundary() -> None:
     assert (
         bt7h_claim_group_for_case("CASE_6_CLOSE_BREAK", calculation_version="bt7h_v2") == "BREAK"
     )
+    with pytest.raises(ValueError, match="legacy bt7h_v2 only"):
+        bt7h_claim_group_for_case("CASE_6_CLOSE_BREAK", calculation_version="bt7h_v3")
 
-    # Forward excursions follow Smart-6 direction.
+    # Asymmetric forward bar so FADE (LONG) and CONT (SHORT) have distinct MFE != MAE.
     _, next_open = bucket_bounds(t_curr, "135m", root_symbol="MES")
-    nxt = OHLCVBar(next_open, 5982.0, 5990.0, 5974.0, 5988.0, 100.0, is_closed=True)
+    nxt = OHLCVBar(next_open, 5982.0, 5992.0, 5977.0, 5990.0, 100.0, is_closed=True)
     exc_6a = compute_forward_excursions(
         zone_kind="LOW",
         curr_135m=curr_low_6a,
@@ -606,8 +712,10 @@ def test_case_6a_inside_vs_6b_outside_mode_a_boundary() -> None:
         root_symbol="MES",
         direction=bt7h_direction_for_case("LOW", "CASE_6B_CLOSE_BREAK_OUTSIDE"),
     )
-    assert exc_6a.mfe_1bar_ticks == exc_6b.mae_1bar_ticks == 32.0
-    assert exc_6a.mae_1bar_ticks == exc_6b.mfe_1bar_ticks == 32.0
+    assert exc_6a.mfe_1bar_ticks == pytest.approx(40.0)
+    assert exc_6a.mae_1bar_ticks == pytest.approx(20.0)
+    assert exc_6b.mfe_1bar_ticks == pytest.approx(20.0)
+    assert exc_6b.mae_1bar_ticks == pytest.approx(40.0)
 
     with pytest.raises(ValueError, match="break_timing"):
         classify_bt7h_135m_break_case(
@@ -687,7 +795,6 @@ def test_case_4_suppressed_on_fx_and_colorless_on_fut() -> None:
         classify_bt7h_135m_case(high_zone, prev_high, curr_high_green_far, asset_class="FX") is None
     )
 
-    # Smart-6 Telegram icons and direction labels render cleanly.
     snap = _sample_snapshot()
     msg_6a = format_bt7h_telegram_message(
         event_id="bt7h-evt-6a",
@@ -757,3 +864,120 @@ def test_dr_new_01_transient_flag_and_telegram_fallback() -> None:
         )
     assert "🚀 CASE_6B_CLOSE_BREAK_OUTSIDE · SHORT (405m INVALIDATED)" in msg_fallback
     assert "405m GATE" not in msg_fallback
+
+
+async def test_live_scanner_fx_case4_fakeout_and_dr_new_01_isolation(tmp_path: Path) -> None:
+    """End-to-end AlertService checks: FX Case 4 suppression, fakeout block, DR-NEW-01."""
+    cid = "CON.F.US.MES.Z26"
+    t0 = _et_ts(2026, 11, 9, 18, 0)
+    b0_open = first_bucket_open_at_or_after(t0, "405m")
+    _, b1_open = bucket_bounds(b0_open, "405m", root_symbol="MES")
+    _, b2_open = bucket_bounds(b1_open, "405m", root_symbol="MES")
+    _, b2_end = bucket_bounds(b2_open, "405m", root_symbol="MES")
+    _, b3_end = bucket_bounds(b2_end, "405m", root_symbol="MES")
+
+    # Bar 0 (red) + Bar 1 (green) -> active LOW zone [5995, 6015], mid=6005.
+    bars_405 = [
+        OHLCVBar(b0_open, 6010.0, 6012.0, 5998.0, 6000.0, 100.0, is_closed=True),
+        OHLCVBar(b1_open, 5995.0, 6016.0, 5994.0, 6015.0, 100.0, is_closed=True),
+        # Bar 2 invalidates LOW (close 5998 < mid 6005).
+        OHLCVBar(b2_open, 6010.0, 6011.0, 5996.0, 5998.0, 100.0, is_closed=True),
+        OHLCVBar(b2_end, 5998.0, 6012.0, 5997.0, 6011.0, 100.0, is_closed=True),
+    ]
+    zones_b1 = compute_bt7h_zones(bars_405[:2], live_mode=True, contract_id=cid, root_symbol="MES")
+    assert any(z.kind == "LOW" for z in zones_b1)
+
+    t_prev_c4 = b1_open + 3 * 8_100  # slot #1 of bar 2
+    t_curr_c4 = t_prev_c4 + 8_100  # slot #2 of bar 2 (zone still active)
+    t_prev_pb = t_curr_c4 + 8_100  # slot #3 of bar 2 (closes < mid, invalidates)
+    t_curr_pb = b2_end  # slot #1 of bar 3 (POST_BREAK fakeout closes > mid)
+
+    bars_135 = [
+        OHLCVBar(b0_open, 6006.0, 6008.0, 6004.0, 6007.0, 50.0, is_closed=True),
+        OHLCVBar(t_prev_c4, 6002.0, 6003.0, 5996.0, 5997.0, 50.0, is_closed=True),
+        OHLCVBar(t_curr_c4, 5994.0, 5995.0, 5989.0, 5990.0, 60.0, is_closed=True),
+        OHLCVBar(t_prev_pb, 5996.0, 5999.0, 5995.0, 5998.0, 60.0, is_closed=True),
+        OHLCVBar(t_curr_pb, 5998.0, 6012.0, 5997.0, 6010.0, 80.0, is_closed=True),
+    ]
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        app_password_hash=_TEST_PASSWORD_HASH,
+        telegram_bot_token="123456:tg-v3-test",
+        telegram_chat_id="-1001234567",
+    )
+    sqlite_store = SqliteStore(tmp_path / "meta.db")
+    sqlite_store.initialize()
+    parquet_store = ParquetStore(settings.data_dir, sqlite_store=sqlite_store)
+    up_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"success": True}))
+    )
+    tg_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+        )
+    )
+    try:
+        # Mark bar 0..1 clean and bar 0 defective? Wait: keep bars_405 clean for FX/fakeout first.
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", True, cid, "405m"),
+            bars_405,
+            root_symbol="MES",
+            now_utc=b3_end + 10,
+        )
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", True, cid, "135m"),
+            bars_135,
+            root_symbol="MES",
+            now_utc=b3_end + 10,
+        )
+        alert_svc = AlertService(
+            settings,
+            AlertEngine(scanner_enabled=True),
+            sqlite_store,
+            TelegramClient(settings, tg_http),
+            TopstepAuthService(settings, up_http),
+            parquet_store=parquet_store,
+            clock=lambda: b3_end + 10,
+        )
+
+        # (a) FX suppresses CASE_4_WEAK_REVERSE end-to-end.
+        with patch("app.services.alert_service.infer_asset_class", return_value="FX"):
+            fx_res = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, True, "135m", bars_135[2], root_symbol="MES"),
+                tag=None,
+            )
+        assert fx_res == []
+        assert await sqlite_store.list_bt7h_signal_events(contract_id=cid) == []
+
+        # (b) POST_BREAK_FAKEOUT emits 0 events and 0 outbox rows.
+        fake_res = await alert_svc.handle_bar_signal(
+            AggregatedBarEvent(cid, True, "135m", bars_135[4], root_symbol="MES"),
+            tag=None,
+        )
+        assert fake_res == []
+        assert await sqlite_store.list_bt7h_signal_events(contract_id=cid) == []
+        assert await sqlite_store.list_outbox_alerts() == []
+
+        # (c) FUT emits CASE_4 and DR-NEW-01 keeps gate-only keys out of quality_flags_json
+        # even when closed_corrupted_405m=True (renders N/A in Telegram only).
+        with patch(
+            "app.services.alert_service.compute_scanner_405m_closed_corrupted",
+            return_value=True,
+        ):
+            fut_res = await alert_svc.handle_bar_signal(
+                AggregatedBarEvent(cid, True, "135m", bars_135[2], root_symbol="MES"),
+                tag=None,
+            )
+        assert len(fut_res) == 1
+        assert "⚪ 405m GATE [FUT]: N/A" in fut_res[0].record.payload_text
+        events = await sqlite_store.list_bt7h_signal_events(contract_id=cid)
+        assert len(events) == 1
+        assert events[0].case_type == "CASE_4_WEAK_REVERSE"
+        persisted_flags = json.loads(events[0].quality_flags_json)
+        assert "gate_405m_closed_corrupted" not in persisted_flags
+        assert "closed_corrupted_405m" not in persisted_flags
+    finally:
+        await tg_http.aclose()
+        await up_http.aclose()
+        sqlite_store.close()

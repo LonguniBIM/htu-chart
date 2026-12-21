@@ -262,10 +262,14 @@ def bt7h_claim_group_for_case(
     *,
     calculation_version: str = BT7H_CALCULATION_VERSION,
 ) -> BT7HClaimGroup:
-    """Return per-zone alert claim group ('UNIFIED' for bt7h_v3, legacy 'REVERSE'/'BREAK' else)."""
+    """Return per-zone claim group ('UNIFIED' for bt7h_v3, legacy 'REVERSE'/'BREAK' else)."""
     if case_type not in BT7H_REVERSE_CASES and case_type not in BT7H_BREAK_CASES:
         raise ValueError(f"Unsupported case_type: {case_type!r}")
-    if calculation_version.strip() == "bt7h_v3" and case_type != "CASE_6_CLOSE_BREAK":
+    if calculation_version.strip() == "bt7h_v3":
+        if case_type == "CASE_6_CLOSE_BREAK":
+            raise ValueError(
+                "CASE_6_CLOSE_BREAK is legacy bt7h_v2 only and invalid for bt7h_v3"
+            )
         return "UNIFIED"
     if case_type in BT7H_REVERSE_CASES:
         return "REVERSE"

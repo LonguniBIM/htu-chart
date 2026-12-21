@@ -4878,7 +4878,7 @@ async def test_sqlite_bt7h_same_key_reclassification_reverse_to_break_updates_ou
         provider="topstepx",
         live_mode=True,
         contract_id=cid,
-        calculation_version=BT7H_CALCULATION_VERSION,
+        calculation_version="bt7h_v2",
         bar1_time_utc=t0,
         bar2_time_utc=t0,
         activated_at_close_utc=b1_end,
@@ -4895,7 +4895,7 @@ async def test_sqlite_bt7h_same_key_reclassification_reverse_to_break_updates_ou
         provider="topstepx",
         live_mode=True,
         contract_id=cid,
-        calculation_version=BT7H_CALCULATION_VERSION,
+        calculation_version="bt7h_v2",
         bar1_time_utc=t0,
         bar2_time_utc=b1_end,
         activated_at_close_utc=b2_end,
@@ -5154,7 +5154,7 @@ async def test_sqlite_bt7h_historical_to_live_reclassification_resets_or_preserv
         provider="topstepx",
         live_mode=True,
         contract_id=cid,
-        calculation_version=BT7H_CALCULATION_VERSION,
+        calculation_version="bt7h_v2",
         bar1_time_utc=t0,
         bar2_time_utc=t0,
         activated_at_close_utc=b1_end,
@@ -5171,7 +5171,7 @@ async def test_sqlite_bt7h_historical_to_live_reclassification_resets_or_preserv
         provider="topstepx",
         live_mode=True,
         contract_id=cid,
-        calculation_version=BT7H_CALCULATION_VERSION,
+        calculation_version="bt7h_v2",
         bar1_time_utc=t0,
         bar2_time_utc=b1_end,
         activated_at_close_utc=b2_end,
@@ -5361,18 +5361,19 @@ async def test_sqlite_bt7h_historical_to_live_reclassification_resets_or_preserv
             created_at_utc=curr_close + 25,
             expires_at_utc=curr_close + 115,
         )
+        # P1-01: any live case_type change refreshes features and clears stale MFE/MAE.
         assert live_same.event.case_type == "CASE_2_STRONG_REVERSE"
         assert live_same.event.observed_live is True
-        assert live_same.event.observed_historical is True
-        assert live_same.event.mfe_1bar_ticks == pytest.approx(4.0)
-        assert live_same.event.mae_1bar_ticks == pytest.approx(20.0)
-        assert live_same.event.horizon_1bar_complete is True
-        assert live_same.event.mfe_3bar_ticks == pytest.approx(8.0)
-        assert live_same.event.mae_3bar_ticks == pytest.approx(24.0)
-        assert live_same.event.horizon_3bar_complete is True
-        assert live_same.event.mfe_6bar_ticks == pytest.approx(12.0)
-        assert live_same.event.mae_6bar_ticks == pytest.approx(28.0)
-        assert live_same.event.horizon_6bar_complete is True
+        assert live_same.event.observed_historical is False
+        assert live_same.event.mfe_1bar_ticks is None
+        assert live_same.event.mae_1bar_ticks is None
+        assert live_same.event.horizon_1bar_complete is None
+        assert live_same.event.mfe_3bar_ticks is None
+        assert live_same.event.mae_3bar_ticks is None
+        assert live_same.event.horizon_3bar_complete is None
+        assert live_same.event.mfe_6bar_ticks is None
+        assert live_same.event.mae_6bar_ticks is None
+        assert live_same.event.horizon_6bar_complete is None
     finally:
         store.close()
 
