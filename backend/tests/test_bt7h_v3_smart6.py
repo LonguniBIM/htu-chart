@@ -1322,8 +1322,8 @@ async def test_reclass_preserves_ttl_retry_budget_and_resets_same_close_flip(
         out_a1_id = r_a1.outbox_result.record.id
         with sqlite3.connect(tmp_path / "meta.db") as conn:
             conn.execute(
-                "UPDATE alert_outbox SET attempt_count = 2 WHERE id = ?",
-                (out_a1_id,),
+                "UPDATE alert_outbox SET attempt_count = 2, next_attempt_at_utc = ? WHERE id = ?",
+                (t1_close + 45, out_a1_id),
             )
             conn.commit()
         # Seed historical MFE/MAE on exact same bar_close.
@@ -1365,12 +1365,13 @@ async def test_reclass_preserves_ttl_retry_budget_and_resets_same_close_flip(
             direction="SHORT",
             payload_text="6B same-close reclass",
             created_at_utc=t1_close + 10,
-            expires_at_utc=t1_close + 7200,
+            expires_at_utc=t1_close + 20,  # shorter than orig_expires to verify exact preservation
             max_attempts=9,
         )
         assert r_a2.outbox_result is not None
         assert r_a2.outbox_result.inserted is True
         assert r_a2.outbox_result.record.expires_at_utc == orig_expires
+        assert r_a2.outbox_result.record.next_attempt_at_utc == t1_close + 45
         assert r_a2.outbox_result.record.attempt_count == 2
         assert r_a2.outbox_result.record.max_attempts == 5
         # Same bar_close FADE -> CONT direction flip MUST still clear MFE/MAE.
@@ -1401,5 +1402,87 @@ async def test_reclass_preserves_ttl_retry_budget_and_resets_same_close_flip(
         assert r_a3.outbox_result.inserted is False
         assert r_a3.outbox_result.record.status == "EXPIRED"
         assert await store.list_outbox_alerts(status="PENDING") == []
+        # P1-01 / BT7H-F07-01: atomic acquire refuses already-expired rows.
+        assert await store.acquire_pending_outbox_for_dispatch(r_a3.outbox_result.record.id) is None
+
+        # P1-03 / BT7H-F07-03: live CASE_5 -> hist CASE_6B -> live CASE_6B supersedes stale text.
+        z_p = _sample_zone("LOW", zone_id="z-payload-drift", activated_at_close_utc=t1)
+        evt_p = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=z_p.contract_id,
+            calculation_version="bt7h_v3",
+            zone_id=z_p.zone_id,
+            bar_135m_time_utc=t1,
+        )
+        r_p1 = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_p,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=z_p.contract_id,
+            zone=z_p,
+            case_type="CASE_5_POST_BREAK",
+            curr_135m=bar_same_close,
+            bar_135m_close_utc=t1_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="SHORT",
+            payload_text="CASE_5 payload",
+            created_at_utc=t1_close + 1,
+            expires_at_utc=t1_close + 3600,
+        )
+        assert r_p1.outbox_result is not None
+        await store.upsert_bt7h_historical_events_batch(
+            [
+                Bt7hHistoricalEventInput(
+                    event_id=evt_p,
+                    provider="topstepx",
+                    live_mode=True,
+                    symbol="MES",
+                    contract_id=z_p.contract_id,
+                    calculation_version="bt7h_v3",
+                    zone=z_p,
+                    case_type="CASE_6B_CLOSE_BREAK_OUTSIDE",
+                    curr_135m=bar_same_close,
+                    bar_135m_close_utc=t1_close,
+                    snapshot=_sample_snapshot(),
+                    updated_at_utc=t1_close + 5,
+                )
+            ]
+        )
+        r_p2 = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_p,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=z_p.contract_id,
+            zone=z_p,
+            case_type="CASE_6B_CLOSE_BREAK_OUTSIDE",
+            curr_135m=bar_same_close,
+            bar_135m_close_utc=t1_close,
+            snapshot=_sample_snapshot(),
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="SHORT",
+            payload_text="CASE_6B updated payload",
+            created_at_utc=t1_close + 10,
+            expires_at_utc=t1_close + 3600,
+        )
+        assert r_p2.outbox_result is not None
+        assert r_p2.outbox_result.inserted is True
+        assert r_p2.outbox_result.record.payload_text == "CASE_6B updated payload"
+        old_p1 = await store.get_outbox_alert(r_p1.outbox_result.record.id)
+        assert old_p1 is not None and old_p1.status == "EXPIRED"
+
+        # BT7H-R04-01: non-finite NaN OHLC raises ValueError instead of falling through to 6B.
+        nan_bar = OHLCVBar(t1, 5995.0, float("nan"), 5985.0, 5988.0, 100.0, is_closed=True)
+        prev_ok = OHLCVBar(t1 - 8_100, 5998.0, 5999.0, 5994.0, 5995.0, 100.0, is_closed=True)
+        with pytest.raises(ValueError, match="must be finite"):
+            classify_bt7h_135m_break_case(z_p, prev_ok, nan_bar, break_timing="CLOSE_BREAK")
+        nan_low = OHLCVBar(t1, 6015.0, 6020.0, float("nan"), 6018.0, 100.0, is_closed=True)
+        with pytest.raises(ValueError, match="must be finite"):
+            classify_bt7h_135m_break_case(z_p, prev_ok, nan_low, break_timing="CLOSE_BREAK")
     finally:
         store.close()

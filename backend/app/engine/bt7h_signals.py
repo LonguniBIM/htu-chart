@@ -195,6 +195,26 @@ def classify_ny_research_session_bucket(ts_utc: int) -> BT7HSessionBucket:
     return "NY_PM"
 
 
+def _validate_finite_bar_and_zone(
+    zone: BT7HZone,
+    prev_135m: OHLCVBar,
+    curr_135m: OHLCVBar,
+) -> None:
+    """Fail closed if any zone bound or 135m OHLC price needed for classification is non-finite."""
+    for name, val in (
+        ("zone.bot", zone.bot),
+        ("zone.mid", zone.mid),
+        ("zone.top", zone.top),
+        ("prev_135m.close", prev_135m.close),
+        ("curr_135m.open", curr_135m.open),
+        ("curr_135m.high", curr_135m.high),
+        ("curr_135m.low", curr_135m.low),
+        ("curr_135m.close", curr_135m.close),
+    ):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            raise ValueError(f"{name} must be finite, got {val!r}")
+
+
 def _matching_bt7h_135m_cases(
     zone: BT7HZone,
     prev_135m: OHLCVBar,
@@ -219,6 +239,7 @@ def _matching_bt7h_135m_cases(
             f"prev_135m.time ({prev_135m.time}) must be strictly < "
             f"curr_135m.time ({curr_135m.time})"
         )
+    _validate_finite_bar_and_zone(zone, prev_135m, curr_135m)
 
     mid = float(zone.mid)
     prev_close = float(prev_135m.close)
@@ -337,6 +358,7 @@ def classify_bt7h_135m_break_case(
             f"prev_135m.time ({prev_135m.time}) must be strictly < "
             f"curr_135m.time ({curr_135m.time})"
         )
+    _validate_finite_bar_and_zone(zone, prev_135m, curr_135m)
 
     mid = float(zone.mid)
     prev_close = float(prev_135m.close)

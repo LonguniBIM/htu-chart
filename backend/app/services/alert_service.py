@@ -1159,22 +1159,21 @@ class AlertService:
 
     async def _dispatch_record_locked(self, record: AlertOutboxRecord) -> AlertStatus | None:
         """Dispatch a single PENDING outbox record under self._dispatch_lock."""
-        fresh = await self._sqlite.get_outbox_alert(record.id)
-        if fresh is None or fresh.status != "PENDING":
+        fresh = await self._sqlite.acquire_pending_outbox_for_dispatch(record.id)
+        if fresh is None:
             return None
 
-        send_now = self._clock()
-        if send_now >= fresh.expires_at_utc:
-            if await self._sqlite.mark_outbox_expired(fresh.id, send_now):
-                return "EXPIRED"
-            current = await self._sqlite.get_outbox_alert(fresh.id)
-            return current.status if current is not None else "EXPIRED"
-
-        use_html = (
-            fresh.strategy_id == BT7H_STRATEGY_ID or fresh.alert_kind == "TEST"
-        ) and ("<pre>" in fresh.payload_text or "<b>" in fresh.payload_text)
-        self._sqlite.mark_outbox_in_flight(fresh.id)
         try:
+            send_now = self._clock()
+            if send_now >= fresh.expires_at_utc:
+                if await self._sqlite.mark_outbox_expired(fresh.id, send_now):
+                    return "EXPIRED"
+                current = await self._sqlite.get_outbox_alert(fresh.id)
+                return current.status if current is not None else "EXPIRED"
+
+            use_html = (
+                fresh.strategy_id == BT7H_STRATEGY_ID or fresh.alert_kind == "TEST"
+            ) and ("<pre>" in fresh.payload_text or "<b>" in fresh.payload_text)
             result = await self._telegram.send_message(
                 fresh.payload_text,
                 parse_mode="HTML" if use_html else None,

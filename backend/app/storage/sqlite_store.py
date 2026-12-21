@@ -755,6 +755,35 @@ class SqliteStore:
         with self._lock:
             self._in_flight_outbox_ids.discard(int(outbox_id))
 
+    def _acquire_pending_outbox_for_dispatch_sync(
+        self,
+        outbox_id: int,
+    ) -> AlertOutboxRecord | None:
+        safe_id = _validate_sqlite_int64(outbox_id, "outbox_id")
+        with self._lock:
+            if safe_id in self._in_flight_outbox_ids:
+                return None
+            conn = self._ensure_conn_locked()
+            row = conn.execute(
+                f"{self._ALERT_OUTBOX_SELECT} WHERE id = ?",
+                (safe_id,),
+            ).fetchone()
+            if row is None or str(row["status"]) != "PENDING":
+                return None
+            self._in_flight_outbox_ids.add(safe_id)
+            return self._row_to_alert_outbox_record(row)
+
+    async def acquire_pending_outbox_for_dispatch(
+        self,
+        outbox_id: int,
+    ) -> AlertOutboxRecord | None:
+        """Atomically verify PENDING status and mark an outbox row in-flight under self._lock."""
+        return await self._run_arbiter(
+            self._acquire_pending_outbox_for_dispatch_sync,
+            outbox_id,
+            op_default_class=PriorityClass.P0,
+        )
+
     def claim_active_repair(self, key: StorageDatasetKey) -> None:
         """Increment active-repair reference count for key under _active_repair_lock."""
         with self._active_repair_lock:
@@ -10368,15 +10397,24 @@ class SqliteStore:
                         existing_outbox is not None
                         and str(existing_outbox["direction"]).upper() != clean_dir
                     )
+                    existing_payload_changed = (
+                        existing_outbox is not None
+                        and str(existing_outbox["payload_text"]) != payload_text
+                    )
                     if (
                         existing_outbox is not None
                         and str(existing_outbox["status"]) == "PENDING"
                         and outbox_id not in self._in_flight_outbox_ids
-                        and (existing_case_changed or existing_dir_changed)
+                        and (
+                            existing_case_changed
+                            or existing_dir_changed
+                            or existing_payload_changed
+                        )
                     ):
                         orig_expires = int(existing_outbox["expires_at_utc"])
                         orig_attempts = int(existing_outbox["attempt_count"])
                         orig_max_attempts = int(existing_outbox["max_attempts"])
+                        orig_next_attempt = int(existing_outbox["next_attempt_at_utc"])
                         if safe_created >= orig_expires:
                             conn.execute(
                                 """
@@ -10433,8 +10471,8 @@ class SqliteStore:
                                     orig_attempts,
                                     orig_max_attempts,
                                     safe_created,
-                                    min(safe_expires, orig_expires),
-                                    safe_created,
+                                    orig_expires,
+                                    orig_next_attempt,
                                     safe_created,
                                 ),
                             )
