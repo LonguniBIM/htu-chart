@@ -756,7 +756,7 @@ class SqliteStore:
         safe_id = int(outbox_id)
         with self._lock:
             self._in_flight_outbox_ids.discard(safe_id)
-            pending = self._pending_in_flight_reclass.pop(safe_id, None)
+            pending = self._pending_in_flight_reclass.get(safe_id)
             if pending is None or self._conn is None:
                 return
             conn = self._conn
@@ -781,6 +781,7 @@ class SqliteStore:
                         (reclass_dir, reclass_payload, new_ver, safe_id),
                     )
                     conn.commit()
+                self._pending_in_flight_reclass.pop(safe_id, None)
             except BaseException:
                 if conn.in_transaction:
                     conn.rollback()
@@ -6726,7 +6727,7 @@ class SqliteStore:
                 effective_next = min(max(safe_next, safe_now), expires_at_utc)
 
             pending_reclass = (
-                self._pending_in_flight_reclass.pop(safe_id, None)
+                self._pending_in_flight_reclass.get(safe_id)
                 if new_status == "PENDING"
                 else None
             )
@@ -6779,8 +6780,7 @@ class SqliteStore:
                 )
             conn.commit()
             self._in_flight_outbox_ids.discard(safe_id)
-            if new_status != "PENDING":
-                self._pending_in_flight_reclass.pop(safe_id, None)
+            self._pending_in_flight_reclass.pop(safe_id, None)
             return new_status if cursor.rowcount == 1 else None
 
     async def mark_outbox_retry(
