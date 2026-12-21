@@ -1032,6 +1032,20 @@ class AlertService:
                     zone, prev_135m, curr_135m, break_timing=break_timing
                 )
             if case_type is None:
+                if break_timing == "POST_BREAK":
+                    fakeout_event_id = compute_bt7h_event_id(
+                        provider="topstepx",
+                        live_mode=live_mode,
+                        contract_id=contract_id,
+                        calculation_version=zone.calculation_version,
+                        zone_id=zone.zone_id,
+                        bar_135m_time_utc=curr_135m.time,
+                    )
+                    await self._sqlite.expire_pending_bt7h_outbox_for_event(
+                        event_id=fakeout_event_id,
+                        now_utc=self._clock(),
+                        reason="Superseded by POST_BREAK_FAKEOUT",
+                    )
                 continue
 
             direction = bt7h_direction_for_case(zone.kind, case_type)
@@ -1194,12 +1208,16 @@ class AlertService:
                 safe_err = self._redact(
                     result.error or f"Telegram permanent failure ({result.status_code})"
                 )
-                await self._sqlite.mark_outbox_failed(
+                marked = await self._sqlite.mark_outbox_failed(
                     fresh.id,
                     done_now,
                     safe_err,
                     increment_attempt=True,
+                    expected_payload_text=fresh.payload_text,
                 )
+                if not marked:
+                    current = await self._sqlite.get_outbox_alert(fresh.id)
+                    return current.status if current is not None else "PENDING"
                 self._last_error = safe_err
                 return "FAILED"
 

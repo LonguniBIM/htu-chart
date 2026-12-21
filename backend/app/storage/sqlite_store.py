@@ -6522,14 +6522,27 @@ class SqliteStore:
             try:
                 if not conn.in_transaction:
                     conn.execute("BEGIN")
-                cursor = conn.execute(
-                    """
-                    UPDATE alert_outbox
-                    SET status = 'EXPIRED', updated_at_utc = ?
-                    WHERE status = 'PENDING' AND expires_at_utc <= ?
-                    """,
-                    (safe_now, safe_now),
-                )
+                if self._in_flight_outbox_ids:
+                    in_flight_json = json.dumps(sorted(self._in_flight_outbox_ids))
+                    cursor = conn.execute(
+                        """
+                        UPDATE alert_outbox
+                        SET status = 'EXPIRED', updated_at_utc = ?
+                        WHERE status = 'PENDING'
+                          AND expires_at_utc <= ?
+                          AND id NOT IN (SELECT value FROM json_each(?))
+                        """,
+                        (safe_now, safe_now, in_flight_json),
+                    )
+                else:
+                    cursor = conn.execute(
+                        """
+                        UPDATE alert_outbox
+                        SET status = 'EXPIRED', updated_at_utc = ?
+                        WHERE status = 'PENDING' AND expires_at_utc <= ?
+                        """,
+                        (safe_now, safe_now),
+                    )
                 legacy_expired = self._expire_legacy_bt7h_formation_outbox_locked(conn, safe_now)
                 conn.commit()
                 return int(cursor.rowcount) + legacy_expired
@@ -6563,14 +6576,27 @@ class SqliteStore:
             try:
                 if not conn.in_transaction:
                     conn.execute("BEGIN")
-                conn.execute(
-                    """
-                    UPDATE alert_outbox
-                    SET status = 'EXPIRED', updated_at_utc = ?
-                    WHERE status = 'PENDING' AND expires_at_utc <= ?
-                    """,
-                    (safe_now, safe_now),
-                )
+                if self._in_flight_outbox_ids:
+                    in_flight_json = json.dumps(sorted(self._in_flight_outbox_ids))
+                    conn.execute(
+                        """
+                        UPDATE alert_outbox
+                        SET status = 'EXPIRED', updated_at_utc = ?
+                        WHERE status = 'PENDING'
+                          AND expires_at_utc <= ?
+                          AND id NOT IN (SELECT value FROM json_each(?))
+                        """,
+                        (safe_now, safe_now, in_flight_json),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE alert_outbox
+                        SET status = 'EXPIRED', updated_at_utc = ?
+                        WHERE status = 'PENDING' AND expires_at_utc <= ?
+                        """,
+                        (safe_now, safe_now),
+                    )
                 self._expire_legacy_bt7h_formation_outbox_locked(conn, safe_now)
                 if clean_excludes:
                     excludes_json = json.dumps(clean_excludes)
@@ -6799,6 +6825,7 @@ class SqliteStore:
         error: str,
         *,
         increment_attempt: bool = True,
+        expected_payload_text: str | None = None,
     ) -> bool:
         safe_id = _validate_sqlite_int64(alert_id, "alert_id")
         safe_now = _validate_sqlite_int64(now_utc, "now_utc")
@@ -6806,6 +6833,18 @@ class SqliteStore:
         attempt_delta = 1 if increment_attempt else 0
         with self._lock:
             conn = self._ensure_conn_locked()
+            if expected_payload_text is not None:
+                row = conn.execute(
+                    "SELECT status, payload_text FROM alert_outbox WHERE id = ?",
+                    (safe_id,),
+                ).fetchone()
+                if (
+                    row is None
+                    or str(row["status"]) != "PENDING"
+                    or str(row["payload_text"]) != expected_payload_text
+                ):
+                    self._in_flight_outbox_ids.discard(safe_id)
+                    return False
             cursor = conn.execute(
                 """
                 UPDATE alert_outbox
@@ -6828,6 +6867,7 @@ class SqliteStore:
         error: str,
         *,
         increment_attempt: bool = True,
+        expected_payload_text: str | None = None,
     ) -> bool:
         """Transition a PENDING outbox alert to terminal FAILED state."""
         return await self._run_arbiter(
@@ -6836,7 +6876,60 @@ class SqliteStore:
             now_utc,
             error,
             increment_attempt=increment_attempt,
+            expected_payload_text=expected_payload_text,
             op_default_class=PriorityClass.P0,
+        )
+
+    def _expire_pending_bt7h_outbox_for_event_sync(
+        self,
+        *,
+        event_id: str,
+        now_utc: int,
+        reason: str,
+    ) -> bool:
+        clean_event_id = event_id.strip()
+        if not clean_event_id:
+            return False
+        safe_now = _validate_sqlite_int64(now_utc, "now_utc")
+        bounded_reason = str(reason)[:_MAX_ALERT_ERROR_CHARS]
+        with self._lock:
+            conn = self._ensure_conn_locked()
+            row = conn.execute(
+                "SELECT outbox_id FROM bt7h_signal_events WHERE event_id = ?",
+                (clean_event_id,),
+            ).fetchone()
+            if row is None or row["outbox_id"] is None:
+                return False
+            outbox_id = int(row["outbox_id"])
+            if outbox_id in self._in_flight_outbox_ids:
+                return False
+            cursor = conn.execute(
+                """
+                UPDATE alert_outbox
+                SET status = 'EXPIRED',
+                    updated_at_utc = ?,
+                    last_error = ?
+                WHERE id = ? AND status = 'PENDING'
+                """,
+                (safe_now, bounded_reason, outbox_id),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    async def expire_pending_bt7h_outbox_for_event(
+        self,
+        *,
+        event_id: str,
+        now_utc: int,
+        reason: str,
+    ) -> bool:
+        """Expire a non-in-flight PENDING outbox row linked to event_id."""
+        return await self._run_arbiter(
+            self._expire_pending_bt7h_outbox_for_event_sync,
+            event_id=event_id,
+            now_utc=now_utc,
+            reason=reason,
+            op_default_class=PriorityClass.P1,
         )
 
     def _mark_outbox_expired_sync(
@@ -9238,6 +9331,10 @@ class SqliteStore:
             zone_id, bar_135m_time_utc
         ) DO UPDATE SET
             case_type = excluded.case_type,
+            zone_bot = excluded.zone_bot,
+            zone_mid = excluded.zone_mid,
+            zone_top = excluded.zone_top,
+            zone_width_ticks = excluded.zone_width_ticks,
             observed_live = 1,
             observed_historical = CASE
                 WHEN (
@@ -9275,50 +9372,74 @@ class SqliteStore:
             sweep_depth_ticks = excluded.sweep_depth_ticks,
             wick_ratio = excluded.wick_ratio,
             body_ratio = excluded.body_ratio,
-            tm_15m_value = excluded.tm_15m_value,
-            tm_15m_dir = excluded.tm_15m_dir,
-            tm_15m_dist_ticks = excluded.tm_15m_dist_ticks,
-            tm_15m_bars_since_flip = excluded.tm_15m_bars_since_flip,
-            cci_15m = excluded.cci_15m,
-            atr_15m = excluded.atr_15m,
-            vol_15m = excluded.vol_15m,
-            vol_sma20_15m = excluded.vol_sma20_15m,
-            vol_ratio_15m = excluded.vol_ratio_15m,
-            bar_15m_dir = excluded.bar_15m_dir,
-            source_15m_bar_close_utc = excluded.source_15m_bar_close_utc,
-            tm_45m_value = excluded.tm_45m_value,
-            tm_45m_dir = excluded.tm_45m_dir,
-            tm_45m_dist_ticks = excluded.tm_45m_dist_ticks,
-            tm_45m_bars_since_flip = excluded.tm_45m_bars_since_flip,
-            cci_45m = excluded.cci_45m,
-            atr_45m = excluded.atr_45m,
-            vol_45m = excluded.vol_45m,
-            vol_sma20_45m = excluded.vol_sma20_45m,
-            vol_ratio_45m = excluded.vol_ratio_45m,
-            bar_45m_dir = excluded.bar_45m_dir,
-            source_45m_bar_close_utc = excluded.source_45m_bar_close_utc,
-            tm_135m_value = excluded.tm_135m_value,
-            tm_135m_dir = excluded.tm_135m_dir,
-            tm_135m_dist_ticks = excluded.tm_135m_dist_ticks,
-            tm_135m_bars_since_flip = excluded.tm_135m_bars_since_flip,
-            cci_135m = excluded.cci_135m,
-            atr_135m = excluded.atr_135m,
-            vol_135m = excluded.vol_135m,
-            vol_sma20_135m = excluded.vol_sma20_135m,
-            vol_ratio_135m = excluded.vol_ratio_135m,
-            bar_135m_dir = excluded.bar_135m_dir,
-            source_135m_bar_close_utc = excluded.source_135m_bar_close_utc,
-            tm_405m_value = excluded.tm_405m_value,
-            tm_405m_dir = excluded.tm_405m_dir,
-            tm_405m_dist_ticks = excluded.tm_405m_dist_ticks,
-            tm_405m_bars_since_flip = excluded.tm_405m_bars_since_flip,
-            cci_405m = excluded.cci_405m,
-            atr_405m = excluded.atr_405m,
-            vol_405m = excluded.vol_405m,
-            vol_sma20_405m = excluded.vol_sma20_405m,
-            vol_ratio_405m = excluded.vol_ratio_405m,
-            bar_405m_dir = excluded.bar_405m_dir,
-            source_405m_bar_close_utc = excluded.source_405m_bar_close_utc,
+            tm_15m_value = COALESCE(excluded.tm_15m_value, bt7h_signal_events.tm_15m_value),
+            tm_15m_dir = COALESCE(excluded.tm_15m_dir, bt7h_signal_events.tm_15m_dir),
+            tm_15m_dist_ticks = COALESCE(
+                excluded.tm_15m_dist_ticks, bt7h_signal_events.tm_15m_dist_ticks
+            ),
+            tm_15m_bars_since_flip = COALESCE(
+                excluded.tm_15m_bars_since_flip, bt7h_signal_events.tm_15m_bars_since_flip
+            ),
+            cci_15m = COALESCE(excluded.cci_15m, bt7h_signal_events.cci_15m),
+            atr_15m = COALESCE(excluded.atr_15m, bt7h_signal_events.atr_15m),
+            vol_15m = COALESCE(excluded.vol_15m, bt7h_signal_events.vol_15m),
+            vol_sma20_15m = COALESCE(excluded.vol_sma20_15m, bt7h_signal_events.vol_sma20_15m),
+            vol_ratio_15m = COALESCE(excluded.vol_ratio_15m, bt7h_signal_events.vol_ratio_15m),
+            bar_15m_dir = COALESCE(excluded.bar_15m_dir, bt7h_signal_events.bar_15m_dir),
+            source_15m_bar_close_utc = COALESCE(
+                excluded.source_15m_bar_close_utc, bt7h_signal_events.source_15m_bar_close_utc
+            ),
+            tm_45m_value = COALESCE(excluded.tm_45m_value, bt7h_signal_events.tm_45m_value),
+            tm_45m_dir = COALESCE(excluded.tm_45m_dir, bt7h_signal_events.tm_45m_dir),
+            tm_45m_dist_ticks = COALESCE(
+                excluded.tm_45m_dist_ticks, bt7h_signal_events.tm_45m_dist_ticks
+            ),
+            tm_45m_bars_since_flip = COALESCE(
+                excluded.tm_45m_bars_since_flip, bt7h_signal_events.tm_45m_bars_since_flip
+            ),
+            cci_45m = COALESCE(excluded.cci_45m, bt7h_signal_events.cci_45m),
+            atr_45m = COALESCE(excluded.atr_45m, bt7h_signal_events.atr_45m),
+            vol_45m = COALESCE(excluded.vol_45m, bt7h_signal_events.vol_45m),
+            vol_sma20_45m = COALESCE(excluded.vol_sma20_45m, bt7h_signal_events.vol_sma20_45m),
+            vol_ratio_45m = COALESCE(excluded.vol_ratio_45m, bt7h_signal_events.vol_ratio_45m),
+            bar_45m_dir = COALESCE(excluded.bar_45m_dir, bt7h_signal_events.bar_45m_dir),
+            source_45m_bar_close_utc = COALESCE(
+                excluded.source_45m_bar_close_utc, bt7h_signal_events.source_45m_bar_close_utc
+            ),
+            tm_135m_value = COALESCE(excluded.tm_135m_value, bt7h_signal_events.tm_135m_value),
+            tm_135m_dir = COALESCE(excluded.tm_135m_dir, bt7h_signal_events.tm_135m_dir),
+            tm_135m_dist_ticks = COALESCE(
+                excluded.tm_135m_dist_ticks, bt7h_signal_events.tm_135m_dist_ticks
+            ),
+            tm_135m_bars_since_flip = COALESCE(
+                excluded.tm_135m_bars_since_flip, bt7h_signal_events.tm_135m_bars_since_flip
+            ),
+            cci_135m = COALESCE(excluded.cci_135m, bt7h_signal_events.cci_135m),
+            atr_135m = COALESCE(excluded.atr_135m, bt7h_signal_events.atr_135m),
+            vol_135m = COALESCE(excluded.vol_135m, bt7h_signal_events.vol_135m),
+            vol_sma20_135m = COALESCE(excluded.vol_sma20_135m, bt7h_signal_events.vol_sma20_135m),
+            vol_ratio_135m = COALESCE(excluded.vol_ratio_135m, bt7h_signal_events.vol_ratio_135m),
+            bar_135m_dir = COALESCE(excluded.bar_135m_dir, bt7h_signal_events.bar_135m_dir),
+            source_135m_bar_close_utc = COALESCE(
+                excluded.source_135m_bar_close_utc, bt7h_signal_events.source_135m_bar_close_utc
+            ),
+            tm_405m_value = COALESCE(excluded.tm_405m_value, bt7h_signal_events.tm_405m_value),
+            tm_405m_dir = COALESCE(excluded.tm_405m_dir, bt7h_signal_events.tm_405m_dir),
+            tm_405m_dist_ticks = COALESCE(
+                excluded.tm_405m_dist_ticks, bt7h_signal_events.tm_405m_dist_ticks
+            ),
+            tm_405m_bars_since_flip = COALESCE(
+                excluded.tm_405m_bars_since_flip, bt7h_signal_events.tm_405m_bars_since_flip
+            ),
+            cci_405m = COALESCE(excluded.cci_405m, bt7h_signal_events.cci_405m),
+            atr_405m = COALESCE(excluded.atr_405m, bt7h_signal_events.atr_405m),
+            vol_405m = COALESCE(excluded.vol_405m, bt7h_signal_events.vol_405m),
+            vol_sma20_405m = COALESCE(excluded.vol_sma20_405m, bt7h_signal_events.vol_sma20_405m),
+            vol_ratio_405m = COALESCE(excluded.vol_ratio_405m, bt7h_signal_events.vol_ratio_405m),
+            bar_405m_dir = COALESCE(excluded.bar_405m_dir, bt7h_signal_events.bar_405m_dir),
+            source_405m_bar_close_utc = COALESCE(
+                excluded.source_405m_bar_close_utc, bt7h_signal_events.source_405m_bar_close_utc
+            ),
             mfe_1bar_ticks = CASE
                 WHEN (
                     bt7h_signal_events.case_type IN (
@@ -10872,6 +10993,10 @@ class SqliteStore:
                             UPDATE bt7h_signal_events
                             SET observed_historical = 1,
                                 case_type = ?,
+                                zone_bot = ?,
+                                zone_mid = ?,
+                                zone_top = ?,
+                                zone_width_ticks = ?,
                                 is_first_in_zone = ?,
                                 outbox_id = ?,
                                 quality_flags_json = ?,
@@ -10941,6 +11066,10 @@ class SqliteStore:
                             """,
                             (
                                 prepared["case_type"],
+                                prepared["zone_bot"],
+                                prepared["zone_mid"],
+                                prepared["zone_top"],
+                                prepared["zone_width_ticks"],
                                 next_is_first_in_zone,
                                 next_outbox_id,
                                 merged_flags_json,

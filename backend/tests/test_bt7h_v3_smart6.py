@@ -1904,3 +1904,260 @@ async def test_delivered_audit_preserves_sent_direction_on_inflight_flip(
         assert ":deliv:" in delivered.strategy_version
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_closeout_r3_zone_sync_coalesce_inflight_ttl_fail_and_fakeout(
+    tmp_path: Path,
+) -> None:
+    """Closeout r3: zone_bot sync, MTF COALESCE, in-flight TTL skip, failed guard, fakeout exp."""
+    store = SqliteStore(tmp_path / "meta.db")
+    store.initialize()
+    try:
+        t1 = _et_ts(2026, 11, 10, 9, 0)
+        _, t1_close = bucket_bounds(t1, "135m", root_symbol="MES")
+        zone_v1 = _sample_zone("LOW", zone_id="z-r3-all", activated_at_close_utc=t1)
+        zone_v2 = replace(zone_v1, bot=5988.0, mid=5999.0, top=6010.0)
+        evt_id = compute_bt7h_event_id(
+            provider="topstepx",
+            live_mode=True,
+            contract_id=zone_v1.contract_id,
+            calculation_version="bt7h_v3",
+            zone_id=zone_v1.zone_id,
+            bar_135m_time_utc=t1,
+        )
+        bar = OHLCVBar(t1, 5995.0, 5996.0, 5985.0, 5988.0, 100.0, is_closed=True)
+        snap_full = _sample_snapshot()
+        tf15_null = replace(
+            snap_full.by_timeframe["15m"],
+            tm_value=None,
+            tm_dir=None,
+            tm_dist_ticks=None,
+            tm_bars_since_flip=None,
+            cci_20=None,
+            atr_5=None,
+            volume=None,
+            vol_sma20=None,
+            vol_ratio=None,
+            bar_dir=None,
+            source_bar_close_utc=None,
+        )
+        snap_missing_15m = replace(
+            snap_full,
+            by_timeframe={**snap_full.by_timeframe, "15m": tf15_null},
+        )
+        r1 = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone_v1.contract_id,
+            zone=zone_v1,
+            case_type="CASE_6A_CLOSE_BREAK_INSIDE",
+            curr_135m=bar,
+            bar_135m_close_utc=t1_close,
+            snapshot=snap_full,
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="LONG",
+            payload_text="6A initial r3",
+            created_at_utc=t1_close + 1,
+            expires_at_utc=t1_close + 60,
+        )
+        assert r1.outbox_result is not None
+        outbox_id = r1.outbox_result.record.id
+        orig_tm15 = r1.event.tm_15m_value
+        assert orig_tm15 is not None
+
+        # (1) BT7H-P1-01 & (2) BT7H-P1-02: live upsert updates zone_bot, COALESCE keeps tm_15m.
+        r2 = await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone_v2.contract_id,
+            zone=zone_v2,
+            case_type="CASE_6B_CLOSE_BREAK_OUTSIDE",
+            curr_135m=bar,
+            bar_135m_close_utc=t1_close,
+            snapshot=snap_missing_15m,
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="SHORT",
+            payload_text="6B revised zone r3",
+            created_at_utc=t1_close + 2,
+            expires_at_utc=t1_close + 60,
+        )
+        assert r2.event.zone_bot == 5988.0
+        assert r2.event.zone_mid == 5999.0
+        assert r2.event.tm_15m_value == orig_tm15
+        assert r2.outbox_result is not None
+        outbox_id = r2.outbox_result.record.id
+
+        # Historical upsert also updates revised zone bounds.
+        zone_v3 = replace(zone_v1, bot=5987.0, mid=5998.5, top=6010.0)
+        await store.upsert_bt7h_historical_events_batch(
+            [
+                Bt7hHistoricalEventInput(
+                    event_id=evt_id,
+                    provider="topstepx",
+                    live_mode=True,
+                    symbol="MES",
+                    contract_id=zone_v3.contract_id,
+                    calculation_version="bt7h_v3",
+                    zone=zone_v3,
+                    case_type="CASE_6B_CLOSE_BREAK_OUTSIDE",
+                    curr_135m=bar,
+                    bar_135m_close_utc=t1_close,
+                    snapshot=snap_full,
+                    updated_at_utc=t1_close + 3,
+                )
+            ]
+        )
+        after_hist = await store.list_bt7h_signal_events(contract_id=zone_v3.contract_id)
+        assert after_hist[0].zone_bot == 5987.0
+
+        # (3) BT7H-P1-03: expire_stale_outbox_alerts skips in-flight outbox_id.
+        acq = await store.acquire_pending_outbox_for_dispatch(outbox_id)
+        assert acq is not None
+        expired_count = await store.expire_stale_outbox_alerts(t1_close + 120)
+        assert expired_count == 0
+        still_live = await store.get_outbox_alert(outbox_id)
+        assert still_live is not None and still_live.status == "PENDING"
+
+        # (4) P2-002: mark_outbox_failed leaves reclassified payload PENDING.
+        await store.record_bt7h_live_event_and_claim_outbox(
+            event_id=evt_id,
+            provider="topstepx",
+            live_mode=True,
+            symbol="MES",
+            contract_id=zone_v3.contract_id,
+            zone=zone_v3,
+            case_type="CASE_6A_CLOSE_BREAK_INSIDE",
+            curr_135m=bar,
+            bar_135m_close_utc=t1_close,
+            snapshot=snap_full,
+            strategy_id="bt7h_135m_revert",
+            strategy_version="bt7h_v3",
+            direction="LONG",
+            payload_text="6A new payload survives failed 6B",
+            created_at_utc=t1_close + 10,
+            expires_at_utc=t1_close + 60,
+        )
+        marked_failed = await store.mark_outbox_failed(
+            outbox_id,
+            t1_close + 11,
+            "permanent 400",
+            expected_payload_text="6B revised zone r3",
+        )
+        assert marked_failed is False
+        after_skip = await store.get_outbox_alert(outbox_id)
+        assert after_skip is not None
+        assert after_skip.status == "PENDING"
+        assert after_skip.payload_text == "6A new payload survives failed 6B"
+
+        # (5) P2-001: POST_BREAK_FAKEOUT expires stale non-in-flight PENDING CASE_5 outbox.
+        expired_fakeout = await store.expire_pending_bt7h_outbox_for_event(
+            event_id=evt_id,
+            now_utc=t1_close + 12,
+            reason="Superseded by POST_BREAK_FAKEOUT",
+        )
+        assert expired_fakeout is True
+        after_exp = await store.get_outbox_alert(outbox_id)
+        assert after_exp is not None
+        assert after_exp.status == "EXPIRED"
+        assert after_exp.last_error == "Superseded by POST_BREAK_FAKEOUT"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_alert_service_post_break_fakeout_expires_stale_case5_outbox(
+    tmp_path: Path,
+) -> None:
+    """P2-001: AlertService POST_BREAK_FAKEOUT expires a prior PENDING CASE_5 outbox row."""
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        app_password_hash=_TEST_PASSWORD_HASH,
+        telegram_bot_token="123456:tg-v3-test",
+        telegram_chat_id="-1001234567",
+    )
+    store = SqliteStore(tmp_path / "meta.db")
+    store.initialize()
+    parquet_store = ParquetStore(settings.data_dir, sqlite_store=store)
+    up_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"success": True}))
+    )
+    tg_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+        )
+    )
+    try:
+        cid = "CON.F.US.MES.Z26"
+        t0 = _et_ts(2026, 11, 9, 18, 0)
+        b0_open = first_bucket_open_at_or_after(t0, "405m")
+        _, b1_open = bucket_bounds(b0_open, "405m", root_symbol="MES")
+        _, b2_open = bucket_bounds(b1_open, "405m", root_symbol="MES")
+        _, b2_end = bucket_bounds(b2_open, "405m", root_symbol="MES")
+        t_prev = b2_open + 2 * 8_100  # slot #3 of bar 2 (invalidating bar)
+        t_curr = b2_end  # slot #1 of bar 3 (POST_BREAK slot)
+        _, t_curr_end = bucket_bounds(t_curr, "135m", root_symbol="MES")
+
+        bars_405 = [
+            OHLCVBar(b0_open, 6010.0, 6012.0, 5998.0, 6000.0, 100.0, is_closed=True),
+            OHLCVBar(b1_open, 5995.0, 6016.0, 5994.0, 6015.0, 100.0, is_closed=True),
+            OHLCVBar(b2_open, 6010.0, 6011.0, 5984.0, 5985.0, 100.0, is_closed=True),
+        ]
+        # Initial curr closes below mid=6005 -> CASE_5_POST_BREAK.
+        bar_prev = OHLCVBar(t_prev, 6000.0, 6003.0, 5994.0, 5996.0, 60.0, is_closed=True)
+        bar_c5 = OHLCVBar(t_curr, 5996.0, 5999.0, 5988.0, 5990.0, 80.0, is_closed=True)
+        # Revised curr closes above mid=6005 -> POST_BREAK_FAKEOUT (case_type=None).
+        bar_fakeout = OHLCVBar(t_curr, 5996.0, 6012.0, 5995.0, 6010.0, 90.0, is_closed=True)
+
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", True, cid, "405m"),
+            bars_405,
+            root_symbol="MES",
+            now_utc=b2_end,
+        )
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", True, cid, "135m"),
+            [bar_prev, bar_c5],
+            root_symbol="MES",
+            now_utc=t_curr_end + 5,
+        )
+        alert_svc = AlertService(
+            settings,
+            AlertEngine(scanner_enabled=True),
+            store,
+            TelegramClient(settings, tg_http),
+            TopstepAuthService(settings, up_http),
+            parquet_store=parquet_store,
+            clock=lambda: t_curr_end + 5,
+        )
+        res_c5 = await alert_svc.handle_bar_signal(
+            AggregatedBarEvent(cid, True, "135m", bar_c5, root_symbol="MES"), tag=None
+        )
+        c5_rows = [r for r in res_c5 if "CASE_5_POST_BREAK" in r.record.payload_text]
+        assert len(c5_rows) == 1
+        c5_id = c5_rows[0].record.id
+
+        await parquet_store.upsert_bars(
+            StorageDatasetKey("topstepx", True, cid, "135m"),
+            [bar_fakeout],
+            root_symbol="MES",
+            now_utc=t_curr_end + 10,
+        )
+        res_fk = await alert_svc.handle_bar_signal(
+            AggregatedBarEvent(cid, True, "135m", bar_fakeout, root_symbol="MES"), tag=None
+        )
+        assert [r for r in res_fk if "CASE_5_POST_BREAK" in r.record.payload_text] == []
+        row = await store.get_outbox_alert(c5_id)
+        assert row is not None
+        assert row.status == "EXPIRED"
+        assert row.last_error == "Superseded by POST_BREAK_FAKEOUT"
+    finally:
+        await up_http.aclose()
+        await tg_http.aclose()
+        store.close()
