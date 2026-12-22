@@ -809,9 +809,109 @@ async def test_t6_t7_t8_adverse_invalidation_watchdog_lineage_and_legacy_rows(
         assert c.generation > gen1
         assert c.state == "LIVE"
 
+        # Intervening REST exception between Pass 1 and Pass 2 clears tracked maps
+        # and keeps next clean pass DEGRADED.
+        rest7.fail_next_1m_exc = RuntimeError("rest_503")
+        mono7[0] = 122.0
+        svc7._launch_contract_recovery(c, reason="t7_rest_503_between_p1_p2")
+        await _wait_contract_recovery(svc7, CID_BP6)
+        assert c.state == "DEGRADED"
+        assert len(c.recent_interior_omission_first_seen) == 0
+        assert len(c.recent_interior_omission_confirmed) == 0
+        # Re-confirm cleanly (2 passes) then test REST exception AFTER Pass 2 confirmation.
+        mono7[0] = 124.0
+        svc7._launch_contract_recovery(c, reason="t7_re_p1_clean")
+        await _wait_contract_recovery(svc7, CID_BP6)
+        assert c.state == "DEGRADED"
+        assert (gap_ts, gap_ts + 60) in c.recent_interior_omission_first_seen
+        mono7[0] = 126.0
+        rest7.fail_next_1m_exc = RuntimeError("rest_503")
+        svc7._launch_contract_recovery(c, reason="t7_rest_503_p1_to_p2")
+        await _wait_contract_recovery(svc7, CID_BP6)
+        assert c.state == "DEGRADED"
+        assert len(c.recent_interior_omission_first_seen) == 0
+        assert len(c.recent_interior_omission_confirmed) == 0
+
+        # Seed Pass 1 -> Pass 2 -> LIVE, then test REST exception AFTER Pass 2 confirmed.
+        mono7[0] = 128.0
+        svc7._launch_contract_recovery(c, reason="t7_re_p1_for_post_p2")
+        await _wait_contract_recovery(svc7, CID_BP6)
+        mono7[0] = 144.0
+        svc7._launch_contract_recovery(c, reason="t7_re_p2_for_post_p2")
+        await _wait_contract_recovery(svc7, CID_BP6)
+        assert c.state == "LIVE"
+        assert (gap_ts, gap_ts + 60) in c.recent_interior_omission_confirmed
+        rest7.fail_next_1m_exc = RuntimeError("rest_503")
+        mono7[0] = 146.0
+        svc7._launch_contract_recovery(c, reason="t7_rest_503_after_p2")
+        await _wait_contract_recovery(svc7, CID_BP6)
+        assert c.state == "DEGRADED"
+        assert len(c.recent_interior_omission_first_seen) == 0
+        assert len(c.recent_interior_omission_confirmed) == 0
+
+        # Re-confirm and test global takeover while ALREADY in confirmed with advanced 1m wm:
+        # _prune_ancient_provider_gaps_upfront must NOT prune restored recent gap bucket,
+        # backfill_start must include gap_ts, and contract stays DEGRADED until 2 fresh passes.
+        mono7[0] = 148.0
+        svc7._launch_contract_recovery(c, reason="t7_tk_p1")
+        await _wait_contract_recovery(svc7, CID_BP6)
+        mono7[0] = 164.0
+        svc7._launch_contract_recovery(c, reason="t7_tk_p2")
+        await _wait_contract_recovery(svc7, CID_BP6)
+        assert c.state == "LIVE"
+        assert (gap_ts, gap_ts + 60) in c.recent_interior_omission_confirmed
+        await sq7.upsert_watermark(key_1m, t0 + 12 * 60, force=True)
+        svc7._bump_generation_and_cancel_live_tasks()
+        assert len(c.recent_interior_omission_first_seen) == 0
+        assert len(c.recent_interior_omission_confirmed) == 0
+        c.unhealed_gap_buckets["1m"] = {gap_ts}
+        c.unhealed_gap_starts["1m"] = gap_ts
+        await svc7._prune_ancient_provider_gaps_upfront(
+            cid=CID_BP6,
+            c_state=c,
+            key_1m=key_1m,
+            closed_end_1m=t0 + 13 * 60,
+            align_for_higher_tfs=("5m",),
+            expected_gen=svc7._generation,
+        )
+        assert gap_ts in c.unhealed_gap_buckets.get("1m", set())
+        rest7.requests.clear()
+        mono7[0] = 180.0
+        svc7._launch_contract_recovery(c, reason="t7_post_tk_p1")
+        await _wait_contract_recovery(svc7, CID_BP6)
+        post_tk_starts = [r[1] for r in rest7.requests if r[0] == "1m"]
+        assert post_tk_starts and min(post_tk_starts) <= gap_ts
+        assert c.state == "DEGRADED"
+        mono7[0] = 196.0
+        svc7._launch_contract_recovery(c, reason="t7_post_tk_p2")
+        await _wait_contract_recovery(svc7, CID_BP6)
+        assert c.state == "LIVE"
+
+        # Explicit > 900s monotonic TTL expiry check in _prune_ancient_provider_gaps_upfront:
+        c.recent_interior_omission_confirmed[(gap_ts, gap_ts + 60)] = (
+            196.0,
+            c.interior_fetch_seq,
+            svc7._generation,
+            c.generation,
+            c.interior_lineage_epoch,
+        )
+        c.unhealed_gap_buckets["1m"] = {gap_ts}
+        c.unhealed_gap_starts["1m"] = gap_ts
+        mono7[0] = 196.0 + 901.0
+        await svc7._prune_ancient_provider_gaps_upfront(
+            cid=CID_BP6,
+            c_state=c,
+            key_1m=key_1m,
+            closed_end_1m=t0 + 13 * 60,
+            align_for_higher_tfs=("5m",),
+            expected_gen=svc7._generation,
+        )
+        assert gap_ts in c.unhealed_gap_buckets.get("1m", set())
+        assert (gap_ts, gap_ts + 60) not in c.recent_interior_omission_confirmed
+
         # Intervening validation issue invalidates confirmed + first_seen
         rest7.inject_bad_bar_ts = t0 + 11 * 60
-        mono7[0] = 130.0
+        mono7[0] = 1105.0
         svc7._launch_contract_recovery(c, reason="t7_bad_bar")
         await _wait_contract_recovery(svc7, CID_BP6)
         assert c.state == "DEGRADED"
@@ -821,31 +921,31 @@ async def test_t6_t7_t8_adverse_invalidation_watchdog_lineage_and_legacy_rows(
         # Clear CORRUPTED on a clean pass (pre_repair_defective_spans blocks same-pass seeding),
         # then re-seed Pass 1 and simulate global takeover (global_gen bump) -> Pass 2 DEGRADED.
         rest7.inject_bad_bar_ts = None
-        mono7[0] = 140.0
+        mono7[0] = 1120.0
         svc7._launch_contract_recovery(c, reason="t7_clear_corrupted")
         await _wait_contract_recovery(svc7, CID_BP6)
         assert len(c.recent_interior_omission_first_seen) == 0
-        mono7[0] = 145.0
+        mono7[0] = 1125.0
         svc7._launch_contract_recovery(c, reason="t7_reseed_p1")
         await _wait_contract_recovery(svc7, CID_BP6)
         assert (gap_ts, gap_ts + 60) in c.recent_interior_omission_first_seen
         svc7._bump_generation_and_cancel_live_tasks()
-        mono7[0] = 160.0
+        mono7[0] = 1140.0
         svc7._launch_contract_recovery(c, reason="t7_after_global_bump")
         await _wait_contract_recovery(svc7, CID_BP6)
         assert c.state == "DEGRADED"
 
-        # Capacity cap at 64 entries and TTL > 900s
+        # Capacity cap at 64 entries
         for i in range(70):
             span = (t0 + i * 60, t0 + (i + 1) * 60)
             c.recent_interior_omission_first_seen[span] = (
-                160.0 + i * 0.01,
+                1140.0 + i * 0.01,
                 1,
                 svc7._generation,
                 c.generation,
                 c.interior_lineage_epoch,
             )
-        mono7[0] = 175.0
+        mono7[0] = 1155.0
         svc7._launch_contract_recovery(c, reason="t7_cap_check")
         await _wait_contract_recovery(svc7, CID_BP6)
         assert len(c.recent_interior_omission_first_seen) <= 64

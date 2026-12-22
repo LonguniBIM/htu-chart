@@ -5406,6 +5406,10 @@ class LiveFeedService:
 
     def _bump_generation_and_cancel_live_tasks(self) -> int:
         self._generation += 1
+        for c_state in self._contracts.values():
+            with c_state.interior_lineage_lock:
+                c_state.recent_interior_omission_first_seen.clear()
+                c_state.recent_interior_omission_confirmed.clear()
         pending_closed: dict[
             str, tuple[ContractFeedRuntime, list[_LivePersistItem | AggregatedBarEvent]]
         ] = {}
@@ -6224,6 +6228,45 @@ class LiveFeedService:
             auth_bars.append(b)
         return auth_bars
 
+    def _valid_confirmed_tier2_keys(
+        self,
+        c_state: ContractFeedRuntime,
+        *,
+        cur_global_gen: int,
+        cur_contract_gen: int | None = None,
+        now_mono: float | None = None,
+    ) -> set[tuple[int, int]]:
+        """Return currently valid confirmed Tier 2 keys, evicting stale/invalid entries."""
+        eff_contract_gen = (
+            cur_contract_gen if cur_contract_gen is not None else c_state.generation
+        )
+        eff_mono = now_mono if now_mono is not None else self._mono_clock()
+        with c_state.interior_lineage_lock:
+            cur_epoch = c_state.interior_lineage_epoch
+            if c_state.local_overflowed:
+                c_state.recent_interior_omission_first_seen.clear()
+                c_state.recent_interior_omission_confirmed.clear()
+                return set()
+            valid: set[tuple[int, int]] = set()
+            for _store_idx, _store in enumerate(
+                (
+                    c_state.recent_interior_omission_first_seen,
+                    c_state.recent_interior_omission_confirmed,
+                )
+            ):
+                for _k in list(_store.keys()):
+                    _fs_mono, _fseq, _ggen, _cgen, _lepoch = _store[_k]
+                    if (
+                        (eff_mono - _fs_mono) > _RECENT_1M_GAP_BLOCK_WINDOW_SEC
+                        or _ggen != cur_global_gen
+                        or eff_contract_gen < _cgen
+                        or _lepoch != cur_epoch
+                    ):
+                        _store.pop(_k, None)
+                    elif _store_idx == 1:
+                        valid.add(_k)
+            return valid
+
     async def _prune_ancient_provider_gaps_upfront(
         self,
         *,
@@ -6250,12 +6293,10 @@ class LiveFeedService:
             for iv in cov_1m
             if iv.status in ("CORRUPTED", "TRUNCATED")
         ]
-        with c_state.interior_lineage_lock:
-            confirmed_t2_set = (
-                set()
-                if c_state.local_overflowed
-                else set(c_state.recent_interior_omission_confirmed.keys())
-            )
+        confirmed_t2_set = self._valid_confirmed_tier2_keys(
+            c_state,
+            cur_global_gen=expected_gen,
+        )
         old_pg_1m = [
             (iv.start_ts, iv.end_ts)
             for iv in cov_1m
@@ -6738,6 +6779,10 @@ class LiveFeedService:
                             timeout=self._settings.signalr_recovery_timeout_sec,
                         )
                     except Exception as sub_exc:
+                        if tf == "1m":
+                            with c_state.interior_lineage_lock:
+                                c_state.recent_interior_omission_first_seen.clear()
+                                c_state.recent_interior_omission_confirmed.clear()
                         if (
                             isinstance(sub_exc, (asyncio.CancelledError, _StaleGenerationAbort))
                             or self._is_rate_limit_error(sub_exc)
@@ -6946,6 +6991,10 @@ class LiveFeedService:
             raise
         except Exception:
             _release_single_tf_active_repair()
+            if tf == "1m":
+                with c_state.interior_lineage_lock:
+                    c_state.recent_interior_omission_first_seen.clear()
+                    c_state.recent_interior_omission_confirmed.clear()
             if not open_bucket_unhealed:
                 self._record_gap_bucket(c_state, tf, backfill_start)
             self._aggregator.mark_active_open_bars_incomplete(cid, c_state.live_mode)
@@ -7436,6 +7485,7 @@ class LiveFeedService:
                                 )
                             except Exception:
                                 with c_state.interior_lineage_lock:
+                                    c_state.recent_interior_omission_first_seen.clear()
                                     c_state.recent_interior_omission_confirmed.clear()
                                 raise
                         else:
@@ -7802,12 +7852,13 @@ class LiveFeedService:
         )
         cov_1m = await self._sqlite.get_coverage_intervals(key_1m)
         _ensure_htf_gen()
-        with c_state.interior_lineage_lock:
-            confirmed_t2_1m = (
-                ()
-                if c_state.local_overflowed
-                else tuple(c_state.recent_interior_omission_confirmed.keys())
+        confirmed_t2_1m = tuple(
+            self._valid_confirmed_tier2_keys(
+                c_state,
+                cur_global_gen=expected_gen,
+                cur_contract_gen=expected_contract_gen,
             )
+        )
         cached_1m_raw = await self._parquet.read_bars(
             key_1m,
             start_ts=min_htf_start,
@@ -11704,8 +11755,8 @@ class LiveFeedService:
                 with c_state.interior_lineage_lock:
                     if c_state.local_overflowed:
                         c_state.interior_lineage_epoch += 1
-                        c_state.recent_interior_omission_first_seen.clear()
-                        c_state.recent_interior_omission_confirmed.clear()
+                    c_state.recent_interior_omission_first_seen.clear()
+                    c_state.recent_interior_omission_confirmed.clear()
                     c_state.local_overflowed = False
             self._clear_stream_hold_state()
             self._live_persist_busy = False

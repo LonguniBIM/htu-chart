@@ -12,11 +12,13 @@ Verifies:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.util
 import shutil
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -256,25 +258,30 @@ async def test_contention_budget_and_offline_baseline_rollback(tmp_path: Path) -
             wm_cand = await sqlite.get_watermark(key_1m)
             assert wm_cand is not None and wm_cand.last_closed_bar_time == t0 + 12 * 60
 
-            # Slow/blocked SQLite write contention test with concurrent scoped & global overflow
-            orig_sync = sqlite._upsert_watermark_sync
+            # Slow/blocked SQLite write contention test holding BOTH sqlite._lock AND
+            # c.interior_lineage_lock via a real commit_guard_cm while real scoped & global
+            # overflow routing executes concurrently.
             slow_delay_sec = 0.05
-            write_started = threading.Event()
+            both_locks_held = threading.Event()
             release_write = threading.Event()
 
-            def _slow_sync(k: StorageDatasetKey, ts: int, **kw: Any) -> Any:
-                if k.timeframe == "1m":
-                    write_started.set()
+            @contextlib.contextmanager
+            def _slow_commit_guard_cm() -> Iterator[bool]:
+                with c.interior_lineage_lock:
+                    both_locks_held.set()
                     release_write.wait(timeout=0.5)
-                return orig_sync(k, ts, **kw)
+                    yield True
 
-            cast(Any, sqlite)._upsert_watermark_sync = _slow_sync
             t_start = time.monotonic()
             loop = asyncio.get_running_loop()
             wm_task = loop.run_in_executor(
-                None, lambda: sqlite._upsert_watermark_sync(key_1m, t0 + 12 * 60)
+                None,
+                lambda: sqlite._upsert_watermark_sync(
+                    key_1m, t0 + 12 * 60, commit_guard_cm=_slow_commit_guard_cm
+                ),
             )
-            assert await loop.run_in_executor(None, write_started.wait, 2.0)
+            assert await loop.run_in_executor(None, both_locks_held.wait, 2.0)
+            assert c.interior_lineage_lock.acquire(blocking=False) is False
             ovf_threads = [
                 threading.Thread(
                     target=lambda: svc._record_contract_recovery_overflow(c, eff_now=wall[0]),
@@ -294,7 +301,6 @@ async def test_contention_budget_and_offline_baseline_rollback(tmp_path: Path) -
                 th.join(timeout=2.0)
                 assert not th.is_alive()
             elapsed = time.monotonic() - t_start
-            cast(Any, sqlite)._upsert_watermark_sync = orig_sync
             assert elapsed < 3.0
             assert c.interior_lineage_lock.acquire(blocking=False)
             c.interior_lineage_lock.release()
