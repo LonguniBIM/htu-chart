@@ -55,13 +55,23 @@ from research.ops.shadow_capture import (
     EXIT_REASON_GATE_LATE_TREND,
     EXIT_REASON_MISSING_OPEN_1M,
     EXIT_REASON_PENDING_HORIZON,
+    CampaignCaptureSpec,
+    ContractSegment,
+    DerivedRootBars,
     DuplicateTimestampError,
     OfferedOpportunity,
+    ShadowCaptureError,
+    ShadowCommitIntegrityError,
     ShadowCrashError,
+    _initial_contract_for_root,
+    _load_active_generation_datasets,
+    _load_campaign_scope_metadata,
+    build_shadow_commit_envelope,
     commit_project_ack_outcomes,
     derive_contract_tf_bars,
     evaluate_v3_gate_decision,
     extract_contiguous_closed_1m_prefix,
+    generate_root_opportunities,
     load_shadow_capture_state,
     reconcile_shadow_commits,
     run_shadow_capture,
@@ -1082,3 +1092,295 @@ def test_fx_v2_profile_and_costed_exemplars() -> None:
         assert outcome.net_pnl_dollars == pytest.approx(
             outcome.gross_pnl_dollars - 4.22 * outcome.qty
         )
+
+
+def test_generate_root_opportunities_zone_activation_and_post_break_expiry() -> None:
+    """Contract (P1-001): 405m zone activating at trigger_close_utc is ineligible on that 135m bar, and POST_BREAK expires after prev_135_close_utc."""
+    from unittest.mock import patch
+
+    # Build 8 aligned open-session 135m bars on Tuesday 2027-01-05..06
+    start_405 = _ts_utc(2027, 1, 5, 1, 0)
+    b405_open, b405_end = bucket_bounds(start_405, "405m", root_symbol="MES")
+    bars_405m: list[OHLCVBar] = []
+    bars_135m: list[OHLCVBar] = []
+    cur = b405_open
+    for _ in range(4):
+        bo, be = bucket_bounds(cur, "405m", root_symbol="MES")
+        bars_405m.append(_bar(bo, 6000.0, 6010.0, 5990.0, 6005.0))
+        sub = bo
+        while sub < be:
+            so, se = bucket_bounds(sub, "135m", root_symbol="MES")
+            if so < be:
+                bars_135m.append(_bar(so, 6000.0, 6010.0, 5990.0, 6005.0))
+            sub = se
+        cur = be
+
+    assert len(bars_135m) >= 8
+    # Pick bar_idx=5 whose close equals a 405m bar close (so zone activates AT bar_idx=5's trigger_close_utc)
+    target_405 = bars_405m[1]
+    _, z_act_close = bucket_bounds(target_405.time, "405m", root_symbol="MES")
+    # Pick a later 405m close for invalidation
+    inv_405 = bars_405m[2]
+    _, z_inv_close = bucket_bounds(inv_405.time, "405m", root_symbol="MES")
+
+    active_zone = BT7HZone(
+        zone_id="bt7h-causal-z1",
+        kind="LOW",
+        provider="topstepx",
+        live_mode=False,
+        contract_id="CON.F.US.MES.H27",
+        calculation_version="bt7h_v3",
+        bar1_time_utc=bars_405m[0].time,
+        bar2_time_utc=target_405.time,
+        activated_at_close_utc=z_act_close,
+        invalidated_at_close_utc=None,
+        closed_by_bar_time_utc=None,
+        bot=5995.0,
+        mid=6000.0,
+        top=6005.0,
+        status="ACTIVE",
+    )
+    closed_zone = BT7HZone(
+        **{
+            **active_zone.__dict__,
+            "status": "CLOSED",
+            "invalidated_at_close_utc": z_inv_close,
+            "closed_by_bar_time_utc": inv_405.time,
+        }
+    )
+
+    # Craft 135m bars: bar closing at z_act_close matches Case 4 (prev_close < mid, close <= mid);
+    # bars after z_inv_close match POST_BREAK (prev_close < mid, close <= mid).
+    crafted_135: list[OHLCVBar] = []
+    for b in bars_135m:
+        crafted_135.append(_bar(b.time, 5998.0, 6002.0, 5994.0, 5997.0))
+
+    class _FakeState:
+        def __init__(self, highs: tuple[BT7HZone, ...], lows: tuple[BT7HZone, ...]) -> None:
+            self.active_highs = highs
+            self.active_lows = lows
+
+    def _fake_step(state, bar, **_kw):
+        if bar.time == target_405.time:
+            return _FakeState((), (active_zone,)), []
+        if bar.time == inv_405.time:
+            return _FakeState((), ()), [closed_zone]
+        return state or _FakeState((), ()), []
+
+    seg = ContractSegment(contract_id="CON.F.US.MES.H27", start_utc=None, end_utc=None, is_reset=False)
+    derived = DerivedRootBars(
+        root_symbol="MES",
+        segment_bars_135m=((seg, tuple(crafted_135)),),
+        segment_bars_405m=((seg, tuple(bars_405m)),),
+    )
+
+    # First run with NO claim consumption by patching bt7h_claim_group_for_case?
+    # Better: verify directly that bar closing at z_act_close does NOT emit active_zone,
+    # AND in a separate run where active_zone was never claimed before invalidation,
+    # POST_BREAK fires ONLY at prev_135_close == z_inv_close, never on later bars!
+    with patch("research.ops.shadow_capture.step_bt7h_state", side_effect=_fake_step):
+        opps_act = generate_root_opportunities(
+            derived=derived,
+            capture_horizon_utc=z_inv_close + 40_000,
+            frozen_at_utc=0,
+            activated_at_utc=0,
+        )
+    # Bar closing AT z_act_close must NOT trigger the zone (activated_at_close_utc > bar_open_utc)
+    for opp in opps_act:
+        assert opp.bar_135m_time_utc >= z_act_close
+
+    # Verify stale POST_BREAK expires: craft bars where only bars strictly AFTER z_inv_close + 8100 trigger
+    late_only_135 = [
+        _bar(b.time, 6002.0, 6005.0, 6000.5, 6003.0)  # stays above mid -> no trigger
+        if bucket_bounds(b.time, "135m", root_symbol="MES")[1] <= z_inv_close + 8100
+        else _bar(b.time, 5998.0, 6001.0, 5995.0, 5997.0)  # would match POST_BREAK if not expired
+        for b in bars_135m
+    ]
+    derived_late = DerivedRootBars(
+        root_symbol="MES",
+        segment_bars_135m=((seg, tuple(late_only_135)),),
+        segment_bars_405m=((seg, tuple(bars_405m)),),
+    )
+    with patch("research.ops.shadow_capture.step_bt7h_state", side_effect=_fake_step):
+        opps_expired = generate_root_opportunities(
+            derived=derived_late,
+            capture_horizon_utc=z_inv_close + 40_000,
+            frozen_at_utc=0,
+            activated_at_utc=0,
+        )
+    # Zone invalidated at z_inv_close must NOT emit POST_BREAK two+ bars later
+    assert opps_expired == ()
+
+
+def test_run_shadow_capture_z26_to_h27_campaign_metadata_and_truncated_commit_chain(
+    tmp_path: Path,
+) -> None:
+    """Contract (P1-002/003, SEC-LOW-002/003): Z26 picked before H27, DuckDB campaign metadata loaded, tampered pointer rejected, truncated commit chain rejected."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from research.archive.publisher import _sha256_bytes, _sha256_file
+    from research.roll.rollover import RolloverDecision
+
+    cfg = _make_cfg(tmp_path)
+    cfg.warehouse_dir.mkdir(parents=True, exist_ok=True)
+    seed_v3_policy_definitions(cfg, now_utc=1800000000)
+
+    # 1. Build real Parquet generation with BOTH CON.F.US.MES.H27 and CON.F.US.MES.Z26
+    gen_id = "gen_20270105T000000Z_0001"
+    gen_dir = cfg.generations_dir / gen_id
+    t_start = _ts_utc(2027, 1, 5, 1, 0)
+    b_open, _ = bucket_bounds(t_start, "15m", root_symbol="MES")
+    z26_bars = [_bar(b_open + i * 900, 6000.0, 6002.0, 5999.0, 6001.0) for i in range(18)]
+    h27_bars = [_bar(b_open + (18 + i) * 900, 6010.0, 6012.0, 6009.0, 6011.0) for i in range(18)]
+    switch_ts = h27_bars[0].time
+    horizon = h27_bars[-1].time + 900
+
+    datasets_manifest = []
+    for cid, bars in (("CON.F.US.MES.H27", h27_bars), ("CON.F.US.MES.Z26", z26_bars)):
+        rel = Path("raw_contracts/topstepx/sim") / cid / "15m.native.parquet"
+        abs_p = gen_dir / rel
+        abs_p.parent.mkdir(parents=True, exist_ok=True)
+        table = pa.table(
+            {
+                "time": pa.array([b.time for b in bars], type=pa.int64()),
+                "open": pa.array([b.open for b in bars], type=pa.float64()),
+                "high": pa.array([b.high for b in bars], type=pa.float64()),
+                "low": pa.array([b.low for b in bars], type=pa.float64()),
+                "close": pa.array([b.close for b in bars], type=pa.float64()),
+                "volume": pa.array([b.volume for b in bars], type=pa.float64()),
+                "is_closed": pa.array([b.is_closed for b in bars], type=pa.bool_()),
+            }
+        )
+        pq.write_table(table, abs_p)
+        datasets_manifest.append(
+            {
+                "provider": "topstepx",
+                "live_mode": False,
+                "contract_id": cid,
+                "timeframe": "15m",
+                "source_kind": "native",
+                "root_symbol": "MES",
+                "rel_path": rel.as_posix(),
+                "file_sha256": _sha256_file(abs_p),
+            }
+        )
+
+    manifest_path = gen_dir / "manifest.json"
+    manifest_bytes = json.dumps(
+        {"generation_id": gen_id, "capture_horizon_utc": horizon, "datasets": datasets_manifest},
+        sort_keys=True,
+    ).encode("utf-8")
+    manifest_path.write_bytes(manifest_bytes)
+    manifest_sha = _sha256_bytes(manifest_bytes)
+    cfg.current_pointer_path.write_text(
+        json.dumps(
+            {
+                "generation_id": gen_id,
+                "manifest_sha256": manifest_sha,
+                "selection_mode": "AUTO_LATEST",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 2. Seed rollover Z26 -> H27 in DuckDB and persisted evaluation_campaigns metadata
+    roll_dec = _make_roll_decision(
+        root_symbol="MES",
+        roll_seq=1,
+        old_contract_id="CON.F.US.MES.Z26",
+        new_contract_id="CON.F.US.MES.H27",
+        roll_decision_utc=switch_ts,
+        overlap_bar_time_utc=switch_ts - 1,
+        roll_status="COMMITTED",
+        basis=10.0,
+    )
+    assert isinstance(roll_dec, RolloverDecision)
+    frozen_ts = _ts_utc(2027, 1, 2, 0, 0)
+    activated_ts = _ts_utc(2027, 1, 4, 0, 0)
+    adhoc_start = _ts_utc(2027, 1, 5, 2, 0)
+    adhoc_end = _ts_utc(2027, 1, 5, 4, 0)
+    pol_map = {p.policy_id: p for p in build_v3_policy_records(now_utc=frozen_ts)}
+    camp_fut = build_v3_fut_campaign(
+        data_manifest_sha256="c" * 64,
+        champion_policy_sha256=pol_map[POLICY_ID_CHAMPION_V3_FUT].policy_spec_sha256,
+        activated_at_utc=activated_ts,
+        now_utc=frozen_ts,
+        extra_excluded_windows=[("AD_HOC_PEEK", adhoc_start, adhoc_end)],
+    )
+    persist_wp5a_records(
+        cfg,
+        filename="campaigns_v3.json",
+        evaluation_campaigns=[camp_fut.to_catalog_dict()],
+    )
+    conn = open_catalog(cfg.duckdb_path, read_only=False)
+    try:
+        from research.archive.catalog import project_rollover_to_catalog
+
+        ensure_archive_schema(conn)
+        project_rollover_to_catalog(conn, roll_dec.__dict__)
+    finally:
+        conn.close()
+
+    # Check P1-002 directly: Z26 chosen over lexicographically smaller H27 (both with and without rollover ledger)
+    _, _, ds_loaded = _load_active_generation_datasets(cfg)
+    assert _initial_contract_for_root("MES", ds_loaded) == "CON.F.US.MES.Z26"
+    assert (
+        _initial_contract_for_root(
+            "MES", ds_loaded, roll_decisions=[roll_dec], as_of_utc=horizon
+        )
+        == "CON.F.US.MES.Z26"
+    )
+
+    # Check P1-003 directly: persisted evaluation_campaigns metadata loaded automatically
+    meta = _load_campaign_scope_metadata(cfg, CAMPAIGN_ID_BT7H_V3_FUT_2027Q1)
+    assert meta["frozen_at_utc"] == frozen_ts
+    assert meta["activated_at_utc"] == activated_ts
+    assert any(
+        isinstance(w, list) and len(w) == 3 and w[0] == "AD_HOC_PEEK"
+        for w in meta["excluded_windows"]
+    )
+
+    # End-to-end run_shadow_capture with MES-only spec: must NOT report DEGRADED_BROKEN_ROLL_CHAIN
+    mes_spec = CampaignCaptureSpec(
+        campaign_id=CAMPAIGN_ID_BT7H_V3_FUT_2027Q1,
+        asset_class="FUT",
+        root_symbols=("MES",),
+        champion_policy_id=POLICY_ID_CHAMPION_V3_FUT,
+        challenger_policy_id=POLICY_ID_CHAL_V3_FUT_GATE_STRICT,
+    )
+    report = run_shadow_capture(cfg, campaign_specs=(mes_spec,), capture_horizon_utc=horizon)
+    assert report.campaigns[CAMPAIGN_ID_BT7H_V3_FUT_2027Q1].degraded_roots == {}
+
+    # Check SEC-LOW-003: tampered CURRENT.json manifest_sha256 fails closed
+    cfg.current_pointer_path.write_text(
+        json.dumps(
+            {
+                "generation_id": gen_id,
+                "manifest_sha256": "f" * 64,
+                "selection_mode": "AUTO_LATEST",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ShadowCaptureError, match="CURRENT.json"):
+        _load_active_generation_datasets(cfg)
+
+    # Check SEC-LOW-002: truncated shadow commit chain missing revision_seq=1 is rejected
+    trunc_cid = "camp_trunc_test"
+    tdir = shadow_commits_dir(cfg, trunc_cid)
+    tdir.mkdir(parents=True, exist_ok=True)
+    rev2_env = build_shadow_commit_envelope(
+        campaign_id=trunc_cid,
+        revision_seq=2,
+        prev_commit_id="a" * 64,
+        generation_id=gen_id,
+        action_outcomes=[_make_sample_outcome(campaign_id=trunc_cid)],
+    )
+    (tdir / f"commit_000002_{gen_id}_{rev2_env['commit_id'][:12]}.json").write_text(
+        json.dumps(rev2_env), encoding="utf-8"
+    )
+    with pytest.raises(PublishError, match="Truncated shadow commit chain"):
+        _read_sim_records(cfg)
+    with pytest.raises(ShadowCommitIntegrityError, match="Truncated shadow commit chain"):
+        reconcile_shadow_commits(cfg, campaign_ids=(trunc_cid,))

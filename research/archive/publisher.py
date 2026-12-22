@@ -826,7 +826,12 @@ def _read_shadow_commit_outcomes(sim_dir: Path) -> list[dict[str, Any]]:
                         f"expected {prev_commit_id!r}, got {entry_prev_id!r}"
                     )
             else:
-                if rev == 1 and entry_prev_id is not None:
+                if rev != 1:
+                    raise PublishError(
+                        f"Truncated shadow commit chain for {campaign_id}: "
+                        f"expected genesis revision_seq=1, got {rev}"
+                    )
+                if entry_prev_id is not None:
                     raise PublishError(
                         f"Genesis shadow commit rev=1 for {campaign_id} must have prev_commit_id=None"
                     )

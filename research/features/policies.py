@@ -808,21 +808,22 @@ def seed_v3_policy_definitions(
     """Seed the 4 ``bt7h_v3`` policies while preserving existing ``bt7h_v2`` definitions."""
     ts = int(datetime.now(UTC).timestamp()) if now_utc is None else int(now_utc)
     v3_records = build_v3_policy_records(now_utc=ts)
-    merged_by_id: dict[str, dict[str, Any]] = {}
+    payload_rows: list[dict[str, Any]]
     seed_path = config.policies_dir / "policy_definitions.json"
-    if seed_path.is_file():
-        existing_data = json.loads(seed_path.read_text(encoding="utf-8"))
-        for row in existing_data.get("policies", []):
-            if isinstance(row, dict) and isinstance(row.get("policy_id"), str):
-                merged_by_id[row["policy_id"]] = row
-    else:
-        for v2_rec in build_default_policy_records(now_utc=ts):
-            merged_by_id[v2_rec.policy_id] = v2_rec.to_catalog_dict()
-    for rec in v3_records:
-        merged_by_id[rec.policy_id] = rec.to_catalog_dict()
-
-    payload_rows = [merged_by_id[k] for k in sorted(merged_by_id)]
     with WarehouseWriterLock(config.lock_path, timeout_sec=config.lock_timeout_sec):
+        merged_by_id: dict[str, dict[str, Any]] = {}
+        if seed_path.is_file():
+            existing_data = json.loads(seed_path.read_text(encoding="utf-8"))
+            for row in existing_data.get("policies", []):
+                if isinstance(row, dict) and isinstance(row.get("policy_id"), str):
+                    merged_by_id[row["policy_id"]] = row
+        else:
+            for v2_rec in build_default_policy_records(now_utc=ts):
+                merged_by_id[v2_rec.policy_id] = v2_rec.to_catalog_dict()
+        for rec in v3_records:
+            merged_by_id[rec.policy_id] = rec.to_catalog_dict()
+        payload_rows = [merged_by_id[k] for k in sorted(merged_by_id)]
+
         config.policies_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write_json(
             seed_path,

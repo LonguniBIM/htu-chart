@@ -46,6 +46,7 @@ from research.archive.lock import WarehouseLockBusyError, WarehouseWriterLock
 from research.archive.publisher import (
     _atomic_write_json,
     _compute_shadow_commit_sha256,
+    _is_valid_committed_pointer,
     _read_current_pointer,
 )
 from research.eval.campaign import (
@@ -82,7 +83,12 @@ from research.sim.profiles import (
 
 ensure_backend_engine_on_path()
 
-from app.engine.bt7h import BT7HZone, step_bt7h_state  # noqa: E402 - EXEMPT(path helper precedes engine import, expires=2027-12-31, approved=LongDang)
+from app.engine.bt7h import (  # noqa: E402 - EXEMPT(path helper precedes engine import, expires=2027-12-31, approved=LongDang)
+    BT7HZone,
+    eligible_bt7h_break_zones_for_ltf_bar,
+    eligible_bt7h_zones_for_ltf_bar,
+    step_bt7h_state,
+)
 from app.engine.bt7h_signals import (  # noqa: E402 - EXEMPT(path helper precedes engine import, expires=2027-12-31, approved=LongDang)
     bt7h_claim_group_for_case,
     bt7h_direction_for_case,
@@ -1048,8 +1054,7 @@ def generate_root_opportunities(
         bt_state = None
         ptr_405 = 0
         closed_405_prefix: list[OHLCVBar] = []
-        active_zones_by_id: dict[str, BT7HZone] = {}
-        invalidated_zones: dict[str, tuple[BT7HZone, int]] = {}
+        all_zones_by_id: dict[str, BT7HZone] = {}
         claimed_zone_ids: set[str] = set()
 
         for bar_idx in range(len(bars_135m)):
@@ -1077,16 +1082,18 @@ def generate_root_opportunities(
                     calculation_version=SHADOW_CALCULATION_VERSION,
                 )
                 for z in closed_now:
-                    active_zones_by_id.pop(z.zone_id, None)
-                    invalidated_zones[z.zone_id] = (z, b405_close)
+                    all_zones_by_id[z.zone_id] = z
                 if bt_state is not None:
                     for z in (*bt_state.active_highs, *bt_state.active_lows):
-                        active_zones_by_id[z.zone_id] = z
+                        all_zones_by_id[z.zone_id] = z
                 ptr_405 += 1
 
             if bar_idx < 4:
                 continue
             prev_135 = bars_135m[bar_idx - 1]
+            _, prev_135_close_utc = bucket_bounds(prev_135.time, "135m", root_symbol=root)
+            if prev_135_close_utc > curr_135.time:
+                continue
             atr5 = _compute_sma_atr5(bars_135m[: bar_idx + 1])
             if atr5 is None or not math.isfinite(atr5) or atr5 < 0.0:
                 continue
@@ -1134,11 +1141,24 @@ def generate_root_opportunities(
                     )
                 return gate
 
+            all_zones = list(all_zones_by_id.values())
+            eligible_highs, eligible_lows = eligible_bt7h_zones_for_ltf_bar(
+                all_zones,
+                bar_open_utc=curr_135.time,
+                bar_close_utc=trigger_close_utc,
+            )
+            break_highs, break_lows = eligible_bt7h_break_zones_for_ltf_bar(
+                all_zones,
+                prev_bar_close_utc=prev_135_close_utc,
+                bar_open_utc=curr_135.time,
+                bar_close_utc=trigger_close_utc,
+            )
+
             # 1. Active zones: Cases 1-4 (FX excludes C4 BEFORE claim consumption)
-            for z_id in sorted(active_zones_by_id):
+            for zone in (*eligible_highs, *eligible_lows):
+                z_id = zone.zone_id
                 if z_id in claimed_zone_ids:
                     continue
-                zone = active_zones_by_id[z_id]
                 case_type = classify_bt7h_135m_case(
                     zone,
                     prev_135,
@@ -1179,14 +1199,11 @@ def generate_root_opportunities(
                     )
                 )
 
-            # 2. Invalidated zones: Cases 5 & 6A/6B (Smart-6, no POST_BREAK_FAKEOUT)
-            for z_id in sorted(invalidated_zones):
+            # 2. Invalidated zones: Cases 5 & 6A/6B (Smart-6, no POST_BREAK_FAKEOUT; expires after prev_135_close_utc)
+            for zone, timing in (*break_highs, *break_lows):
+                z_id = zone.zone_id
                 if z_id in claimed_zone_ids:
                     continue
-                zone, inv_close_utc = invalidated_zones[z_id]
-                timing: Literal["CLOSE_BREAK", "POST_BREAK"] = (
-                    "CLOSE_BREAK" if inv_close_utc == trigger_close_utc else "POST_BREAK"
-                )
                 case_type = classify_bt7h_135m_break_case(
                     zone,
                     prev_135,
@@ -1331,7 +1348,12 @@ def _read_campaign_commit_chain(config: ArchiveConfig, campaign_id: str) -> list
                 raise ShadowCommitIntegrityError(
                     f"Broken prev_commit_id linkage for {campaign_id} rev={rev}"
                 )
-        elif rev == 1 and c.get("prev_commit_id") is not None:
+        elif rev != 1:
+            raise ShadowCommitIntegrityError(
+                f"Truncated shadow commit chain for {campaign_id}: "
+                f"expected genesis revision_seq=1, got {rev}"
+            )
+        elif c.get("prev_commit_id") is not None:
             raise ShadowCommitIntegrityError(
                 f"Genesis commit rev=1 for {campaign_id} must have prev_commit_id=None"
             )
@@ -1548,6 +1570,51 @@ def _load_rollover_decisions(config: ArchiveConfig) -> list[RolloverDecision]:
     return [RolloverDecision(**r) for r in rows]
 
 
+def _load_campaign_scope_metadata(
+    config: ArchiveConfig,
+    campaign_id: str,
+) -> dict[str, Any]:
+    """Load persisted campaign governance timestamps & excluded windows from DuckDB."""
+    if not config.duckdb_path.is_file():
+        return {}
+    conn = open_catalog(
+        config.duckdb_path,
+        read_only=True,
+        memory_limit=config.duckdb_memory_limit,
+        threads=config.duckdb_threads,
+    )
+    try:
+        ensure_row = conn.execute(
+            """
+            SELECT frozen_at_utc, activated_at_utc, campaign_end_utc, excluded_windows_json
+            FROM evaluation_campaigns
+            WHERE campaign_id = ?
+            """,
+            [campaign_id],
+        ).fetchone()
+    except Exception:
+        return {}
+    finally:
+        conn.close()
+    if ensure_row is None:
+        return {}
+    excluded_windows: tuple[Any, ...] = ()
+    raw_excl = ensure_row[3]
+    if isinstance(raw_excl, str) and raw_excl.strip():
+        try:
+            parsed = json.loads(raw_excl)
+            if isinstance(parsed, list):
+                excluded_windows = tuple(parsed)
+        except json.JSONDecodeError:
+            excluded_windows = ()
+    return {
+        "frozen_at_utc": int(ensure_row[0]) if ensure_row[0] is not None else None,
+        "activated_at_utc": int(ensure_row[1]) if ensure_row[1] is not None else None,
+        "campaign_end_utc": int(ensure_row[2]) if ensure_row[2] is not None else None,
+        "excluded_windows": excluded_windows,
+    }
+
+
 def _load_active_generation_datasets(
     config: ArchiveConfig,
     *,
@@ -1557,8 +1624,8 @@ def _load_active_generation_datasets(
 ) -> tuple[str, int, dict[str, dict[str, tuple[OHLCVBar, ...]]]]:
     """Read strictly pinned active archive generation datasets from ``CURRENT.json``."""
     pointer = _read_current_pointer(config)
-    if pointer is None:
-        raise ShadowCaptureError("No valid CURRENT.json pointer found in warehouse")
+    if pointer is None or not _is_valid_committed_pointer(config, pointer):
+        raise ShadowCaptureError("No valid committed CURRENT.json pointer found in warehouse")
     gen_id = str(pointer["generation_id"])
     gen_dir = config.generations_dir / gen_id
     manifest_path = gen_dir / "manifest.json"
@@ -1589,9 +1656,45 @@ def _load_active_generation_datasets(
 def _initial_contract_for_root(
     root_symbol: str,
     datasets_by_contract: Mapping[str, Mapping[str, Sequence[OHLCVBar]]],
+    *,
+    roll_decisions: Sequence[RolloverDecision] = (),
+    as_of_utc: int | None = None,
+    provider: str = "topstepx",
+    live_mode: bool = False,
+    source_kind: str = "native",
+    timeframe: str = "15m",
 ) -> str | None:
-    matching: list[str] = []
-    for cid in sorted(datasets_by_contract):
+    """Resolve initial raw contract from earliest rollover ledger entry, else earliest bar time."""
+    if roll_decisions:
+        norm_root = get_instrument_spec(root_symbol).root_symbol
+        if as_of_utc is not None:
+            applied = query_rollover_ledger_as_of(
+                roll_decisions,
+                root_symbol=norm_root,
+                timeframe=timeframe,
+                as_of_utc=as_of_utc,
+                provider=provider,
+                live_mode=live_mode,
+                source_kind=source_kind,
+            )
+        else:
+            norm_provider = provider.strip().lower()
+            matching_decs = [
+                dec
+                for dec in roll_decisions
+                if dec.provider == norm_provider
+                and bool(dec.live_mode) == bool(live_mode)
+                and dec.root_symbol == norm_root
+                and dec.timeframe == timeframe
+                and dec.source_kind == source_kind
+            ]
+            matching_decs.sort(key=lambda d: (d.roll_seq, -d.revision_seq))
+            applied = tuple(matching_decs)
+        if applied:
+            return applied[0].old_contract_id.strip().upper()
+
+    matching: list[tuple[float, str]] = []
+    for cid, tf_map in datasets_by_contract.items():
         try:
             spec = get_instrument_spec(root_symbol)
             if (
@@ -1600,10 +1703,15 @@ def _initial_contract_for_root(
                 or (spec.root_symbol == "6B" and ".BP6." in cid)
                 or (spec.root_symbol == "6A" and ".DA6." in cid)
             ):
-                matching.append(cid)
+                bars_15m = tf_map.get("15m") or tf_map.get("1m") or ()
+                min_ts = float(min(b.time for b in bars_15m)) if bars_15m else float("inf")
+                matching.append((min_ts, cid))
         except ValueError:
             continue
-    return matching[0] if matching else None
+    if not matching:
+        return None
+    matching.sort(key=lambda item: (item[0], item[1]))
+    return matching[0][1]
 
 
 def run_shadow_capture(
@@ -1614,8 +1722,10 @@ def run_shadow_capture(
     backfill_inspected: bool = False,
     window_start_utc: int | None = None,
     window_end_utc: int | None = None,
-    frozen_at_utc: int = 0,
-    activated_at_utc: int = 0,
+    frozen_at_utc: int | None = None,
+    activated_at_utc: int | None = None,
+    campaign_end_utc: int | None = None,
+    excluded_windows: Sequence[Any] | None = None,
     provider: str = "topstepx",
     live_mode: bool = False,
     source_kind: str = "native",
@@ -1665,10 +1775,41 @@ def run_shadow_capture(
         any_degraded = False
 
         for spec in campaign_specs:
+            camp_meta = _load_campaign_scope_metadata(config, spec.campaign_id)
+            eff_frozen_at = (
+                int(frozen_at_utc)
+                if frozen_at_utc is not None
+                else int(camp_meta.get("frozen_at_utc") or 0)
+            )
+            eff_activated_at = (
+                int(activated_at_utc)
+                if activated_at_utc is not None
+                else int(camp_meta.get("activated_at_utc") or 0)
+            )
+            eff_campaign_end = (
+                campaign_end_utc
+                if campaign_end_utc is not None
+                else camp_meta.get("campaign_end_utc")
+            )
+            eff_excluded_windows = (
+                tuple(excluded_windows)
+                if excluded_windows is not None
+                else tuple(camp_meta.get("excluded_windows") or ())
+            )
+
             degraded_roots: dict[str, str] = {}
             all_opps: list[OfferedOpportunity] = []
             for root in spec.root_symbols:
-                init_cid = _initial_contract_for_root(root, datasets_by_contract)
+                init_cid = _initial_contract_for_root(
+                    root,
+                    datasets_by_contract,
+                    roll_decisions=roll_decisions,
+                    as_of_utc=eff_horizon,
+                    provider=provider,
+                    live_mode=live_mode,
+                    source_kind=source_kind,
+                    timeframe="15m",
+                )
                 if init_cid is None or init_cid not in bars_15m_map:
                     degraded_roots[root] = DEGRADED_MISSING_INPUT
                     continue
@@ -1694,8 +1835,10 @@ def run_shadow_capture(
                     provider=provider,
                     live_mode=live_mode,
                     capture_horizon_utc=eff_horizon,
-                    frozen_at_utc=frozen_at_utc,
-                    activated_at_utc=activated_at_utc,
+                    frozen_at_utc=eff_frozen_at,
+                    activated_at_utc=eff_activated_at,
+                    campaign_end_utc=eff_campaign_end,
+                    excluded_windows=eff_excluded_windows,
                     backfill_inspected=backfill_inspected,
                     window_start_utc=window_start_utc,
                     window_end_utc=window_end_utc,
