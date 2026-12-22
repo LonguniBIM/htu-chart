@@ -552,4 +552,187 @@ describe("ResearchPanel & TopToolbar Research toggle", () => {
     });
     expect(screen.getByTestId("milestone-sent-badge-S01_READY").textContent).toContain("Invalid");
   });
+
+  it("switches FUT v3 / FX v3 / Legacy v2 scopes across Sections 2, 3, and 4 and renders shadow_capture telemetry", async () => {
+    /**
+     * Contract: When campaigns_by_asset is present, ResearchPanel defaults to FUT v3, switches
+     * Sections 2, 3, AND 4 strictly to the selected cohort, renders degraded-root and separate
+     * last_successful_capture_utc vs last_attempt_utc fields in Section 1, and shows an explicit
+     * missing-cohort badge when a requested cohort is null.
+     * Defect caught: Section 4 staying stuck on top-level evaluations across tab switches or
+     * crashing on missing FX cohort.
+     */
+    const base = makeResearchPayload();
+    const futScope = {
+      campaign: {
+        ...base.campaign,
+        campaign_id: "camp_bt7h_v3_fut_2027q1",
+        champion_policy_id: "CHAMPION_V3_FUT",
+        n_groups: 18,
+        rolls_completed: 0,
+      },
+      policies: [
+        {
+          ...base.policies[0]!,
+          policy_id: "CHAMPION_V3_FUT",
+          state: "ACTIVE",
+        },
+      ],
+      evaluations: {
+        ...base.evaluations,
+        rolling_20_25: {
+          ...base.evaluations.rolling_20_25,
+          status: "OK",
+          sample_size: 18,
+          net_pnl_dollars: 500,
+        },
+        wp5b_cusum: {
+          ...base.evaluations.wp5b_cusum,
+          status: "DATA_GATED",
+          observed_count: 18,
+          auto_mutate_strategy: false as const,
+        },
+      },
+    };
+    const fxScope = {
+      campaign: {
+        ...base.campaign,
+        campaign_id: "camp_bt7h_v3_fx_2027q1",
+        champion_policy_id: "CHAMPION_V3_FX",
+        n_groups: 62,
+        rolls_completed: 1,
+      },
+      policies: [
+        {
+          ...base.policies[0]!,
+          policy_id: "CHAMPION_V3_FX",
+          state: "ACTIVE",
+        },
+      ],
+      evaluations: {
+        ...base.evaluations,
+        rolling_20_25: {
+          ...base.evaluations.rolling_20_25,
+          status: "DESCRIPTIVE_WARNING",
+          sample_size: 25,
+          net_pnl_dollars: -320,
+        },
+        wp5b_cusum: {
+          ...base.evaluations.wp5b_cusum,
+          status: "DRIFT_ALERT",
+          observed_count: 62,
+          max_c_neg: 3.8,
+          auto_mutate_strategy: false as const,
+        },
+      },
+    };
+
+    const payload = makeResearchPayload({
+      heartbeat: {
+        ...base.heartbeat,
+        shadow_capture: {
+          enabled: true,
+          status: "PARTIAL_DEGRADED",
+          lifecycle_mode: "FRESH_ACTIVE",
+          post_restore_dispatch_armed: true,
+          active_generation_id: "gen_20270315T140000Z_0010",
+          last_attempt_utc: 1805119200,
+          last_attempt_status: "FAILED",
+          last_successful_capture_utc: 1805032800,
+          fut_rows_written: 14,
+          fx_rows_written: 6,
+          inspected_rows_total: 10,
+          clean_oos_rows_total: 80,
+          per_campaign_verified: { camp_bt7h_v3_fut_2027q1: true },
+          per_root_degraded_count: 1,
+        },
+      },
+      campaigns_by_asset: {
+        fut: futScope,
+        fx: fxScope,
+        legacy_v2: null,
+      },
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => payload,
+      }),
+    );
+
+    render(<ResearchPanel isOpen={true} onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("shadow-capture-card")).toBeDefined();
+    });
+
+    // Section 1 displays shadow_capture telemetry with separate last success vs last attempt
+    expect(screen.getByTestId("shadow-capture-status-badge").textContent).toBe("PARTIAL_DEGRADED");
+    expect(screen.getByTestId("shadow-capture-lifecycle-badge").textContent).toBe("FRESH_ACTIVE");
+    expect(screen.getByTestId("shadow-capture-armed-badge").textContent).toBe("armed: true");
+    expect(screen.getByTestId("shadow-capture-degraded-badge").textContent).toContain("1 degraded");
+    expect(screen.getByTestId("shadow-capture-last-success").textContent).toBe(
+      "2027-03-14T14:00:00Z",
+    );
+    expect(screen.getByTestId("shadow-capture-last-attempt").textContent).toContain("FAILED");
+    expect(screen.getByTestId("shadow-capture-last-attempt").textContent).toContain(
+      "2027-03-15T14:00:00Z",
+    );
+
+    // Defaults to FUT v3
+    expect(screen.getByTestId("research-section-campaign").textContent).toContain(
+      "camp_bt7h_v3_fut_2027q1",
+    );
+    expect(screen.getByTestId("policy-card-CHAMPION_V3_FUT")).toBeDefined();
+    expect(screen.getByTestId("cusum-status-badge").textContent).toBe("DATA_GATED");
+    expect(screen.getByTestId("rolling-status-badge").textContent).toBe("OK");
+
+    // Switch to FX v3 -> Sections 2, 3, AND 4 update
+    fireEvent.click(screen.getByTestId("research-scope-tab-fx"));
+    expect(screen.getByTestId("research-section-campaign").textContent).toContain(
+      "camp_bt7h_v3_fx_2027q1",
+    );
+    expect(screen.getByTestId("policy-card-CHAMPION_V3_FX")).toBeDefined();
+    expect(screen.getByTestId("cusum-status-badge").textContent).toBe("DRIFT_ALERT");
+    expect(screen.getByTestId("rolling-status-badge").textContent).toBe("DESCRIPTIVE_WARNING");
+
+    // Switch to missing Legacy v2 cohort -> explicit badge, no crash, auto_mutate_strategy false
+    fireEvent.click(screen.getByTestId("research-scope-tab-legacy_v2"));
+    expect(screen.getByTestId("research-missing-cohort-badge")).toBeDefined();
+    expect(screen.getByTestId("auto-mutate-badge").textContent).toBe("auto_mutate_strategy: false");
+  });
+
+  it("falls back cleanly to top-level payload when campaigns_by_asset is absent", async () => {
+    /**
+     * Contract: Older backend responses lacking campaigns_by_asset still render top-level
+     * campaign, policies, and evaluations cleanly with zero uncaught errors.
+     * Defect caught: Crash or blank drawer when backend predates R2 API shape.
+     */
+    const legacyPayload = makeResearchPayload();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => legacyPayload,
+      }),
+    );
+
+    render(<ResearchPanel isOpen={true} onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("research-warehouse-status").textContent).toBe("OK");
+    });
+
+    expect(screen.getByTestId("research-section-campaign").textContent).toContain(
+      "camp_bt7h_oos_2027q1",
+    );
+    expect(screen.getByTestId("policy-card-CHAMPION_PURE_135M")).toBeDefined();
+    expect(screen.getByTestId("cusum-status-badge").textContent).toBe("DATA_GATED");
+    expect(screen.queryByTestId("research-missing-cohort-badge")).toBeNull();
+    expect(screen.queryByTestId("shadow-capture-card")).toBeNull();
+  });
 });

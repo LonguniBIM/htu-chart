@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, fetchResearchStatus } from "../api/client";
 import type {
+  ResearchAssetScopeKey,
+  ResearchCampaignScope,
   ResearchMilestoneSentRecord,
   ResearchPolicyEntry,
   ResearchStatusResponse,
@@ -126,10 +128,48 @@ function milestoneAlertTone(rec: ResearchMilestoneSentRecord): BadgeTone {
   return "yellow";
 }
 
+function shadowCaptureTone(status: string | null): BadgeTone {
+  if (status === "COMPLETED") {
+    return "green";
+  }
+  if (
+    status === "PARTIAL_DEGRADED" ||
+    status === "SKIPPED_DISABLED" ||
+    status === "SKIPPED"
+  ) {
+    return "amber";
+  }
+  if (
+    status === "FAILED" ||
+    status === "STOPPED_RESOURCE_GUARD" ||
+    status === "BUSY_LOCK_CONTENTION"
+  ) {
+    return "red";
+  }
+  return "neutral";
+}
+
+function lifecycleModeTone(mode: string | null): BadgeTone {
+  if (mode === "FRESH_ACTIVE") {
+    return "green";
+  }
+  if (mode === "RESTORED_DISARMED") {
+    return "amber";
+  }
+  return "neutral";
+}
+
+const SCOPE_TABS: ReadonlyArray<{ key: ResearchAssetScopeKey; label: string }> = [
+  { key: "fut", label: "FUT v3 (4)" },
+  { key: "fx", label: "FX v3 (3)" },
+  { key: "legacy_v2", label: "Legacy v2" },
+];
+
 export function ResearchPanel({ isOpen, onClose, onAuthError }: ResearchPanelProps) {
   const [data, setData] = useState<ResearchStatusResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [selectedScope, setSelectedScope] = useState<ResearchAssetScopeKey | null>(null);
   const activeControllerRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef<number>(0);
 
@@ -195,9 +235,32 @@ export function ResearchPanel({ isOpen, onClose, onAuthError }: ResearchPanelPro
   }
 
   const heartbeat = data?.heartbeat;
-  const campaign = data?.campaign;
-  const policies = data?.policies ?? [];
-  const evaluations = data?.evaluations;
+  const campaignsByAsset = data?.campaigns_by_asset;
+  const hasAssetScopes = campaignsByAsset !== undefined;
+
+  const defaultScope: ResearchAssetScopeKey = campaignsByAsset?.fut
+    ? "fut"
+    : campaignsByAsset?.fx
+      ? "fx"
+      : "legacy_v2";
+  const effectiveScope: ResearchAssetScopeKey = selectedScope ?? defaultScope;
+
+  const resolvedScope: ResearchCampaignScope | null =
+    data === null
+      ? null
+      : hasAssetScopes
+        ? (campaignsByAsset[effectiveScope] ?? null)
+        : {
+            campaign: data.campaign,
+            policies: data.policies,
+            evaluations: data.evaluations,
+          };
+
+  const campaign = resolvedScope?.campaign;
+  const policies = resolvedScope?.policies ?? [];
+  const evaluations = resolvedScope?.evaluations;
+  const missingSelectedCohort = data !== null && hasAssetScopes && resolvedScope === null;
+  const shadowCapture = heartbeat?.shadow_capture;
 
   const milestones: Array<{
     key: "S01_READY" | "WP5B_READY" | "WP5C_READY";
@@ -265,7 +328,7 @@ export function ResearchPanel({ isOpen, onClose, onAuthError }: ResearchPanelPro
         <p className="research-empty">Loading read-only research warehouse snapshot...</p>
       )}
 
-      {data !== null && heartbeat !== undefined && campaign !== undefined && evaluations !== undefined && (
+      {data !== null && heartbeat !== undefined && (
         <>
           {/* Section 1: Archive Heartbeat & 3-Tier Backup */}
           <section className="research-section" data-testid="research-section-heartbeat">
@@ -369,7 +432,106 @@ export function ResearchPanel({ isOpen, onClose, onAuthError }: ResearchPanelPro
                 </small>
               </div>
             </div>
+
+            {shadowCapture !== undefined && (
+              <div className="research-tier-card" data-testid="shadow-capture-card">
+                <div className="research-tier-card__row">
+                  <span>Last Shadow Capture</span>
+                  <div className="research-chip-row">
+                    <span
+                      data-testid="shadow-capture-status-badge"
+                      className={`research-badge research-badge--${shadowCaptureTone(
+                        shadowCapture.status,
+                      )}`}
+                    >
+                      {shadowCapture.status ?? "UNAVAILABLE"}
+                    </span>
+                    <span
+                      data-testid="shadow-capture-lifecycle-badge"
+                      className={`research-badge research-badge--${lifecycleModeTone(
+                        shadowCapture.lifecycle_mode,
+                      )}`}
+                    >
+                      {shadowCapture.lifecycle_mode ?? "UNKNOWN"}
+                    </span>
+                    <span
+                      data-testid="shadow-capture-armed-badge"
+                      className={`research-badge research-badge--${
+                        shadowCapture.post_restore_dispatch_armed ? "green" : "amber"
+                      }`}
+                    >
+                      armed: {shadowCapture.post_restore_dispatch_armed ? "true" : "false"}
+                    </span>
+                    {shadowCapture.per_root_degraded_count > 0 && (
+                      <span
+                        data-testid="shadow-capture-degraded-badge"
+                        className="research-badge research-badge--red"
+                      >
+                        {shadowCapture.per_root_degraded_count} degraded
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="research-kv-grid">
+                  <div className="research-kv">
+                    <span>Last Successful Capture</span>
+                    <strong data-testid="shadow-capture-last-success">
+                      {formatUtcTimestamp(shadowCapture.last_successful_capture_utc)}
+                    </strong>
+                  </div>
+                  <div className="research-kv">
+                    <span>Last Attempt</span>
+                    <strong data-testid="shadow-capture-last-attempt">
+                      {shadowCapture.last_attempt_status ?? "—"} ·{" "}
+                      {formatUtcTimestamp(shadowCapture.last_attempt_utc)}
+                    </strong>
+                  </div>
+                </div>
+                <small>
+                  FUT rows: {shadowCapture.fut_rows_written} · FX rows:{" "}
+                  {shadowCapture.fx_rows_written} · Clean OOS: {shadowCapture.clean_oos_rows_total}{" "}
+                  · Inspected: {shadowCapture.inspected_rows_total}
+                </small>
+              </div>
+            )}
           </section>
+
+          {/* Asset Scope Switcher (v3 multi-campaign) */}
+          <div
+            className="research-chip-row"
+            role="tablist"
+            aria-label="Research asset scope"
+            data-testid="research-scope-switcher"
+          >
+            {SCOPE_TABS.map((tab) => {
+              const isSelected = effectiveScope === tab.key;
+              const isPresent = !hasAssetScopes || campaignsByAsset[tab.key] !== null;
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  data-testid={`research-scope-tab-${tab.key}`}
+                  className={`terminal-button ${isSelected ? "terminal-button--active" : ""}`}
+                  onClick={() => setSelectedScope(tab.key)}
+                >
+                  {tab.label}
+                  {!isPresent ? " (missing)" : ""}
+                </button>
+              );
+            })}
+          </div>
+
+          {missingSelectedCohort && (
+            <div
+              className="research-warn-banner"
+              data-testid="research-missing-cohort-badge"
+            >
+              Selected cohort ({effectiveScope.toUpperCase()}) is not frozen or present in the
+              warehouse.
+            </div>
+          )}
 
           {/* Section 2: Frozen Campaign & Clean OOS Progress */}
           <section className="research-section" data-testid="research-section-campaign">
@@ -377,96 +539,107 @@ export function ResearchPanel({ isOpen, onClose, onAuthError }: ResearchPanelPro
               <span className="research-section__title">2. Frozen Campaign &amp; Clean OOS</span>
               <span
                 className={`research-badge research-badge--${
-                  campaign.status === "FROZEN" ? "green" : "neutral"
+                  campaign?.status === "FROZEN"
+                    ? "green"
+                    : missingSelectedCohort
+                      ? "amber"
+                      : "neutral"
                 }`}
               >
-                {campaign.status ?? "NONE"}
+                {campaign?.status ?? (missingSelectedCohort ? "MISSING_COHORT" : "NONE")}
               </span>
             </div>
 
-            <div className="research-kv-grid">
-              <div className="research-kv">
-                <span>Campaign ID</span>
-                <strong>{campaign.campaign_id ?? "—"}</strong>
-              </div>
-              <div className="research-kv">
-                <span>Champion Policy</span>
-                <strong>{campaign.champion_policy_id ?? "—"}</strong>
-              </div>
-              <div className="research-kv">
-                <span>Excluded Windows</span>
-                <strong>
-                  {campaign.excluded_windows.join(", ")} ({campaign.excluded_oct_dec_2026_count} rows)
-                </strong>
-              </div>
-              <div className="research-kv">
-                <span>Clean OOS Balance</span>
-                <strong>
-                  {campaign.n_groups} groups · {campaign.active_weeks}w · {campaign.globex_days}d ·{" "}
-                  {campaign.wins}W/{campaign.losses}L · {campaign.rolls_completed} rolls
-                </strong>
-              </div>
-            </div>
-
-            <div className="research-progress-list">
-              {milestones.map((item) => {
-                const ready = campaign.milestones_ready[item.key];
-                const pct = Math.min(100, Math.round((campaign.n_groups / item.target) * 100));
-                return (
-                  <div
-                    key={item.key}
-                    className={`research-progress ${ready ? "research-progress--ready" : ""}`}
-                    data-testid={`milestone-progress-${item.key}`}
-                  >
-                    <div className="research-progress__top">
-                      <span>
-                        <strong>{item.key}</strong> · {item.label}
-                      </span>
-                      <span
-                        className={`research-badge research-badge--${ready ? "green" : "amber"}`}
-                      >
-                        {campaign.n_groups} / {item.target} {ready ? "READY" : "COLLECTING"}
-                      </span>
-                    </div>
-                    <div
-                      className="research-progress__track"
-                      role="progressbar"
-                      aria-label={`${item.key} progress`}
-                      aria-valuemin={0}
-                      aria-valuemax={item.target}
-                      aria-valuenow={Math.min(campaign.n_groups, item.target)}
-                    >
-                      <div
-                        className={`research-progress__fill ${
-                          ready ? "research-progress__fill--ready" : ""
-                        }`}
-                        style={{ width: `${pct}%` }}
-                      />
-                    </div>
-                    <small className="research-progress__hint">{item.requirementHint}</small>
+            {campaign !== undefined ? (
+              <>
+                <div className="research-kv-grid">
+                  <div className="research-kv">
+                    <span>Campaign ID</span>
+                    <strong>{campaign.campaign_id ?? "—"}</strong>
                   </div>
-                );
-              })}
-            </div>
-
-            <div className="research-alerts-sent" data-testid="milestone-alerts-sent">
-              <span className="research-subtle-label">Milestone Alerts Sent:</span>
-              {sentAlerts.length === 0 ? (
-                <span className="research-muted">None dispatched yet</span>
-              ) : (
-                <div className="research-chip-row">
-                  {sentAlerts.map(([key, rec]) => (
-                    <span
-                      key={key}
-                      data-testid={`milestone-sent-badge-${key}`}
-                      className={`research-badge research-badge--${milestoneAlertTone(rec)}`}
-                    >
-                      {key} @ {formatUtcTimestamp(rec.sent_at_utc)}
-                    </span>
-                  ))}
+                  <div className="research-kv">
+                    <span>Champion Policy</span>
+                    <strong>{campaign.champion_policy_id ?? "—"}</strong>
+                  </div>
+                  <div className="research-kv">
+                    <span>Excluded Windows</span>
+                    <strong>
+                      {campaign.excluded_windows.join(", ")} ({campaign.excluded_oct_dec_2026_count}{" "}
+                      rows)
+                    </strong>
+                  </div>
+                  <div className="research-kv">
+                    <span>Clean OOS Balance</span>
+                    <strong>
+                      {campaign.n_groups} groups · {campaign.active_weeks}w · {campaign.globex_days}
+                      d · {campaign.wins}W/{campaign.losses}L · {campaign.rolls_completed} rolls
+                    </strong>
+                  </div>
                 </div>
-              )}
-            </div>
+
+                <div className="research-progress-list">
+                  {milestones.map((item) => {
+                    const ready = campaign.milestones_ready[item.key];
+                    const pct = Math.min(100, Math.round((campaign.n_groups / item.target) * 100));
+                    return (
+                      <div
+                        key={item.key}
+                        className={`research-progress ${ready ? "research-progress--ready" : ""}`}
+                        data-testid={`milestone-progress-${item.key}`}
+                      >
+                        <div className="research-progress__top">
+                          <span>
+                            <strong>{item.key}</strong> · {item.label}
+                          </span>
+                          <span
+                            className={`research-badge research-badge--${ready ? "green" : "amber"}`}
+                          >
+                            {campaign.n_groups} / {item.target} {ready ? "READY" : "COLLECTING"}
+                          </span>
+                        </div>
+                        <div
+                          className="research-progress__track"
+                          role="progressbar"
+                          aria-label={`${item.key} progress`}
+                          aria-valuemin={0}
+                          aria-valuemax={item.target}
+                          aria-valuenow={Math.min(campaign.n_groups, item.target)}
+                        >
+                          <div
+                            className={`research-progress__fill ${
+                              ready ? "research-progress__fill--ready" : ""
+                            }`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                        <small className="research-progress__hint">{item.requirementHint}</small>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="research-alerts-sent" data-testid="milestone-alerts-sent">
+                  <span className="research-subtle-label">Milestone Alerts Sent:</span>
+                  {sentAlerts.length === 0 ? (
+                    <span className="research-muted">None dispatched yet</span>
+                  ) : (
+                    <div className="research-chip-row">
+                      {sentAlerts.map(([key, rec]) => (
+                        <span
+                          key={key}
+                          data-testid={`milestone-sent-badge-${key}`}
+                          className={`research-badge research-badge--${milestoneAlertTone(rec)}`}
+                        >
+                          {key} @ {formatUtcTimestamp(rec.sent_at_utc)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : (
+              <p className="research-empty">No campaign data for the selected scope.</p>
+            )}
           </section>
 
           {/* Section 3: Policy Registry & Promotion States */}
@@ -535,84 +708,88 @@ export function ResearchPanel({ isOpen, onClose, onAuthError }: ResearchPanelPro
               </span>
             </div>
 
-            <div className="research-eval-grid">
-              <div className="research-eval-card" data-testid="eval-v09-card">
-                <div className="research-tier-card__row">
-                  <strong>V09 Historical Replay</strong>
-                  <span
-                    className={`research-badge research-badge--${
-                      evaluations.v09_replay?.outcome_status === "REPRODUCED"
-                        ? "green"
-                        : evaluations.v09_replay
-                          ? "amber"
-                          : "neutral"
-                    }`}
-                  >
-                    {evaluations.v09_replay?.outcome_status ?? "NONE"}
-                  </span>
+            {evaluations !== undefined ? (
+              <div className="research-eval-grid">
+                <div className="research-eval-card" data-testid="eval-v09-card">
+                  <div className="research-tier-card__row">
+                    <strong>V09 Historical Replay</strong>
+                    <span
+                      className={`research-badge research-badge--${
+                        evaluations.v09_replay?.outcome_status === "REPRODUCED"
+                          ? "green"
+                          : evaluations.v09_replay
+                            ? "amber"
+                            : "neutral"
+                      }`}
+                    >
+                      {evaluations.v09_replay?.outcome_status ?? "NONE"}
+                    </span>
+                  </div>
+                  {evaluations.v09_replay !== null ? (
+                    <small>
+                      legacy: {evaluations.v09_replay.legacy_filled ?? "—"} (
+                      {formatSignedUsd(evaluations.v09_replay.legacy_net_pnl)}) vs active:{" "}
+                      {evaluations.v09_replay.active_filled ?? "—"} (
+                      {formatSignedUsd(evaluations.v09_replay.active_net_pnl)}) · cutoff div:{" "}
+                      {evaluations.v09_replay.cutoff_divergence_count ?? 0}
+                    </small>
+                  ) : (
+                    <small>No V09 replay run recorded.</small>
+                  )}
                 </div>
-                {evaluations.v09_replay !== null ? (
+
+                <div className="research-eval-card" data-testid="eval-rolling-card">
+                  <div className="research-tier-card__row">
+                    <strong>Rolling 20 / 25 Monitor</strong>
+                    <span
+                      data-testid="rolling-status-badge"
+                      className={`research-badge research-badge--${rollingTone(
+                        evaluations.rolling_20_25.status,
+                      )}`}
+                    >
+                      {evaluations.rolling_20_25.status}
+                    </span>
+                  </div>
                   <small>
-                    legacy: {evaluations.v09_replay.legacy_filled ?? "—"} (
-                    {formatSignedUsd(evaluations.v09_replay.legacy_net_pnl)}) vs active:{" "}
-                    {evaluations.v09_replay.active_filled ?? "—"} (
-                    {formatSignedUsd(evaluations.v09_replay.active_net_pnl)}) · cutoff div:{" "}
-                    {evaluations.v09_replay.cutoff_divergence_count ?? 0}
+                    sample: {evaluations.rolling_20_25.sample_size} /{" "}
+                    {evaluations.rolling_20_25.window_size} · WR:{" "}
+                    {evaluations.rolling_20_25.win_rate_pct !== null
+                      ? `${evaluations.rolling_20_25.win_rate_pct.toFixed(1)}%`
+                      : "—"}{" "}
+                    · PnL: {formatSignedUsd(evaluations.rolling_20_25.net_pnl_dollars)}
+                    {evaluations.rolling_20_25.window_20 && evaluations.rolling_20_25.window_25
+                      ? ` (20t: ${evaluations.rolling_20_25.window_20.status}, 25t: ${evaluations.rolling_20_25.window_25.status})`
+                      : ""}
                   </small>
-                ) : (
-                  <small>No V09 replay run recorded.</small>
-                )}
-              </div>
-
-              <div className="research-eval-card" data-testid="eval-rolling-card">
-                <div className="research-tier-card__row">
-                  <strong>Rolling 20 / 25 Monitor</strong>
-                  <span
-                    data-testid="rolling-status-badge"
-                    className={`research-badge research-badge--${rollingTone(
-                      evaluations.rolling_20_25.status,
-                    )}`}
-                  >
-                    {evaluations.rolling_20_25.status}
-                  </span>
                 </div>
-                <small>
-                  sample: {evaluations.rolling_20_25.sample_size} /{" "}
-                  {evaluations.rolling_20_25.window_size} · WR:{" "}
-                  {evaluations.rolling_20_25.win_rate_pct !== null
-                    ? `${evaluations.rolling_20_25.win_rate_pct.toFixed(1)}%`
-                    : "—"}{" "}
-                  · PnL: {formatSignedUsd(evaluations.rolling_20_25.net_pnl_dollars)}
-                  {evaluations.rolling_20_25.window_20 && evaluations.rolling_20_25.window_25
-                    ? ` (20t: ${evaluations.rolling_20_25.window_20.status}, 25t: ${evaluations.rolling_20_25.window_25.status})`
-                    : ""}
-                </small>
-              </div>
 
-              <div className="research-eval-card" data-testid="eval-cusum-card">
-                <div className="research-tier-card__row">
-                  <strong>WP5B / CUSUM Drift</strong>
-                  <span
-                    data-testid="cusum-status-badge"
-                    className={`research-badge research-badge--${cusumTone(
-                      evaluations.wp5b_cusum.status,
-                    )}`}
-                  >
-                    {evaluations.wp5b_cusum.status}
-                  </span>
+                <div className="research-eval-card" data-testid="eval-cusum-card">
+                  <div className="research-tier-card__row">
+                    <strong>WP5B / CUSUM Drift</strong>
+                    <span
+                      data-testid="cusum-status-badge"
+                      className={`research-badge research-badge--${cusumTone(
+                        evaluations.wp5b_cusum.status,
+                      )}`}
+                    >
+                      {evaluations.wp5b_cusum.status}
+                    </span>
+                  </div>
+                  <small>
+                    observed: {evaluations.wp5b_cusum.observed_count} /{" "}
+                    {evaluations.wp5b_cusum.required_n_groups}
+                    {evaluations.wp5b_cusum.detail_status &&
+                    evaluations.wp5b_cusum.detail_status !== evaluations.wp5b_cusum.status
+                      ? ` (${evaluations.wp5b_cusum.detail_status})`
+                      : ""}
+                    {" · "}max C+: {evaluations.wp5b_cusum.max_c_pos.toFixed(2)} · max C-:{" "}
+                    {evaluations.wp5b_cusum.max_c_neg.toFixed(2)} · auto_mutate_strategy: false
+                  </small>
                 </div>
-                <small>
-                  observed: {evaluations.wp5b_cusum.observed_count} /{" "}
-                  {evaluations.wp5b_cusum.required_n_groups}
-                  {evaluations.wp5b_cusum.detail_status &&
-                  evaluations.wp5b_cusum.detail_status !== evaluations.wp5b_cusum.status
-                    ? ` (${evaluations.wp5b_cusum.detail_status})`
-                    : ""}
-                  {" · "}max C+: {evaluations.wp5b_cusum.max_c_pos.toFixed(2)} · max C-:{" "}
-                  {evaluations.wp5b_cusum.max_c_neg.toFixed(2)} · auto_mutate_strategy: false
-                </small>
               </div>
-            </div>
+            ) : (
+              <p className="research-empty">No evaluation data for the selected scope.</p>
+            )}
           </section>
         </>
       )}

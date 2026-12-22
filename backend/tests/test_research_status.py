@@ -1317,3 +1317,661 @@ async def test_missing_dedup_columns_in_action_outcomes_fails_closed_degraded(
     assert res["campaign"]["wins"] == 0
     assert res["campaign"]["losses"] == 0
     assert "action_outcomes" in (res["heartbeat"]["error"] or "")
+
+
+def _seed_v3_multi_campaign_warehouse(wh_dir: Path, *, horizon_utc: int) -> Path:
+    """Seed legacy v2 + FUT v3 + FX v3 simultaneously with full v3 columns."""
+    (wh_dir / "catalog").mkdir(parents=True, exist_ok=True)
+    (wh_dir / "manifests").mkdir(parents=True, exist_ok=True)
+    (wh_dir / "ops" / "daily_receipts").mkdir(parents=True, exist_ok=True)
+
+    duckdb_path = wh_dir / "catalog" / "warehouse.duckdb"
+    conn = duckdb.connect(str(duckdb_path), read_only=False)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE archive_generations (
+                generation_id VARCHAR PRIMARY KEY,
+                created_at_utc BIGINT NOT NULL,
+                capture_horizon_utc BIGINT NOT NULL,
+                is_active BOOLEAN NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO archive_generations VALUES ('gen_20270315T140000Z_0010', ?, ?, TRUE)",
+            [horizon_utc, horizon_utc],
+        )
+        conn.execute(
+            """
+            CREATE TABLE evaluation_campaigns (
+                campaign_id VARCHAR PRIMARY KEY,
+                campaign_name VARCHAR NOT NULL,
+                status VARCHAR NOT NULL,
+                champion_policy_id VARCHAR NOT NULL,
+                eligibility_policy_sha256 VARCHAR NOT NULL,
+                excluded_windows_json VARCHAR NOT NULL,
+                profile_id VARCHAR,
+                champion_policy_sha256 VARCHAR,
+                root_symbols_json VARCHAR,
+                frozen_at_utc BIGINT,
+                activated_at_utc BIGINT,
+                campaign_end_utc BIGINT,
+                provider VARCHAR,
+                live_mode BOOLEAN,
+                source_kind VARCHAR,
+                archive_timeframe VARCHAR,
+                challenger_policy_ids_json VARCHAR,
+                created_at_utc BIGINT NOT NULL
+            )
+            """
+        )
+        clean_start = int(datetime(2027, 1, 1, 0, 0, tzinfo=UTC).timestamp())
+        adhoc_start = int(datetime(2027, 1, 12, 0, 0, tzinfo=UTC).timestamp())
+        adhoc_end = int(datetime(2027, 1, 13, 0, 0, tzinfo=UTC).timestamp())
+        excl_json = json.dumps(
+            [
+                ["INSPECTED_OCT_DEC_2026", 1790812800, 1798761600],
+                ["INSPECTED_AD_HOC_JAN12", adhoc_start, adhoc_end],
+            ]
+        )
+        conn.executemany(
+            "INSERT INTO evaluation_campaigns VALUES "
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "camp_bt7h_oos_2027q1",
+                    "Legacy v2 Campaign",
+                    "FROZEN",
+                    "CHAMPION_PURE_135M",
+                    "elig_v2",
+                    '["INSPECTED_OCT_DEC_2026"]',
+                    "topstep_50k_v1",
+                    "sha_v2_champ",
+                    json.dumps(["MES", "MNQ", "MYM", "MGC"]),
+                    clean_start,
+                    clean_start,
+                    None,
+                    "topstepx",
+                    False,
+                    "native",
+                    "15m",
+                    json.dumps(["CHAMPION_ADAPT_TF"]),
+                    clean_start,
+                ),
+                (
+                    "camp_bt7h_v3_fut_2027q1",
+                    "BT_7H v3 FUT Campaign",
+                    "FROZEN",
+                    "CHAMPION_V3_FUT",
+                    "elig_v3_fut",
+                    excl_json,
+                    "topstep_50k_combine_dll1000_v2_fx",
+                    "sha_v3_fut",
+                    json.dumps(["MES", "MNQ", "MYM", "MGC"]),
+                    clean_start,
+                    clean_start + 86400,  # activated 2027-01-02 -> Jan 1 is PRE_ACTIVATION
+                    None,
+                    "topstepx",
+                    False,
+                    "native",
+                    "15m",
+                    json.dumps(["CHAL_V3_FUT_GATE_STRICT"]),
+                    clean_start + 10,
+                ),
+                (
+                    "camp_bt7h_v3_fx_2027q1",
+                    "BT_7H v3 FX Campaign",
+                    "FROZEN",
+                    "CHAMPION_V3_FX",
+                    "elig_v3_fx",
+                    excl_json,
+                    "topstep_50k_combine_dll1000_v2_fx",
+                    "sha_v3_fx",
+                    json.dumps(["6E", "6B", "6A"]),
+                    clean_start,
+                    clean_start,
+                    None,
+                    "topstepx",
+                    False,
+                    "native",
+                    "15m",
+                    json.dumps(["CHAL_V3_FX_TM405_ALIGN"]),
+                    clean_start + 20,
+                ),
+            ],
+        )
+        conn.execute(
+            """
+            CREATE TABLE policy_definitions (
+                policy_id VARCHAR PRIMARY KEY,
+                policy_version VARCHAR NOT NULL,
+                policy_status VARCHAR NOT NULL,
+                is_executable BOOLEAN NOT NULL,
+                spec_completeness_status VARCHAR NOT NULL,
+                mgc_role VARCHAR NOT NULL,
+                incompleteness_reason VARCHAR,
+                updated_at_utc BIGINT NOT NULL
+            )
+            """
+        )
+        conn.executemany(
+            "INSERT INTO policy_definitions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "CHAMPION_PURE_135M",
+                    "2.0.0",
+                    "ENABLED",
+                    True,
+                    "COMPLETE",
+                    "CORE",
+                    None,
+                    clean_start,
+                ),
+                (
+                    "CHAMPION_ADAPT_TF",
+                    "2.0.0",
+                    "ENABLED",
+                    True,
+                    "COMPLETE",
+                    "CORE",
+                    None,
+                    clean_start,
+                ),
+                (
+                    "CHALLENGER_C3_BAR45_4ROOT",
+                    "2.0.0",
+                    "DISABLED",
+                    False,
+                    "INCOMPLETE_POLICY_SPEC",
+                    "UNSPEC",
+                    "missing slot rule",
+                    clean_start,
+                ),
+                (
+                    "CHAMPION_V3_FUT",
+                    "3.0.0",
+                    "ENABLED",
+                    True,
+                    "COMPLETE",
+                    "CORE",
+                    None,
+                    clean_start,
+                ),
+                (
+                    "CHAL_V3_FUT_GATE_STRICT",
+                    "3.0.0",
+                    "ENABLED",
+                    True,
+                    "COMPLETE",
+                    "CORE",
+                    None,
+                    clean_start,
+                ),
+                ("CHAMPION_V3_FX", "3.0.0", "ENABLED", True, "COMPLETE", "NA", None, clean_start),
+                (
+                    "CHAL_V3_FX_TM405_ALIGN",
+                    "3.0.0",
+                    "ENABLED",
+                    True,
+                    "COMPLETE",
+                    "NA",
+                    None,
+                    clean_start,
+                ),
+            ],
+        )
+        conn.execute(
+            """
+            CREATE TABLE strategy_registry (
+                registry_entry_id VARCHAR PRIMARY KEY,
+                campaign_id VARCHAR NOT NULL,
+                policy_id VARCHAR NOT NULL,
+                state VARCHAR NOT NULL,
+                transition_reason VARCHAR NOT NULL,
+                updated_at_utc BIGINT NOT NULL
+            )
+            """
+        )
+        conn.executemany(
+            "INSERT INTO strategy_registry VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "r_v2",
+                    "camp_bt7h_oos_2027q1",
+                    "CHAMPION_ADAPT_TF",
+                    "EVALUATING",
+                    "v2 eval",
+                    clean_start,
+                ),
+                (
+                    "r_fut",
+                    "camp_bt7h_v3_fut_2027q1",
+                    "CHAL_V3_FUT_GATE_STRICT",
+                    "EVALUATING",
+                    "fut eval",
+                    clean_start,
+                ),
+                (
+                    "r_fx",
+                    "camp_bt7h_v3_fx_2027q1",
+                    "CHAL_V3_FX_TM405_ALIGN",
+                    "PROPOSED",
+                    "fx prop",
+                    clean_start,
+                ),
+            ],
+        )
+        conn.execute(
+            """
+            CREATE TABLE action_outcomes (
+                campaign_id VARCHAR NOT NULL,
+                run_id VARCHAR NOT NULL,
+                opportunity_id VARCHAR NOT NULL,
+                policy_id VARCHAR NOT NULL,
+                policy_spec_sha256 VARCHAR NOT NULL,
+                profile_id VARCHAR NOT NULL,
+                provider VARCHAR NOT NULL,
+                live_mode BOOLEAN NOT NULL,
+                decision_time_utc BIGINT NOT NULL,
+                exit_bar_utc BIGINT,
+                outcome_status VARCHAR NOT NULL,
+                net_pnl_dollars DOUBLE,
+                window_tag VARCHAR,
+                outcome_available_at_utc BIGINT,
+                created_at_utc BIGINT NOT NULL
+            )
+            """
+        )
+        oct_ts = int(datetime(2026, 11, 10, 10, 0, tzinfo=NY_TZ).timestamp())
+        sep_ts = int(datetime(2026, 9, 10, 10, 0, tzinfo=NY_TZ).timestamp())
+        pre_act_ts = int(datetime(2027, 1, 1, 12, 0, tzinfo=UTC).timestamp())
+        adhoc_ts = int(datetime(2027, 1, 12, 12, 0, tzinfo=UTC).timestamp())
+        clean_d1 = int(datetime(2027, 1, 5, 10, 0, tzinfo=NY_TZ).timestamp())
+        clean_d2 = int(datetime(2027, 1, 15, 10, 0, tzinfo=NY_TZ).timestamp())
+        post_window_ts = horizon_utc + 3600
+
+        v3_prof = "topstep_50k_combine_dll1000_v2_fx"
+        outcome_seed_rows = [
+            # Legacy v2: 1 clean win
+            (
+                "camp_bt7h_oos_2027q1", "r1", "v2_clean_1", "CHAMPION_PURE_135M",
+                "sha_v2_champ", "topstep_50k_v1", "topstepx", False, clean_d1,
+                clean_d1 + 300, "FILLED_CLOSED", 100.0, "CLEAN_OOS_2027",
+                clean_d1 + 360, clean_d1,
+            ),
+            # FUT v3: excluded rows (pre-Oct, Oct-Dec, sticky/range ad-hoc, pre-act, post-window)
+            (
+                "camp_bt7h_v3_fut_2027q1", "r1", "fut_sep", "CHAMPION_V3_FUT",
+                "sha_v3_fut", v3_prof, "topstepx", False, sep_ts,
+                sep_ts + 300, "FILLED_CLOSED", 999.0, "PRE_WINDOW",
+                sep_ts + 360, sep_ts,
+            ),
+            (
+                "camp_bt7h_v3_fut_2027q1", "r1", "fut_oct", "CHAMPION_V3_FUT",
+                "sha_v3_fut", v3_prof, "topstepx", False, oct_ts,
+                oct_ts + 300, "FILLED_CLOSED", 999.0, "INSPECTED_OCT_DEC_2026",
+                oct_ts + 360, oct_ts,
+            ),
+            (
+                "camp_bt7h_v3_fut_2027q1", "r1", "fut_adhoc_sticky", "CHAMPION_V3_FUT",
+                "sha_v3_fut", v3_prof, "topstepx", False, clean_d1 + 60,
+                clean_d1 + 360, "FILLED_CLOSED", 999.0, "INSPECTED_AD_HOC",
+                clean_d1 + 420, clean_d1,
+            ),
+            (
+                "camp_bt7h_v3_fut_2027q1", "r1", "fut_adhoc_range", "CHAMPION_V3_FUT",
+                "sha_v3_fut", v3_prof, "topstepx", False, adhoc_ts,
+                adhoc_ts + 300, "FILLED_CLOSED", 999.0, None,
+                adhoc_ts + 360, adhoc_ts,
+            ),
+            (
+                "camp_bt7h_v3_fut_2027q1", "r1", "fut_pre_act", "CHAMPION_V3_FUT",
+                "sha_v3_fut", v3_prof, "topstepx", False, pre_act_ts,
+                pre_act_ts + 300, "FILLED_CLOSED", 999.0, None,
+                pre_act_ts + 360, pre_act_ts,
+            ),
+            (
+                "camp_bt7h_v3_fut_2027q1", "r1", "fut_post_win", "CHAMPION_V3_FUT",
+                "sha_v3_fut", v3_prof, "topstepx", False, post_window_ts,
+                post_window_ts + 300, "FILLED_CLOSED", 999.0, None,
+                post_window_ts + 360, post_window_ts,
+            ),
+            # FUT v3: 2 clean offered opps; 1 settled win, 1 unsettled past horizon
+            (
+                "camp_bt7h_v3_fut_2027q1", "r1", "fut_clean_1", "CHAMPION_V3_FUT",
+                "sha_v3_fut", v3_prof, "topstepx", False, clean_d1,
+                clean_d1 + 300, "FILLED_CLOSED", 250.0, "CLEAN_OOS_2027",
+                clean_d1 + 360, clean_d1,
+            ),
+            (
+                "camp_bt7h_v3_fut_2027q1", "r1", "fut_clean_unsettled", "CHAMPION_V3_FUT",
+                "sha_v3_fut", v3_prof, "topstepx", False, clean_d2,
+                horizon_utc, "FILLED_CLOSED", -150.0, "CLEAN_OOS_2027",
+                horizon_utc + 60, clean_d2,
+            ),
+            # FX v3: 3 clean settled (2 wins, 1 loss)
+            (
+                "camp_bt7h_v3_fx_2027q1", "r1", "fx_clean_1", "CHAMPION_V3_FX",
+                "sha_v3_fx", v3_prof, "topstepx", False, clean_d1,
+                clean_d1 + 300, "FILLED_CLOSED", 120.0, "CLEAN_OOS_2027",
+                clean_d1 + 360, clean_d1,
+            ),
+            (
+                "camp_bt7h_v3_fx_2027q1", "r1", "fx_clean_2", "CHAMPION_V3_FX",
+                "sha_v3_fx", v3_prof, "topstepx", False, clean_d1 + 7200,
+                clean_d1 + 7500, "FILLED_CLOSED", 180.0, "CLEAN_OOS_2027",
+                clean_d1 + 7560, clean_d1 + 7200,
+            ),
+            (
+                "camp_bt7h_v3_fx_2027q1", "r1", "fx_clean_3", "CHAMPION_V3_FX",
+                "sha_v3_fx", v3_prof, "topstepx", False, clean_d2,
+                clean_d2 + 300, "FILLED_CLOSED", -90.0, "CLEAN_OOS_2027",
+                clean_d2 + 360, clean_d2,
+            ),
+        ]
+        conn.executemany(
+            "INSERT INTO action_outcomes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            outcome_seed_rows,
+        )
+        conn.execute(
+            """
+            CREATE TABLE contract_rollover_ledger (
+                provider VARCHAR NOT NULL,
+                live_mode BOOLEAN NOT NULL,
+                root_symbol VARCHAR NOT NULL,
+                timeframe VARCHAR NOT NULL,
+                source_kind VARCHAR NOT NULL,
+                roll_seq INTEGER NOT NULL,
+                revision_seq INTEGER NOT NULL,
+                old_contract_id VARCHAR NOT NULL,
+                new_contract_id VARCHAR NOT NULL,
+                roll_decision_utc BIGINT NOT NULL,
+                ledger_available_at_utc BIGINT NOT NULL,
+                roll_status VARCHAR NOT NULL
+            )
+            """
+        )
+        fx_roll_ts = int(datetime(2027, 2, 10, 15, 0, tzinfo=UTC).timestamp())
+        conn.executemany(
+            "INSERT INTO contract_rollover_ledger VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                # FX rollover recorded on 1m, 5m, and 15m -> only 15m counts ONCE for FX only
+                (
+                    "topstepx", False, "6E", "1m", "native", 1, 1,
+                    "CON.F.US.EU6.H27", "CON.F.US.EU6.M27",
+                    fx_roll_ts, fx_roll_ts + 60, "COMMITTED",
+                ),
+                (
+                    "topstepx", False, "6E", "5m", "native", 1, 1,
+                    "CON.F.US.EU6.H27", "CON.F.US.EU6.M27",
+                    fx_roll_ts, fx_roll_ts + 60, "COMMITTED",
+                ),
+                (
+                    "topstepx", False, "6E", "15m", "native", 1, 1,
+                    "CON.F.US.EU6.H27", "CON.F.US.EU6.M27",
+                    fx_roll_ts, fx_roll_ts + 60, "COMMITTED",
+                ),
+                # Late ledger entry past capture_horizon_utc must NOT count
+                (
+                    "topstepx", False, "6B", "15m", "native", 2, 1,
+                    "CON.F.US.BP6.H27", "CON.F.US.BP6.M27",
+                    fx_roll_ts, horizon_utc + 600, "COMMITTED",
+                ),
+            ],
+        )
+        conn.execute(
+            """
+            CREATE TABLE evaluation_runs (
+                eval_run_id VARCHAR PRIMARY KEY,
+                campaign_id VARCHAR NOT NULL,
+                run_kind VARCHAR NOT NULL,
+                champion_policy_id VARCHAR NOT NULL,
+                challenger_policy_id VARCHAR,
+                outcome_status VARCHAR NOT NULL,
+                n_groups INTEGER NOT NULL,
+                pbo_value DOUBLE,
+                pbo_status VARCHAR NOT NULL,
+                psi_value DOUBLE,
+                psi_status VARCHAR NOT NULL,
+                summary_json VARCHAR NOT NULL,
+                created_at_utc BIGINT NOT NULL
+            )
+            """
+        )
+        conn.executemany(
+            "INSERT INTO evaluation_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "ev_v2", "camp_bt7h_oos_2027q1", "V09_HISTORICAL_REPLAY",
+                    "CHAMPION_PURE_135M", None, "NOT_REPRODUCED", 1, None,
+                    "NOT_ESTIMABLE", None, "NOT_ESTIMABLE", "{}", clean_d1,
+                ),
+                (
+                    "ev_fut", "camp_bt7h_v3_fut_2027q1", "S01_DECISION",
+                    "CHAMPION_V3_FUT", "CHAL_V3_FUT_GATE_STRICT", "REJECTED", 2,
+                    None, "NOT_ESTIMABLE", None, "NOT_ESTIMABLE",
+                    '{"status":"OK"}', clean_d1,
+                ),
+                (
+                    "ev_fx", "camp_bt7h_v3_fx_2027q1", "S01_DECISION",
+                    "CHAMPION_V3_FX", "CHAL_V3_FX_TM405_ALIGN",
+                    "STATISTICALLY_ELIGIBLE", 3, None, "NOT_ESTIMABLE",
+                    None, "NOT_ESTIMABLE", '{"status":"OK"}', clean_d2,
+                ),
+            ],
+        )
+    finally:
+        conn.close()
+
+    (wh_dir / "CURRENT.json").write_text(
+        json.dumps({"generation_id": "gen_20270315T140000Z_0010", "updated_at_utc": horizon_utc}),
+        encoding="utf-8",
+    )
+    (wh_dir / "ops" / "daily_receipts" / "daily_20270315T140000Z_v3run.json").write_text(
+        json.dumps(
+            {
+                "status": "PARTIAL_SHADOW_DEGRADED",
+                "finished_at_utc": horizon_utc,
+                "shadow_capture": {
+                    "status": "PARTIAL_DEGRADED",
+                    "metadata": {
+                        "campaigns": {
+                            "camp_bt7h_v3_fut_2027q1": {
+                                "verified": True,
+                                "outcome_row_count": 14,
+                                "degraded_roots": {},
+                            },
+                            "camp_bt7h_v3_fx_2027q1": {
+                                "verified": False,
+                                "outcome_row_count": 6,
+                                "degraded_roots": {"6A": "DEGRADED_MISSING_INPUT"},
+                            },
+                        }
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (wh_dir / "ops" / "shadow_capture_state.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "bt7h.ops.shadow_capture_state.v1",
+                "lifecycle_mode": "FRESH_ACTIVE",
+                "post_restore_dispatch_armed": True,
+                "last_attempt_utc": horizon_utc,
+                "last_attempt_status": "PARTIAL_DEGRADED",
+                "last_successful_capture_utc": horizon_utc - 86400,
+                "campaigns": {
+                    "camp_bt7h_v3_fut_2027q1": {"verified": True},
+                    "camp_bt7h_v3_fx_2027q1": {"verified": False},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return duckdb_path
+
+
+async def test_v3_campaigns_by_asset_isolation_and_fx_rollover(tmp_path: Path) -> None:
+    """Contract: Simultaneous v2, FUT v3, and FX v3 keep legacy top-level intact, isolate
+    campaigns_by_asset metrics/policies/evaluations, exclude non-CLEAN_OOS_2027 & unsettled rows,
+    and count FX-only 15m native rollovers exactly once without leaking to FUT or legacy v2.
+    Defect caught: Cross-campaign metric/policy/rollover leakage or multi-TF rollover double-count.
+    """
+    horizon_utc = int(datetime(2027, 3, 15, 14, 0, tzinfo=UTC).timestamp())
+    wh_dir = tmp_path / "v3_iso_wh"
+    _seed_v3_multi_campaign_warehouse(wh_dir, horizon_utc=horizon_utc)
+
+    settings = Settings(
+        app_password_hash=TEST_PASSWORD_HASH,
+        data_dir=tmp_path / "data",
+        bt7h_warehouse_dir=wh_dir,
+        research_status_cache_ttl_sec=0.0,
+        signalr_enabled=False,
+        alert_scanner_enabled=False,
+        alert_dispatcher_enabled=False,
+    )
+    async with _authed_client(settings) as (_app, client):
+        await _login(client)
+        resp = await client.get("/api/research/status")
+        assert resp.status_code == 200
+        data = resp.json()
+
+        # Backward-compatible top-level remains legacy v2
+        assert data["campaign"]["campaign_id"] == "camp_bt7h_oos_2027q1"
+        assert data["campaign"]["n_groups"] == 1
+        assert data["campaign"]["rolls_completed"] == 0
+        top_pids = {p["policy_id"] for p in data["policies"]}
+        assert "CHAMPION_PURE_135M" in top_pids
+        assert "CHALLENGER_C3_BAR45_4ROOT" in top_pids
+        assert "CHAMPION_V3_FUT" not in top_pids
+        assert "CHAMPION_V3_FX" not in top_pids
+
+        scopes = data["campaigns_by_asset"]
+        assert set(scopes.keys()) == {"fut", "fx", "legacy_v2"}
+
+        fut = scopes["fut"]
+        assert fut["campaign"]["campaign_id"] == "camp_bt7h_v3_fut_2027q1"
+        assert fut["campaign"]["n_groups"] == 2
+        assert fut["campaign"]["excluded_oct_dec_2026_count"] == 1
+        # Unsettled row (outcome_available_at_utc > horizon) excluded from wins/losses
+        assert fut["campaign"]["wins"] == 1
+        assert fut["campaign"]["losses"] == 0
+        assert fut["campaign"]["rolls_completed"] == 0
+        assert {p["policy_id"] for p in fut["policies"]} == {
+            "CHAMPION_V3_FUT",
+            "CHAL_V3_FUT_GATE_STRICT",
+        }
+        assert [r["eval_run_id"] for r in fut["evaluations"]["latest_runs"]] == ["ev_fut"]
+
+        fx = scopes["fx"]
+        assert fx["campaign"]["campaign_id"] == "camp_bt7h_v3_fx_2027q1"
+        assert fx["campaign"]["n_groups"] == 3
+        assert fx["campaign"]["wins"] == 2
+        assert fx["campaign"]["losses"] == 1
+        # 1m/5m/15m rows for 6E count ONCE (15m only); late 6B entry excluded
+        assert fx["campaign"]["rolls_completed"] == 1
+        assert {p["policy_id"] for p in fx["policies"]} == {
+            "CHAMPION_V3_FX",
+            "CHAL_V3_FX_TM405_ALIGN",
+        }
+        assert [r["eval_run_id"] for r in fx["evaluations"]["latest_runs"]] == ["ev_fx"]
+        assert fx["evaluations"]["v09_replay"] is None
+
+        leg = scopes["legacy_v2"]
+        assert leg["campaign"]["campaign_id"] == "camp_bt7h_oos_2027q1"
+        assert leg["campaign"]["rolls_completed"] == 0
+        assert [r["eval_run_id"] for r in leg["evaluations"]["latest_runs"]] == ["ev_v2"]
+
+        sc = data["heartbeat"]["shadow_capture"]
+        assert sc["enabled"] is True
+        assert sc["status"] == "PARTIAL_DEGRADED"
+        assert sc["lifecycle_mode"] == "FRESH_ACTIVE"
+        assert sc["post_restore_dispatch_armed"] is True
+        assert sc["last_attempt_utc"] == horizon_utc
+        assert sc["last_attempt_status"] == "PARTIAL_DEGRADED"
+        assert sc["last_successful_capture_utc"] == horizon_utc - 86400
+        assert sc["fut_rows_written"] == 14
+        assert sc["fx_rows_written"] == 6
+        assert sc["clean_oos_rows_total"] == 5
+        assert sc["inspected_rows_total"] == 1
+        assert sc["per_campaign_verified"] == {
+            "camp_bt7h_v3_fut_2027q1": True,
+            "camp_bt7h_v3_fx_2027q1": False,
+        }
+        assert sc["per_root_degraded_count"] == 1
+
+
+async def test_v3_lock_busy_preserves_campaigns_by_asset_and_redacts_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: LOCK_BUSY with warm cache preserves campaigns_by_asset and shadow_capture while
+    strictly stripping/redacting secrets and arbitrary error keys from shadow_capture_state.json.
+    Defect caught: Losing v3 cohort cache during 21:00 VN write lock or leaking secrets (SEC-002).
+    """
+    horizon_utc = int(datetime(2027, 3, 15, 14, 0, tzinfo=UTC).timestamp())
+    wh_dir = tmp_path / "v3_busy_wh"
+    _seed_v3_multi_campaign_warehouse(wh_dir, horizon_utc=horizon_utc)
+
+    secret_tok = "555666:SHADOW_STATE_SECRET_TOKEN"
+    secret_key = "TOPSTEP_SHADOW_API_KEY"
+    (wh_dir / "ops" / "shadow_capture_state.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "bt7h.ops.shadow_capture_state.v1",
+                "lifecycle_mode": "RESTORED_DISARMED",
+                "post_restore_dispatch_armed": False,
+                "last_attempt_utc": horizon_utc,
+                "last_attempt_status": f"FAILED token={secret_tok}",
+                "last_successful_capture_utc": horizon_utc - 86400,
+                "raw_error_traceback": f"apiKey={secret_key} secret={secret_tok}",
+                "telegram_bot_token": secret_tok,
+                "campaigns": {"camp_bt7h_v3_fut_2027q1": {"verified": False}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    settings = Settings(
+        app_password_hash=TEST_PASSWORD_HASH,
+        data_dir=tmp_path / "data",
+        bt7h_warehouse_dir=wh_dir,
+        research_status_cache_ttl_sec=0.0,
+        telegram_bot_token=secret_tok,
+        topstepx_api_key=secret_key,
+        signalr_enabled=False,
+        alert_scanner_enabled=False,
+        alert_dispatcher_enabled=False,
+    )
+    async with _authed_client(settings) as (_app, client):
+        await _login(client)
+        r_ok = await client.get("/api/research/status")
+        assert r_ok.status_code == 200
+        assert secret_tok not in r_ok.text
+        assert secret_key not in r_ok.text
+        assert "raw_error_traceback" not in r_ok.text
+        assert r_ok.json()["heartbeat"]["shadow_capture"]["lifecycle_mode"] == "RESTORED_DISARMED"
+        assert r_ok.json()["heartbeat"]["shadow_capture"]["post_restore_dispatch_armed"] is False
+
+        class BusyDuckDb:
+            @staticmethod
+            def connect(*_args: Any, **_kwargs: Any) -> Any:
+                raise duckdb.IOException(f"Conflicting lock token={secret_tok}")
+
+        monkeypatch.setattr(rs_mod, "_duckdb_mod", BusyDuckDb)
+        r_busy = await client.get("/api/research/status")
+        assert r_busy.status_code == 200
+        assert secret_tok not in r_busy.text
+        assert secret_key not in r_busy.text
+        body = r_busy.json()
+        assert body["heartbeat"]["warehouse_status"] == "LOCK_BUSY"
+        assert body["heartbeat"]["stale_cache"] is True
+        assert body["campaigns_by_asset"]["fut"]["campaign"]["n_groups"] == 2
+        assert body["campaigns_by_asset"]["fx"]["campaign"]["rolls_completed"] == 1
+        assert body["heartbeat"]["shadow_capture"]["clean_oos_rows_total"] == 5
+        assert body["heartbeat"]["shadow_capture"]["last_successful_capture_utc"] == (
+            horizon_utc - 86400
+        )

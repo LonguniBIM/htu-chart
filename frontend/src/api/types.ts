@@ -1439,6 +1439,25 @@ export interface ResearchStorageTierGdrive {
   last_remote_confirmed_at_utc: number | null;
 }
 
+export interface ResearchShadowCaptureHeartbeat {
+  enabled: boolean;
+  status: string | null;
+  lifecycle_mode: string | null;
+  post_restore_dispatch_armed: boolean;
+  active_generation_id: string | null;
+  last_attempt_utc: number | null;
+  last_attempt_status: string | null;
+  last_successful_capture_utc: number | null;
+  fut_rows_written: number;
+  fx_rows_written: number;
+  inspected_rows_total: number;
+  clean_oos_rows_total: number;
+  per_campaign_verified: Record<string, boolean>;
+  per_root_degraded_count: number;
+}
+
+export type ResearchAssetScopeKey = "fut" | "fx" | "legacy_v2";
+
 export interface ResearchHeartbeat {
   warehouse_status: ResearchWarehouseStatus;
   active_generation_id: string | null;
@@ -1450,6 +1469,7 @@ export interface ResearchHeartbeat {
     e_mirror: ResearchStorageTierMirror;
     gdrive: ResearchStorageTierGdrive;
   };
+  shadow_capture?: ResearchShadowCaptureHeartbeat | undefined;
   stale_cache: boolean;
   checked_at_utc: number;
   error: string | null;
@@ -1580,9 +1600,16 @@ export interface ResearchEvaluations {
   auto_mutate_strategy: false;
 }
 
+export interface ResearchCampaignScope {
+  campaign: ResearchCampaign;
+  policies: ResearchPolicyEntry[];
+  evaluations: ResearchEvaluations;
+}
+
 export interface ResearchStatusResponse {
   heartbeat: ResearchHeartbeat;
   campaign: ResearchCampaign;
   policies: ResearchPolicyEntry[];
   evaluations: ResearchEvaluations;
+  campaigns_by_asset?: Record<ResearchAssetScopeKey, ResearchCampaignScope | null> | undefined;
 }

@@ -178,7 +178,15 @@ Let `opened_below_mid = (curr.open < mid) or (curr.open == mid and prev.close <=
 
 ---
 
-## 7. Deferred Milestone 2 Roadmap (For Reference Only)
+## 7. Research & ML Monitor v3 (`campaigns_by_asset` & `shadow_capture`)
+
+- **Dual Frozen `bt7h_v3` Campaigns + Legacy Read-Only Baseline (`DR-005`, `DR-006`):** `camp_bt7h_v3_fut_2027q1` (`MES, MNQ, MYM, MGC`) and `camp_bt7h_v3_fx_2027q1` (`6E, 6B, 6A`) run with open-ended Clean OOS enrollment (`2027-01-01T00:00:00Z+`, `INSPECTED_OCT_DEC_2026` permanently excluded) alongside the preserved read-only legacy v2 campaign `camp_bt7h_oos_2027q1`.
+- **Backward-Compatible Read-Only API (`GET /api/research/status`):** Retains top-level `campaign`, `policies`, and `evaluations` under legacy-first resolution while adding `campaigns_by_asset` (`fut`, `fx`, `legacy_v2`), causal `15m`/`native` root-scoped rollover counts (`COUNT(DISTINCT (root_symbol, old_contract_id, new_contract_id))`), and allowlisted `heartbeat.shadow_capture` telemetry read from `<warehouse>/ops/shadow_capture_state.json` and the latest daily sync receipt after closing the `read_only=True` DuckDB handle.
+- **Scoped Monitor Drawer (`ResearchPanel.tsx`):** Exposes an **Asset Scope Switcher (`FUT v3 (4)` | `FX v3 (3)` | `Legacy v2`)** defaulting to `fut` when present (gracefully falling back to top-level payload on legacy responses), binds Sections 2, 3, and 4 strictly to the selected cohort with an explicit missing-cohort badge when absent, and displays **Last Shadow Capture** (`status`, `lifecycle_mode`, `post_restore_dispatch_armed`, degraded-root count badge, and separate `last_successful_capture_utc` vs `last_attempt_utc`) inside Section 1 with zero raw timers (`SLOP-002`) and hardcoded `auto_mutate_strategy: false`.
+
+---
+
+## 8. Deferred Milestone 2 Roadmap (For Reference Only)
 
 Once `bt7h_signal_events` accumulates sufficient live + historical samples:
 1. Analyze multi-timeframe `Trend Magic`, `Volume`, `Case 1–4`, and `MFE/MAE` correlations to formalize Entry, Stop Loss, and Take Profit rules.

@@ -400,47 +400,55 @@ stateDiagram-v2
 
 ---
 
-## 11. WP4 Research & ML Monitor & Idempotent Milestone Alerts (`F01, R05, SEC-001, SEC-002, SLOP-002`)
+## 11. WP4 / v3 Research & ML Monitor, Gated Shadow Capture & Fenced Milestone Alerts (`F01, F02, R05, SEC-001, SEC-002, SLOP-002`)
 
-### §11.1 Idempotent Clean OOS Milestone Alert Ledger (`research/ops/milestone_alerts.py`, `daily_sync.py`)
+### §11.1 Gated `shadow_capture`, Fenced Dispatch Lifecycle & 5-Condition Milestone Alerts (`shadow_capture.py`, `milestone_alerts.py`, `daily_sync.py`)
 
 ```mermaid
 stateDiagram-v2
-    [*] --> SKIPPED: "daily_sync did not finish COMPLETED"
-    [*] --> EVALUATING: "Stage 5 runs after local_sync/mirror/gdrive COMPLETED"
-    EVALUATING --> NO_ACTIVE_CAMPAIGN: "warehouse.duckdb missing or no FROZEN campaign"
-    EVALUATING --> SCHEMA_DEGRADED: "action_outcomes missing deduplication columns (0 alerts fired)"
-    EVALUATING --> NO_NEW_MILESTONES: "All reached milestones already in milestone_alerts_sent.json (<1s)"
-    EVALUATING --> DISPATCHING: "Acquire milestone_alerts.lock -> per-milestone claim (claimed_for_dispatch=true) -> dispatch"
-    DISPATCHING --> ALERTED: "At least one channel SENT -> per-milestone outcome update"
-    DISPATCHING --> DISPATCH_ERROR: "No usable channel (no claim) or all attempted channels failed after claimed_for_dispatch=true"
-    DISPATCHING --> TIMEOUT_BUDGET_EXCEEDED: "0.85s whole-stage budget exceeded -> cancel_event aborts lock/claim/toast"
-    DISPATCHING --> LEDGER_ERROR: "Write-ahead _atomic_write_json fails -> 0 dispatches & prior ledger intact"
-    NO_ACTIVE_CAMPAIGN --> [*]
-    SCHEMA_DEGRADED --> [*]
-    NO_NEW_MILESTONES --> [*]
+    [*] --> PREFLIGHT: "daily_sync starts (2 GiB RAM default; 1x preflight RAM_LOW retry)"
+    PREFLIGHT --> STOPPED_RESOURCE_GUARD: "RAM_LOW twice, RSS_LIMIT, or DISK_LOW (all later stages SKIPPED)"
+    PREFLIGHT --> LOCAL_COMMITTED: "Stage 1 local_sync commits archive generation"
+    LOCAL_COMMITTED --> SHADOW_SKIPPED_DISABLED: "enable_shadow_capture=False -> mirror/gdrive proceed; alerts SKIPPED_DISABLED"
+    LOCAL_COMMITTED --> SHADOW_CAPTURING: "enable_shadow_capture=True -> Commit -> Project -> Acknowledge per campaign"
+    SHADOW_CAPTURING --> SHADOW_COMPLETED: "All campaigns verified (no degraded roots)"
+    SHADOW_CAPTURING --> SHADOW_PARTIAL_DEGRADED: "Subset verified (e.g. FUT verified, FX degraded)"
+    SHADOW_CAPTURING --> SHADOW_FAILED: "Ordinary error -> mirror/gdrive proceed; alerts suppressed"
+    SHADOW_CAPTURING --> STOPPED_RESOURCE_GUARD: "Post-start ResourceGuardError -> mirror/gdrive/alerts SKIPPED"
+    SHADOW_COMPLETED --> FENCE_EVAL: "Stage 5 evaluates per-campaign 5-condition gate under dispatch_fence.lock"
+    SHADOW_PARTIAL_DEGRADED --> FENCE_EVAL: "Only verified campaigns eligible; degraded campaigns suppressed"
+    FENCE_EVAL --> FRESH_ACTIVE: "Gate 3 First Activation persists durable INSTANCE_INIT (global_claim_seq=1)"
+    FRESH_ACTIVE --> RESTORED_DISARMED: "Fenced quiesce (quiesced=True, fence_epoch+=1) + restore_from_mirror disarms"
+    RESTORED_DISARMED --> REARMED_ACTIVE: "rearm_post_restore_dispatch verifies GENESIS..terminal chain, merges ledger, appends INSTANCE_HANDOFF (no immediate send)"
+    FENCE_EVAL --> DISPATCHING: "All 5 conditions + fence match + reconcile_fence_with_journal() pass"
+    DISPATCHING --> ALERTED: "CLAIM fsynced to milestone_claims_journal.jsonl before senders run under dispatch_fence.lock"
+    DISPATCHING --> STALE_FENCE_ABORT: "Quiesced or mismatched (dispatch_instance_id, fence_epoch, warehouse_id) -> 0 claims, 0 sends"
+    DISPATCHING --> FENCE_RECONCILIATION_ERROR: "Corrupted/gap tail in journal -> fail closed, dispatch disarmed"
+    SHADOW_SKIPPED_DISABLED --> [*]
+    SHADOW_FAILED --> [*]
+    STOPPED_RESOURCE_GUARD --> [*]
     ALERTED --> [*]
-    DISPATCH_ERROR --> [*]
-    TIMEOUT_BUDGET_EXCEEDED --> [*]
-    LEDGER_ERROR --> [*]
+    STALE_FENCE_ABORT --> [*]
+    FENCE_RECONCILIATION_ERROR --> [*]
 ```
 
-### §11.2 Read-Only Warehouse Monitor & TTL Cache (`ResearchStatusService`, `GET /api/research/status`, `ResearchPanel.tsx`)
+### §11.2 Read-Only Warehouse Monitor, `campaigns_by_asset` & TTL Cache (`ResearchStatusService`, `GET /api/research/status`, `ResearchPanel.tsx`)
 
 ```mermaid
 stateDiagram-v2
     [*] --> COLD_CACHE: "Backend startup (no DuckDB handle held open)"
-    COLD_CACHE --> CACHE_FRESH: "GET /api/research/status -> asyncio.to_thread read_only=True + finally close()"
-    CACHE_FRESH --> CACHE_FRESH: "Requests within research_status_cache_ttl_sec (default 20s) coalesce without reopening DuckDB"
-    CACHE_FRESH --> CACHE_FRESH: "TTL expired or ?refresh=true -> serialized _refresh_lock query succeeds (OK/DEGRADED/NOT_FOUND)"
-    CACHE_FRESH --> LOCK_BUSY_STALE: "Refresh hits 21:00 VN WarehouseWriterLock -> HTTP 200 warehouse_status=LOCK_BUSY, stale_cache=true"
+    COLD_CACHE --> CACHE_FRESH: "GET /api/research/status -> zero-hold lock probe -> read_only=True DuckDB extract -> finally close() -> JSON reads"
+    CACHE_FRESH --> CACHE_FRESH: "TTL hit (default 20s) returns deep-copied snapshot (top-level legacy v2 + campaigns_by_asset + heartbeat.shadow_capture)"
+    CACHE_FRESH --> CACHE_FRESH: "TTL expired or ?refresh=true -> single-flight _refresh_lock query refreshes OK/DEGRADED/NOT_FOUND"
+    CACHE_FRESH --> LOCK_BUSY_STALE: "Refresh hits 21:00 VN WarehouseWriterLock -> HTTP 200 warehouse_status=LOCK_BUSY, stale_cache=true (preserves campaigns_by_asset & shadow_capture)"
     COLD_CACHE --> LOCK_BUSY_COLD: "Initial read hits DuckDB lock -> HTTP 200 warehouse_status=LOCK_BUSY, zero 500"
 ```
 
 **Invariants**:
-- **Permanent `INSPECTED_OCT_DEC_2026` Exclusion & `R05` Globex Calendar**: Both `milestone_alerts.py` and `research_service.py` exclude `ts <= INSPECTED_OCT_DEC_2026_END_UTC` (`<= 2026-12-31T23:59:59Z`) from clean OOS `n_groups`, `active_weeks`, `globex_days`, `wins`/`losses` (`FILLED` & `FILLED_CLOSED`), and `rolls_completed` (latest `revision_seq` per rollover), and compute trading dates and ISO weeks strictly in `ZoneInfo("America/New_York")` using the 18:00 ET CME Globex rollover boundary (zero naive `utcnow()`).
-- **Zero-Secret Dispatch & Read-Only Safety (`SEC-001`, `SEC-002`)**: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are read transiently in RAM from `os.environ` or repo `.env` with `https://` enforcement for non-loopback URLs, stdlib `urllib.request.urlopen` (`<= 0.8s` timeout, zero URL INFO logs), non-blocking `Popen` Windows Toast with secret-scrubbed environment (`_sanitized_toast_env`), and never persisted to DuckDB, `milestone_alerts_sent.json`, `DailySyncReceipt`, or logs. `GET /api/research/status` enforces `Depends(require_session)`, opens DuckDB strictly with `read_only=True` and closes before reading JSON artifacts, allowlists/redacts `summary_json` keys, reports `DATA_GATED` (`detail_status="PENDING_RUN"`) when `n_groups >= 60` without an `S05_CUSUM_MONITOR` run, performs a zero-hold probe on `<warehouse>/locks/warehouse.lock` before opening DuckDB, coalesces concurrent refreshes via single-flight `asyncio.Task` shielded from individual caller cancellation, guards non-finite numbers and nanosecond timestamps, matches `active_generation_id` strictly (`STALE_EXPORT`/`NOT_EXPORTED`), evaluates independent `20`/`25` rolling windows (`DESCRIPTIVE_WARNING`), preserves `_last_ok_snapshot` across consecutive `LOCK_BUSY` refreshes, and hardcodes `auto_mutate_strategy: false` in backend and UI.
-- **Timer-Free Frontend Drawer (`SLOP-002`)**: `ResearchPanel.tsx` fetches on panel open and explicit `Refresh` click via `AbortController` cleanup with zero `setInterval` or `setTimeout` polling loops.
+- **Unified 6-State Eligibility, Permanent `INSPECTED_OCT_DEC_2026` Exclusion & `R05` Globex Calendar (`DR-005`, `DR-006`)**: Both `milestone_alerts.py` and `research_service.py` classify events strictly in UTC (`PRE_WINDOW`, `INSPECTED_OCT_DEC_2026`, `INSPECTED_AD_HOC`, `PRE_ACTIVATION`, `CLEAN_OOS_2027`, `POST_WINDOW`), respect `outcome_available_at_utc <= capture_horizon_utc` (fallback `exit_bar_utc + 60`) for terminal wins/losses and `rolling_20_25`, compute trading dates and ISO weeks strictly in `ZoneInfo("America/New_York")` at the 18:00 ET CME Globex boundary (zero naive `utcnow()`), and scope v3 `contract_rollover_ledger` counts strictly per campaign to `(provider, live_mode, source_kind='native', timeframe='15m', root_symbol IN campaign.root_symbols, latest revision_seq, ledger_available_at_utc <= capture_horizon_utc)` using `COUNT(DISTINCT (root_symbol, old_contract_id, new_contract_id))`.
+- **5-Condition Per-Attempt Dispatch Gate & Rollback-Independent External Fence (`DR-008`, `DR-NEW-02`)**: Outbound v3 alerts require simultaneously: (1) `enable_shadow_capture is True`, (2) current run `shadow_capture.status in {"COMPLETED", "PARTIAL_DEGRADED"}`, (3) current run `campaigns[cid].verified is True`, (4) `acknowledged_generation_id == active_generation_id` and `acknowledged_commit_id == current_run.commit_id`, and (5) `post_restore_dispatch_armed is True`, plus holding `dispatch_fence.lock` (global lock order `WarehouseWriterLock -> dispatch_fence.lock`) through `reconcile_fence_with_journal()`, durable `CLAIM` fsync to `milestone_claims_journal.jsonl` (strictly monotonic `global_claim_seq` across `INSTANCE_INIT`, `CLAIM`, and `INSTANCE_HANDOFF`), and both sender invocations.
+- **Backward-Compatible Read-Only API & Redaction (`SEC-001`, `SEC-002`)**: `GET /api/research/status` enforces `Depends(require_session)`, opens DuckDB strictly with `read_only=True` and closes before reading `ops/shadow_capture_state.json` and daily receipts, retains legacy-first top-level `campaign`/`policies`/`evaluations` alongside isolated `campaigns_by_asset` (`fut`, `fx`, `legacy_v2`), allowlists/redacts `summary_json` and `shadow_capture` fields, preserves `_last_ok_snapshot` (including `campaigns_by_asset` and `shadow_capture`) across consecutive `LOCK_BUSY` refreshes, coalesces concurrent refreshes via shielded single-flight `asyncio.Task`, guards non-finite numbers and nanosecond timestamps, and hardcodes `auto_mutate_strategy: false` in backend and UI.
+- **Timer-Free Scoped Frontend Drawer (`SLOP-002`)**: `ResearchPanel.tsx` fetches on open and explicit `Refresh` via `AbortController` cleanup with zero raw timers, defaults to `fut` when `campaigns_by_asset.fut` is present (falling back cleanly to top-level payload when `campaigns_by_asset` is absent), binds Sections 2, 3, and 4 strictly to the selected cohort with an explicit missing-cohort badge when absent, and displays `last_successful_capture_utc` separately from `last_attempt_utc` in Section 1.
 
 ---
 
