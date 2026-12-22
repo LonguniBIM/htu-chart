@@ -5599,7 +5599,8 @@ class SqliteStore:
         last_closed_bar_time: int,
         *,
         force: bool = False,
-    ) -> FeedWatermark:
+        commit_guard_cm: Callable[[], contextlib.AbstractContextManager[bool]] | None = None,
+    ) -> FeedWatermark | None:
         if isinstance(last_closed_bar_time, bool) or not isinstance(last_closed_bar_time, int):
             raise ValueError("last_closed_bar_time must be an integer Unix timestamp")
         if not (_SQLITE_INT64_MIN <= last_closed_bar_time <= _SQLITE_INT64_MAX):
@@ -5632,8 +5633,19 @@ class SqliteStore:
                 """
         with self._lock:
             conn = self._ensure_conn_locked()
-            conn.execute(upsert_sql, (*key_params, last_closed_bar_time, now_ts))
-            conn.commit()
+            if commit_guard_cm is not None:
+                with commit_guard_cm() as allowed:
+                    if not allowed:
+                        return None
+                    try:
+                        conn.execute(upsert_sql, (*key_params, last_closed_bar_time, now_ts))
+                        conn.commit()
+                    except Exception:
+                        conn.rollback()
+                        raise
+            else:
+                conn.execute(upsert_sql, (*key_params, last_closed_bar_time, now_ts))
+                conn.commit()
             row = conn.execute(
                 """
                 SELECT provider, live_mode, contract_id, timeframe,
@@ -5660,13 +5672,15 @@ class SqliteStore:
         last_closed_bar_time: int,
         *,
         force: bool = False,
-    ) -> FeedWatermark:
+        commit_guard_cm: Callable[[], contextlib.AbstractContextManager[bool]] | None = None,
+    ) -> FeedWatermark | None:
         """Persist a closed-bar watermark (advancing monotonically unless force=True)."""
         return await self._run_arbiter(
             self._upsert_watermark_sync,
             key,
             last_closed_bar_time,
             force=force,
+            commit_guard_cm=commit_guard_cm,
             op_default_class=PriorityClass.P0,
         )
 

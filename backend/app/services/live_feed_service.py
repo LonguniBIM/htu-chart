@@ -118,6 +118,10 @@ _MAX_ABANDONED_REPAIRS_PER_PASS = 2
 _QUOTE_ROLLOVER_GRACE_SEC = 5
 _ACTIVE_TRADE_WINDOW_SEC = 120
 _RECENT_1M_GAP_BLOCK_WINDOW_SEC = 15 * 60
+_MAX_RECENT_INTERIOR_1M_GAP_SEC = 300
+_MAX_AGGREGATE_RECENT_INTERIOR_1M_GAP_SEC = 420
+_INTERIOR_1M_GAP_RECHECK_DELAY_SEC = 15.0
+_MAX_TRACKED_INTERIOR_OMISSIONS = 64
 _HTF_15M_ALIGNED_TFS: frozenset[str] = frozenset(
     {"15m", "45m", "1h", "135m", "4h", "405m", "1d"}
 )
@@ -312,12 +316,16 @@ def _persisted_non_blocking_1m_spans(
     *,
     closed_1m_end: int,
     window_start: int | None = None,
+    confirmed_recent_interior: Sequence[tuple[int, int]] = (),
 ) -> list[tuple[int, int]]:
-    """Return persisted ancient (>15m) non-truncated 1m PROVIDER_GAP spans."""
+    """Return persisted ancient (>15m) and confirmed Tier 2 non-truncated 1m PROVIDER_GAP spans."""
     recent_cutoff = closed_1m_end - _RECENT_1M_GAP_BLOCK_WINDOW_SEC
+    confirmed_set = set(confirmed_recent_interior)
     spans: list[tuple[int, int]] = []
     for iv in cov_intervals:
-        if iv.status != "PROVIDER_GAP" or iv.truncated or iv.end_ts > recent_cutoff:
+        if iv.status != "PROVIDER_GAP" or iv.truncated:
+            continue
+        if not (iv.end_ts <= recent_cutoff or (iv.start_ts, iv.end_ts) in confirmed_set):
             continue
         start_ts = (
             max(iv.start_ts, window_start) if window_start is not None else iv.start_ts
@@ -483,6 +491,15 @@ class ContractFeedRuntime:
     unhealed_gap_buckets: dict[str, set[int]] = field(default_factory=dict)
     subscribed_at_utc: int | None = None
     coverage_heal_seq: int = 0
+    interior_lineage_lock: threading.Lock = field(default_factory=threading.Lock)
+    interior_lineage_epoch: int = 0
+    recent_interior_omission_first_seen: dict[
+        tuple[int, int], tuple[float, int, int, int, int]
+    ] = field(default_factory=dict)
+    recent_interior_omission_confirmed: dict[
+        tuple[int, int], tuple[float, int, int, int, int]
+    ] = field(default_factory=dict)
+    interior_fetch_seq: int = 0
     last_135m_close_utc: int | None = None
     scanner_bootstrapped: bool = False
     last_trade_utc: int | None = None
@@ -4440,7 +4457,11 @@ class LiveFeedService:
         task_name_prefix: str,
     ) -> None:
         self._latch_overflow_storage_unhealthy()
-        c_state.local_overflowed = True
+        with c_state.interior_lineage_lock:
+            c_state.local_overflowed = True
+            c_state.interior_lineage_epoch += 1
+            c_state.recent_interior_omission_first_seen.clear()
+            c_state.recent_interior_omission_confirmed.clear()
         target_tfs = self._overflow_saturation_target_tfs(intervals)
         batch_items: list[tuple[StorageDatasetKey, int, int, str | None, int, int]] = []
         target_keys: list[StorageDatasetKey] = []
@@ -4849,7 +4870,11 @@ class LiveFeedService:
         eff_now: int | None = None,
     ) -> None:
         self._queue_overflow_count += 1
-        c_state.local_overflowed = True
+        with c_state.interior_lineage_lock:
+            c_state.local_overflowed = True
+            c_state.interior_lineage_epoch += 1
+            c_state.recent_interior_omission_first_seen.clear()
+            c_state.recent_interior_omission_confirmed.clear()
         c_state.unresolved_gaps += 1
         ref_now, eff_ts, ts_hint = self._resolve_overflow_timestamps(tick, eff_now, self._clock)
         self._mark_overflow_bucket_gap(
@@ -4883,7 +4908,11 @@ class LiveFeedService:
         ):
             self._recovery_overflowed = True
         if c_state is not None:
-            c_state.local_overflowed = True
+            with c_state.interior_lineage_lock:
+                c_state.local_overflowed = True
+                c_state.interior_lineage_epoch += 1
+                c_state.recent_interior_omission_first_seen.clear()
+                c_state.recent_interior_omission_confirmed.clear()
             c_state.unresolved_gaps += 1
             ref_now, eff_ts, _ = self._resolve_overflow_timestamps(tick, eff_now, self._clock)
             self._record_overflow_affected_and_persist(
@@ -6221,26 +6250,43 @@ class LiveFeedService:
             for iv in cov_1m
             if iv.status in ("CORRUPTED", "TRUNCATED")
         ]
+        with c_state.interior_lineage_lock:
+            confirmed_t2_set = (
+                set()
+                if c_state.local_overflowed
+                else set(c_state.recent_interior_omission_confirmed.keys())
+            )
         old_pg_1m = [
             (iv.start_ts, iv.end_ts)
             for iv in cov_1m
-            if iv.status == "PROVIDER_GAP" and iv.end_ts <= recent_cutoff
+            if iv.status == "PROVIDER_GAP"
+            and not iv.truncated
+            and (iv.end_ts <= recent_cutoff or (iv.start_ts, iv.end_ts) in confirmed_t2_set)
         ]
         recent_pg_1m = [
             (iv.start_ts, iv.end_ts)
             for iv in cov_1m
-            if iv.status == "PROVIDER_GAP" and iv.end_ts > recent_cutoff
+            if iv.status == "PROVIDER_GAP"
+            and (
+                iv.truncated
+                or (
+                    iv.end_ts > recent_cutoff
+                    and (iv.start_ts, iv.end_ts) not in confirmed_t2_set
+                )
+            )
         ]
 
         restored_1m = c_state.unhealed_gap_buckets.get("1m")
         if restored_1m:
             kept_1m: set[int] = set()
+            affected_1m = c_state.affected_intervals.get("1m", ())
             for b in restored_1m:
-                if b >= recent_cutoff:
-                    kept_1m.add(b)
-                    continue
                 _, b_end = bucket_bounds(b, "1m", root_symbol=c_state.root_symbol)
                 overlaps_def = any(s < b_end and e > b for s, e in defective_1m)
+                overlaps_aff = any(s < b_end and e > b for s, e in affected_1m)
+                if overlaps_aff and b_end > recent_cutoff:
+                    kept_1m.add(b)
+                    continue
                 covered_old_pg = not overlaps_def and any(
                     s <= b and b_end <= e for s, e in old_pg_1m
                 )
@@ -6268,7 +6314,7 @@ class LiveFeedService:
             pg_htf = [
                 (iv.start_ts, iv.end_ts)
                 for iv in cov_htf
-                if iv.status == "PROVIDER_GAP"
+                if iv.status == "PROVIDER_GAP" and not iv.truncated
             ]
             kept_htf: set[int] = set()
             for b_htf in restored_htf:
@@ -6366,6 +6412,8 @@ class LiveFeedService:
         self._ensure_generation(
             expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
         )
+        with c_state.interior_lineage_lock:
+            start_lineage_epoch = c_state.interior_lineage_epoch
         key = StorageDatasetKey("topstepx", c_state.live_mode, cid, tf)
         wm = await self._sqlite.get_watermark(key)
         self._ensure_generation(
@@ -6483,6 +6531,7 @@ class LiveFeedService:
                 expected_gen=expected_gen,
             )
 
+        unhealed_htf_starts: list[int] = []
         if tf == "1m" and align_for_higher_tfs:
             for htf in align_for_higher_tfs:
                 htf_sec = timeframe_seconds(htf)
@@ -6537,6 +6586,22 @@ class LiveFeedService:
         open_bucket_unhealed = unhealed_start is not None and unhealed_start >= closed_end
         if unhealed_start is not None and not open_bucket_unhealed:
             backfill_start = min(backfill_start, unhealed_start)
+        left_pad_floor = max(
+            DEFAULT_MIN_BAR_TIMESTAMP,
+            eff_now - (self._initial_backfill_bars * timeframe_seconds(tf)),
+        )
+        if (
+            tf == "1m"
+            and (
+                bool(unhealed_htf_starts)
+                or (unhealed_start is not None and not open_bucket_unhealed)
+            )
+            and backfill_start - 60 >= left_pad_floor
+            and has_open_session_in_range(
+                backfill_start - 60, backfill_start, root_symbol=c_state.root_symbol
+            )
+        ):
+            backfill_start = max(left_pad_floor, backfill_start - 60)
 
         backfill_end = max(eff_now, backfill_start + timeframe_seconds(tf))
         open_bucket_utc_ts = bucket_open_utc(eff_now, tf)
@@ -6757,10 +6822,18 @@ class LiveFeedService:
             if failed_sub_spans:
                 had_gap = True
                 c_state.unresolved_gaps += len(failed_sub_spans)
+                if tf == "1m":
+                    with c_state.interior_lineage_lock:
+                        c_state.recent_interior_omission_first_seen.clear()
+                        c_state.recent_interior_omission_confirmed.clear()
                 for fs_s, _fs_e in failed_sub_spans:
                     self._record_gap_bucket(c_state, tf, fs_s)
 
             if gap_from_rest_issues:
+                if tf == "1m":
+                    with c_state.interior_lineage_lock:
+                        c_state.recent_interior_omission_first_seen.clear()
+                        c_state.recent_interior_omission_confirmed.clear()
                 self._record_gap_bucket(c_state, tf, backfill_start)
 
             # Consume pending ticks only after all awaits so superseding never drops buffered ticks.
@@ -7005,6 +7078,8 @@ class LiveFeedService:
                 )
 
         non_blocking_gap_spans: tuple[tuple[int, int], ...] = ()
+        ancient_non_blocking_gap_spans: tuple[tuple[int, int], ...] = ()
+        recent_interior_non_blocking_spans: tuple[tuple[int, int], ...] = ()
         clean_spans: list[tuple[int, int]] = []
         blocking_missing: list[int] = []
         if not superseded_by_newer_fence and not gap_from_rest_issues:
@@ -7048,29 +7123,251 @@ class LiveFeedService:
                         self._clear_healed_gap_buckets(c_state, tf, c_s, c_e)
                 else:
                     had_gap = True
+                    if tf == "1m":
+                        with c_state.interior_lineage_lock:
+                            c_state.recent_interior_omission_first_seen.clear()
+                            c_state.recent_interior_omission_confirmed.clear()
             else:
                 _release_single_tf_active_repair()
                 await _write_closed_to_persist()
 
+            post_cov_rows_early = (
+                await self._sqlite.get_coverage_intervals(key) if tf == "1m" else []
+            )
+            defective_after_early = (
+                [
+                    (r.start_ts, r.end_ts)
+                    for r in post_cov_rows_early
+                    if r.status in ("CORRUPTED", "TRUNCATED")
+                ]
+                if tf == "1m"
+                else []
+            )
+            if tf == "1m":
+                c_state.interior_fetch_seq += 1
+                cur_fetch_seq = c_state.interior_fetch_seq
+                now_mono_t2 = self._mono_clock()
+                cur_global_gen = expected_gen
+                cur_contract_gen = (
+                    expected_contract_gen
+                    if expected_contract_gen is not None
+                    else c_state.generation
+                )
+                with c_state.interior_lineage_lock:
+                    inflight_overflowed = (
+                        c_state.local_overflowed
+                        or c_state.interior_lineage_epoch != start_lineage_epoch
+                    )
+                    if (
+                        inflight_overflowed
+                        or had_gap
+                        or in_window_discarded
+                        or post_window_discarded
+                    ):
+                        c_state.recent_interior_omission_first_seen.clear()
+                        c_state.recent_interior_omission_confirmed.clear()
+                    for _store in (
+                        c_state.recent_interior_omission_first_seen,
+                        c_state.recent_interior_omission_confirmed,
+                    ):
+                        for _k in list(_store.keys()):
+                            _fs_mono, _fseq, _ggen, _cgen, _lepoch = _store[_k]
+                            if (
+                                (now_mono_t2 - _fs_mono) > _RECENT_1M_GAP_BLOCK_WINDOW_SEC
+                                or _ggen != cur_global_gen
+                                or cur_contract_gen < _cgen
+                                or _lepoch != start_lineage_epoch
+                            ):
+                                _store.pop(_k, None)
+                        if len(_store) > _MAX_TRACKED_INTERIOR_OMISSIONS:
+                            for _k in sorted(_store, key=lambda k: _store[k][0])[
+                                : len(_store) - _MAX_TRACKED_INTERIOR_OMISSIONS
+                            ]:
+                                _store.pop(_k, None)
+                    for _cs, _ce in clean_spans:
+                        for _store in (
+                            c_state.recent_interior_omission_first_seen,
+                            c_state.recent_interior_omission_confirmed,
+                        ):
+                            for _k in list(_store.keys()):
+                                if _cs < _k[1] and _ce > _k[0]:
+                                    _store.pop(_k, None)
+
             if missing_buckets and not had_gap:
                 if tf == "1m" and not in_window_discarded and not post_window_discarded:
                     recent_cutoff = closed_end - _RECENT_1M_GAP_BLOCK_WINDOW_SEC
-                    non_blocking_missing: list[int] = []
-                    for b in missing_buckets:
-                        _, b_end = bucket_bounds(b, "1m", root_symbol=c_state.root_symbol)
-                        if b_end > recent_cutoff or page_res.truncated or any(
-                            s < b_end and e > b for s, e in pre_repair_defective_spans
-                        ):
-                            blocking_missing.append(b)
-                        else:
-                            non_blocking_missing.append(b)
-                    non_blocking_gap_spans = tuple(
-                        _group_contiguous_bucket_spans(
-                            non_blocking_missing, "1m", root_symbol=c_state.root_symbol
+                    all_defective_1m = [*pre_repair_defective_spans, *defective_after_early]
+                    complete_1m_starts = {
+                        evt.bar.time
+                        for evt in recon.closed_bars
+                        if backfill_start <= evt.bar.time <= closed_end - 60
+                        and any(
+                            cs <= evt.bar.time and evt.bar.time + 60 <= ce
+                            for cs, ce in clean_spans
                         )
+                    }
+                    persisted_complete_1m = [
+                        (r.start_ts, r.end_ts)
+                        for r in post_cov_rows_early
+                        if r.status == "COMPLETE" and r.start_ts < r.end_ts
+                    ]
+                    max_complete_start = (
+                        max(complete_1m_starts) if complete_1m_starts else None
+                    )
+                    missing_runs = _group_contiguous_bucket_spans(
+                        missing_buckets, "1m", root_symbol=c_state.root_symbol
+                    )
+                    ancient_runs: list[tuple[int, int]] = []
+                    candidate_t2_runs: list[
+                        tuple[tuple[int, int], tuple[float, int, int, int, int]]
+                    ] = []
+                    blocked_runs: list[tuple[int, int]] = []
+                    with c_state.interior_lineage_lock:
+                        inflight_overflowed = (
+                            c_state.local_overflowed
+                            or c_state.interior_lineage_epoch != start_lineage_epoch
+                        )
+                        for r_s, r_e in missing_runs:
+                            if page_res.truncated or page_res.provider_gap or any(
+                                ds < r_e and de > r_s for ds, de in all_defective_1m
+                            ):
+                                c_state.recent_interior_omission_first_seen.pop(
+                                    (r_s, r_e), None
+                                )
+                                c_state.recent_interior_omission_confirmed.pop(
+                                    (r_s, r_e), None
+                                )
+                                blocked_runs.append((r_s, r_e))
+                                continue
+                            if r_e <= recent_cutoff:
+                                ancient_runs.append((r_s, r_e))
+                                continue
+                            if inflight_overflowed:
+                                blocked_runs.append((r_s, r_e))
+                                continue
+                            left_in_window = (r_s - 60) in complete_1m_starts
+                            left_in_persisted = not any(
+                                ds < r_s and de > (r_s - 60)
+                                for ds, de in all_defective_1m
+                            ) and any(
+                                cs <= (r_s - 60) and r_s <= ce
+                                for cs, ce in persisted_complete_1m
+                            )
+                            left_session_break = not has_open_session_in_range(
+                                r_s - 60, r_s, root_symbol=c_state.root_symbol
+                            )
+                            left_proven = (
+                                left_in_window or left_in_persisted or left_session_break
+                            )
+                            right_proven = (
+                                max_complete_start is not None and r_e <= max_complete_start
+                            )
+                            run_ok = 0 < (r_e - r_s) <= _MAX_RECENT_INTERIOR_1M_GAP_SEC
+                            full_covered = backfill_start <= r_s and r_e <= closed_end
+                            if not (full_covered and left_proven and right_proven and run_ok):
+                                c_state.recent_interior_omission_first_seen.pop(
+                                    (r_s, r_e), None
+                                )
+                                c_state.recent_interior_omission_confirmed.pop(
+                                    (r_s, r_e), None
+                                )
+                                blocked_runs.append((r_s, r_e))
+                                continue
+                            prev_rec = c_state.recent_interior_omission_first_seen.get(
+                                (r_s, r_e)
+                            )
+                            if (
+                                prev_rec is not None
+                                and prev_rec[1] < cur_fetch_seq
+                                and prev_rec[4] == start_lineage_epoch
+                                and (now_mono_t2 - prev_rec[0])
+                                >= _INTERIOR_1M_GAP_RECHECK_DELAY_SEC
+                            ):
+                                candidate_t2_runs.append(
+                                    (
+                                        (r_s, r_e),
+                                        (
+                                            prev_rec[0],
+                                            cur_fetch_seq,
+                                            cur_global_gen,
+                                            cur_contract_gen,
+                                            start_lineage_epoch,
+                                        ),
+                                    )
+                                )
+                            else:
+                                if prev_rec is None:
+                                    c_state.recent_interior_omission_first_seen[
+                                        (r_s, r_e)
+                                    ] = (
+                                        now_mono_t2,
+                                        cur_fetch_seq,
+                                        cur_global_gen,
+                                        cur_contract_gen,
+                                        start_lineage_epoch,
+                                    )
+                                blocked_runs.append((r_s, r_e))
+
+                        persisted_recent_pgap = [
+                            (max(r.start_ts, recent_cutoff), min(r.end_ts, closed_end))
+                            for r in post_cov_rows_early
+                            if r.status == "PROVIDER_GAP"
+                            and r.end_ts > recent_cutoff
+                            and r.start_ts < closed_end
+                        ]
+                        confirmed_recent = [
+                            (max(s, recent_cutoff), min(e, closed_end))
+                            for (s, e) in c_state.recent_interior_omission_confirmed
+                            if e > recent_cutoff and s < closed_end
+                        ]
+                        cand_recent = [
+                            (max(s, recent_cutoff), min(e, closed_end))
+                            for (s, e), _ in candidate_t2_runs
+                            if e > recent_cutoff and s < closed_end
+                        ]
+                        union_recent = _coalesce_spans(
+                            [*persisted_recent_pgap, *confirmed_recent, *cand_recent]
+                        )
+                        total_recent_sec = sum(e - s for s, e in union_recent)
+                        confirmed_t2_runs: list[tuple[int, int]] = []
+                        if (
+                            inflight_overflowed
+                            or total_recent_sec > _MAX_AGGREGATE_RECENT_INTERIOR_1M_GAP_SEC
+                        ):
+                            for _store in (
+                                c_state.recent_interior_omission_first_seen,
+                                c_state.recent_interior_omission_confirmed,
+                            ):
+                                for _k in [k for k in _store if k[1] > recent_cutoff]:
+                                    _store.pop(_k, None)
+                            for (r_s, r_e), _ in candidate_t2_runs:
+                                blocked_runs.append((r_s, r_e))
+                        else:
+                            for (r_s, r_e), _rec in candidate_t2_runs:
+                                c_state.recent_interior_omission_confirmed[(r_s, r_e)] = _rec
+                                c_state.recent_interior_omission_first_seen[(r_s, r_e)] = _rec
+                                confirmed_t2_runs.append((r_s, r_e))
+                        for _store in (
+                            c_state.recent_interior_omission_first_seen,
+                            c_state.recent_interior_omission_confirmed,
+                        ):
+                            if len(_store) > _MAX_TRACKED_INTERIOR_OMISSIONS:
+                                for _k in sorted(_store, key=lambda k: _store[k][0])[
+                                    : len(_store) - _MAX_TRACKED_INTERIOR_OMISSIONS
+                                ]:
+                                    _store.pop(_k, None)
+
+                    ancient_non_blocking_gap_spans = tuple(ancient_runs)
+                    recent_interior_non_blocking_spans = tuple(confirmed_t2_runs)
+                    non_blocking_gap_spans = tuple(
+                        _coalesce_spans([*ancient_runs, *confirmed_t2_runs])
                     )
                     for nb_s, nb_e in non_blocking_gap_spans:
                         self._clear_healed_gap_buckets(c_state, "1m", nb_s, nb_e)
+                    for b in missing_buckets:
+                        _, b_end = bucket_bounds(b, "1m", root_symbol=c_state.root_symbol)
+                        if any(rs <= b and b_end <= re for rs, re in blocked_runs):
+                            blocking_missing.append(b)
                     if blocking_missing:
                         if not had_gap:
                             had_gap = True
@@ -7114,10 +7411,54 @@ class LiveFeedService:
                     c_s <= recon.last_closed_bar_time and wm_bucket_end <= c_e
                     for c_s, c_e in clean_spans
                 ):
-                    updated_wm = await self._sqlite.upsert_watermark(
-                        key, recon.last_closed_bar_time
-                    )
-                    c_state.watermarks[tf] = updated_wm.last_closed_bar_time
+                    if tf == "1m":
+                        with c_state.interior_lineage_lock:
+                            needs_t2_guard = (
+                                bool(recent_interior_non_blocking_spans)
+                                or bool(c_state.recent_interior_omission_confirmed)
+                                or c_state.local_overflowed
+                                or c_state.interior_lineage_epoch != start_lineage_epoch
+                            )
+                        if needs_t2_guard:
+                            @contextlib.contextmanager
+                            def _wm_commit_guard_cm() -> Iterator[bool]:
+                                with c_state.interior_lineage_lock:
+                                    yield (
+                                        not c_state.local_overflowed
+                                        and c_state.interior_lineage_epoch == start_lineage_epoch
+                                    )
+
+                            try:
+                                updated_wm = await self._sqlite.upsert_watermark(
+                                    key,
+                                    recon.last_closed_bar_time,
+                                    commit_guard_cm=_wm_commit_guard_cm,
+                                )
+                            except Exception:
+                                with c_state.interior_lineage_lock:
+                                    c_state.recent_interior_omission_confirmed.clear()
+                                raise
+                        else:
+                            updated_wm = await self._sqlite.upsert_watermark(
+                                key, recon.last_closed_bar_time
+                            )
+                        if updated_wm is None:
+                            had_gap = True
+                            with c_state.interior_lineage_lock:
+                                c_state.recent_interior_omission_first_seen.clear()
+                                c_state.recent_interior_omission_confirmed.clear()
+                            if recent_interior_non_blocking_spans:
+                                self._record_gap_bucket(
+                                    c_state, "1m", recent_interior_non_blocking_spans[0][0]
+                                )
+                        else:
+                            c_state.watermarks[tf] = updated_wm.last_closed_bar_time
+                    else:
+                        updated_wm = await self._sqlite.upsert_watermark(
+                            key, recon.last_closed_bar_time
+                        )
+                        if updated_wm is not None:
+                            c_state.watermarks[tf] = updated_wm.last_closed_bar_time
 
             post_cov_rows = await self._sqlite.get_coverage_intervals(key)
             defective_after = [
@@ -7125,7 +7466,9 @@ class LiveFeedService:
                 for r in post_cov_rows
                 if r.status in ("CORRUPTED", "TRUNCATED")
             ]
-            qualified_non_blocking = _subtract_spans(non_blocking_gap_spans, defective_after)
+            qualified_non_blocking = _subtract_spans(
+                ancient_non_blocking_gap_spans, defective_after
+            )
             if qualified_non_blocking:
                 fence_guard = self._make_write_fence_guard(
                     expected_gen=expected_gen,
@@ -7234,6 +7577,7 @@ class LiveFeedService:
                 and not blocking_missing
                 and not in_window_discarded
                 and not failed_sub_spans
+                and (tf != "1m" or not recent_interior_non_blocking_spans)
                 and (not has_unknown_floor or backfill_start <= stream_floor)
             )
             did_retire = False
@@ -7265,6 +7609,10 @@ class LiveFeedService:
         elif superseded_by_newer_fence:
             _release_single_tf_active_repair()
             had_gap = True
+            if tf == "1m":
+                with c_state.interior_lineage_lock:
+                    c_state.recent_interior_omission_first_seen.clear()
+                    c_state.recent_interior_omission_confirmed.clear()
         else:
             if issues:
                 try:
@@ -7368,12 +7716,24 @@ class LiveFeedService:
             if effective_open_bar is recon.open_bar
             else replace(recon, open_bar=effective_open_bar)
         )
+        if tf == "1m":
+            with c_state.interior_lineage_lock:
+                handoff_nb_spans = (
+                    ancient_non_blocking_gap_spans
+                    if (
+                        c_state.local_overflowed
+                        or c_state.interior_lineage_epoch != start_lineage_epoch
+                    )
+                    else non_blocking_gap_spans
+                )
+        else:
+            handoff_nb_spans = non_blocking_gap_spans
         return (
             had_gap,
             backfill_start,
             effective_recon,
             bool(recon.closed_bars),
-            non_blocking_gap_spans,
+            handoff_nb_spans,
         )
 
     async def _recover_higher_timeframes_from_1m(
@@ -7437,28 +7797,48 @@ class LiveFeedService:
             if htf in c_state.unhealed_gap_starts
         )
         min_htf_start = min(htf_candidates)
-        cached_1m = await self._parquet.read_bars(
+        closed_1m_end = latest_closed_bucket_end_utc(
+            eff_now, "1m", root_symbol=c_state.root_symbol
+        )
+        cov_1m = await self._sqlite.get_coverage_intervals(key_1m)
+        _ensure_htf_gen()
+        with c_state.interior_lineage_lock:
+            confirmed_t2_1m = (
+                ()
+                if c_state.local_overflowed
+                else tuple(c_state.recent_interior_omission_confirmed.keys())
+            )
+        cached_1m_raw = await self._parquet.read_bars(
             key_1m,
             start_ts=min_htf_start,
             end_ts=eff_now,
             include_provisional=False,
         )
         _ensure_htf_gen()
+        excluded_cached_1m_spans = _coalesce_spans(
+            [
+                (iv.start_ts, iv.end_ts)
+                for iv in cov_1m
+                if iv.status in ("CORRUPTED", "TRUNCATED", "PROVIDER_GAP")
+                and iv.start_ts < iv.end_ts
+            ]
+        )
+        cached_1m = [
+            b
+            for b in cached_1m_raw
+            if not any(s <= b.time < e for s, e in excluded_cached_1m_spans)
+        ]
         merged_1m: dict[int, OHLCVBar] = {b.time: b for b in cached_1m}
         for evt in recon_1m.closed_bars:
             merged_1m[evt.bar.time] = evt.bar
         all_closed_1m = [merged_1m[t] for t in sorted(merged_1m)]
         open_1m_bar = recon_1m.open_bar.bar if recon_1m.open_bar is not None else None
 
-        closed_1m_end = latest_closed_bucket_end_utc(
-            eff_now, "1m", root_symbol=c_state.root_symbol
-        )
-        cov_1m = await self._sqlite.get_coverage_intervals(key_1m)
-        _ensure_htf_gen()
         persisted_non_blocking_1m_spans = _persisted_non_blocking_1m_spans(
             cov_1m,
             closed_1m_end=closed_1m_end,
             window_start=min_htf_start,
+            confirmed_recent_interior=confirmed_t2_1m,
         )
         effective_non_blocking_1m_spans = _coalesce_spans(
             [*non_blocking_1m_gap_spans, *persisted_non_blocking_1m_spans]
@@ -7470,12 +7850,27 @@ class LiveFeedService:
             for iv in cov_1m
             if iv.status in ("CORRUPTED", "TRUNCATED") and iv.start_ts < iv.end_ts
         ]
+        verified_recent_interior_pgap_1m = [
+            (iv.start_ts, iv.end_ts)
+            for iv in cov_1m
+            if iv.status == "PROVIDER_GAP"
+            and iv.start_ts < iv.end_ts
+            and not iv.truncated
+            and iv.end_ts > recent_cutoff_1m
+            and (iv.start_ts, iv.end_ts) in confirmed_t2_1m
+        ]
         blocking_pgap_1m = [
             (iv.start_ts, iv.end_ts)
             for iv in cov_1m
             if iv.status == "PROVIDER_GAP"
             and iv.start_ts < iv.end_ts
-            and (iv.truncated or iv.end_ts > recent_cutoff_1m)
+            and (
+                iv.truncated
+                or (
+                    iv.end_ts > recent_cutoff_1m
+                    and (iv.start_ts, iv.end_ts) not in confirmed_t2_1m
+                )
+            )
         ]
         verified_ancient_pgap_1m = [
             (iv.start_ts, iv.end_ts)
@@ -7555,7 +7950,7 @@ class LiveFeedService:
                     now_utc=eff_now,
                     root_symbol=c_state.root_symbol,
                     covered_start_utc=covered_start_utc,
-                    excused_1m_gap_spans=effective_non_blocking_1m_spans,
+                    excused_1m_gap_spans=verified_ancient_pgap_1m,
                 )
                 if (
                     self._late_tick_grace_sec > 0
@@ -8559,13 +8954,14 @@ class LiveFeedService:
                 b < htf_closed_end for b in c_state.unhealed_gap_buckets.get(htf, ())
             )
             htf_open_snap = htf_open_snapshots[htf]
-            htf_open_1m_verified = True
+            htf_open_1m_verified_strict = True
+            htf_open_1m_ordinary_eligible = True
             cur_open_span = self._current_open_bucket_span(
                 key_htf, closed_end_ts=htf_closed_end, now_utc=htf_flush_now
             )
             if cur_open_span is not None:
                 cur_open, _cur_end = cur_open_span
-                htf_open_1m_verified = (
+                base_open_1m_ok = (
                     covered_start_utc is not None
                     and covered_start_utc <= cur_open
                     and not any(s < closed_1m_end and e > cur_open for s, e in defective_1m)
@@ -8574,16 +8970,25 @@ class LiveFeedService:
                         s < closed_1m_end and e > cur_open for s, e in unexcused_missing
                     )
                 )
-                if htf_open_1m_verified and closed_1m_end > cur_open:
+                has_open_tier2_1m = any(
+                    s < closed_1m_end and e > cur_open
+                    for s, e in verified_recent_interior_pgap_1m
+                )
+                htf_open_1m_ordinary_eligible = base_open_1m_ok
+                htf_open_1m_verified_strict = base_open_1m_ok and not has_open_tier2_1m
+                if base_open_1m_ok and closed_1m_end > cur_open:
                     cur_missing_1m = await self._sqlite.compute_missing_ranges(
                         key_1m, cur_open, closed_1m_end
                     )
                     _ensure_htf_gen()
                     if _subtract_spans(cur_missing_1m, effective_non_blocking_1m_spans):
-                        htf_open_1m_verified = False
+                        htf_open_1m_ordinary_eligible = False
+                        htf_open_1m_verified_strict = False
+                    elif _subtract_spans(cur_missing_1m, verified_ancient_pgap_1m):
+                        htf_open_1m_verified_strict = False
             if (
                 htf_clean
-                and htf_open_1m_verified
+                and htf_open_1m_ordinary_eligible
                 and not htf_has_closed_unhealed_gap
                 and not c_state.local_overflowed
             ):
@@ -8597,12 +9002,15 @@ class LiveFeedService:
                         now_utc=htf_flush_now,
                     )
                 )
-                if (
-                    unclosed_corrupted_htf
-                    or unclosed_htf_spans
-                    or htf_open_snap.target_spans
+                htf_open_snap_empty = not (
+                    htf_open_snap.target_spans
                     or htf_open_snap.journal_seqs
                     or htf_open_snap.startup_fence_ids
+                )
+                if htf_open_1m_verified_strict and (
+                    unclosed_corrupted_htf
+                    or unclosed_htf_spans
+                    or not htf_open_snap_empty
                 ):
                     _ensure_htf_gen()
                     retired_htf_open_spans = await self._retire_open_bucket_versioned(
@@ -8636,7 +9044,20 @@ class LiveFeedService:
                     not c_state.local_overflowed
                     and not defective_htf
                     and not blocking_pgap_htf
-                    and (not unclosed_htf_spans or bool(retired_htf_open_spans))
+                    and (
+                        (not unclosed_htf_spans and htf_open_snap_empty)
+                        or bool(retired_htf_open_spans)
+                    )
+                    and (
+                        htf_open_1m_verified_strict
+                        or (
+                            htf_open_snap_empty
+                            and not unclosed_corrupted_htf
+                            and not unclosed_htf_spans
+                            and not pending_fences_htf
+                            and not c_state.affected_intervals.get(htf)
+                        )
+                    )
                 ):
                     self._prune_open_bucket_gaps(
                         c_state,
@@ -8668,6 +9089,7 @@ class LiveFeedService:
                 htf_clean
                 and not defective_htf
                 and not blocking_pgap_htf
+                and not verified_recent_interior_pgap_1m
                 and not c_state.unhealed_gap_starts.get(htf)
             )
             did_retire_htf = False
@@ -10579,7 +11001,12 @@ class LiveFeedService:
         expected_global_gen, expected_contract_gen = (
             self._bump_contract_generation_and_cancel_live_tasks(c_state)
         )
-        c_state.local_overflowed = False
+        with c_state.interior_lineage_lock:
+            if c_state.local_overflowed:
+                c_state.interior_lineage_epoch += 1
+                c_state.recent_interior_omission_first_seen.clear()
+                c_state.recent_interior_omission_confirmed.clear()
+            c_state.local_overflowed = False
         c_state.state = "RECOVERING"
         self.bump_forming_rev(c_state.contract_id, c_state.live_mode)
         self._recompute_aggregate_state()
@@ -10607,7 +11034,12 @@ class LiveFeedService:
         if len(targets) == 1:
             return self._launch_contract_recovery(targets[0], reason="watchdog_degraded_retry")
         for c_state in targets:
-            c_state.local_overflowed = False
+            with c_state.interior_lineage_lock:
+                if c_state.local_overflowed:
+                    c_state.interior_lineage_epoch += 1
+                    c_state.recent_interior_omission_first_seen.clear()
+                    c_state.recent_interior_omission_confirmed.clear()
+                c_state.local_overflowed = False
             c_state.state = "RECOVERING"
             self.bump_forming_rev(c_state.contract_id, c_state.live_mode)
         self._recompute_aggregate_state()
@@ -11269,7 +11701,12 @@ class LiveFeedService:
                 c_state.corrupt_commit_pending = False
                 c_state.persist_busy = False
                 c_state.in_flight_persist_batch = ()
-                c_state.local_overflowed = False
+                with c_state.interior_lineage_lock:
+                    if c_state.local_overflowed:
+                        c_state.interior_lineage_epoch += 1
+                        c_state.recent_interior_omission_first_seen.clear()
+                        c_state.recent_interior_omission_confirmed.clear()
+                    c_state.local_overflowed = False
             self._clear_stream_hold_state()
             self._live_persist_busy = False
 
