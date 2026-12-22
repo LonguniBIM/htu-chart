@@ -649,6 +649,16 @@ def test_snapshot_calendar_features_parity_and_rejection(tmp_path: Path) -> None
     assert empty_snap_manifest["domains"]["calendar"]["file_count"] == 1
     assert empty_snap_manifest["domains"]["features"]["presence"] == "EMPTY"
 
+    # Corrupt valid EMPTY file digest MUST be rejected (before pub3 prunes pub1 snapshots)
+    empty_cal = cfg.mirror_dir / "snapshots" / m_empty.snapshot_id / "calendar" / "calendar_events.json"
+    assert empty_cal.is_file()
+    orig_empty_bytes = empty_cal.read_bytes()
+    empty_cal.write_text('{"events": []} ', encoding="utf-8")
+    with pytest.raises(BackupError, match="Size mismatch|SHA-256 mismatch"):
+        verify_snapshot_directory(cfg.mirror_dir / "snapshots" / m_empty.snapshot_id)
+    empty_cal.write_bytes(orig_empty_bytes)
+    verify_snapshot_directory(cfg.mirror_dir / "snapshots" / m_empty.snapshot_id)
+
     # Mirror prune rebuild preserves all 8 domains on active snapshot
     pub2 = publish_generation(cfg, datasets=_sample_inputs(t0, 45), capture_horizon_utc=t0 + 2700, run_id="r2")
     pub3 = publish_generation(cfg, datasets=_sample_inputs(t0, 60), capture_horizon_utc=t0 + 3600, run_id="r3")
@@ -784,13 +794,6 @@ def test_snapshot_calendar_features_parity_and_rejection(tmp_path: Path) -> None
             snapshot_id=m3.snapshot_id,
         )
     rogue_file.unlink()
-
-    # Corrupt valid EMPTY file digest MUST be rejected
-    empty_cal = cfg.mirror_dir / "snapshots" / m_empty.snapshot_id / "calendar" / "calendar_events.json"
-    if empty_cal.is_file():
-        empty_cal.write_text('{"events": []} ', encoding="utf-8")
-        with pytest.raises(BackupError, match="Size mismatch|SHA-256 mismatch"):
-            verify_snapshot_directory(cfg.mirror_dir / "snapshots" / m_empty.snapshot_id)
 
     # GDrive export + independent confirm_remote_gdrive => full 8-domain parity + disarmed!
     exp = export_to_gdrive(cfg, generation_id=pub3.generation_id)
@@ -1458,3 +1461,118 @@ def test_daily_sync_stage_exit_matrix_and_ram_retry(
     assert CAMPAIGN_ID_BT7H_V3_FUT_2027Q1 in sent_msgs[0]
     assert CAMPAIGN_ID_BT7H_V3_FX_2027Q1 not in sent_msgs[0]
     assert r_part.milestone_alerts.metadata["per_campaign_results"][CAMPAIGN_ID_BT7H_V3_FX_2027Q1]["status"] == "SUPPRESSED_CAMPAIGN_UNVERIFIED"
+
+
+def test_first_activation_arms_fresh_state_and_dispatches_once(tmp_path: Path) -> None:
+    """Contract: initialize_first_activation_dispatch() atomically sets lifecycle_mode='FRESH_ACTIVE',
+    post_restore_dispatch_armed=True, and rearm_receipt_sha256=None in ops/shadow_capture_state.json
+    so a fresh Gate 3 warehouse dispatches a ready v3 milestone once without manual JSON editing.
+    Defect caught: R1B-P1-001 (fresh warehouse left disarmed after first activation).
+    """
+    cfg = _make_cfg(tmp_path)
+    _seed_v3_campaigns_for_alerts(
+        cfg,
+        fut_outcomes=30,
+        fx_outcomes=0,
+        armed=False,
+        gen_id="gen_fresh",
+        commit_id="c_fresh",
+        receipt_sha="stale_old_sha",
+    )
+    # Remove any prior manual arming flags; verify initialize_first_activation_dispatch sets them
+    state_before = json.loads(shadow_state_path(cfg).read_text(encoding="utf-8"))
+    state_before.pop("lifecycle_mode", None)
+    state_before.pop("post_restore_dispatch_armed", None)
+    state_before.pop("rearm_receipt_sha256", None)
+    _atomic_write_json(shadow_state_path(cfg), state_before)
+
+    initialize_first_activation_dispatch(cfg, warehouse_id="wh_fresh", activated_at_utc=1798761600)
+    state_after = json.loads(shadow_state_path(cfg).read_text(encoding="utf-8"))
+    assert state_after["lifecycle_mode"] == "FRESH_ACTIVE"
+    assert state_after["post_restore_dispatch_armed"] is True
+    assert state_after["rearm_receipt_sha256"] is None
+    assert state_after["campaigns"][CAMPAIGN_ID_BT7H_V3_FUT_2027Q1]["acknowledged_commit_id"] == "c_fresh"
+
+    sent: list[str] = []
+    r1 = evaluate_and_dispatch_milestone_alerts(
+        cfg,
+        env={"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"},
+        telegram_sender=lambda _t, _c, txt, _u: sent.append(txt) or ChannelDispatchOutcome("telegram", "SENT"),
+        toast_sender=lambda *_a: ChannelDispatchOutcome("windows_toast", "SENT"),
+        enable_shadow_capture=True,
+        current_shadow_status="COMPLETED",
+        current_campaign_results={
+            CAMPAIGN_ID_BT7H_V3_FUT_2027Q1: {"verified": True, "commit_id": "c_fresh"},
+        },
+        active_generation_id="gen_fresh",
+    )
+    assert r1.status == "ALERTED"
+    assert r1.triggered_milestones == ("S01_READY",)
+    assert len(sent) == 1
+
+
+def test_quiesce_at_seq_zero_rearm_writes_instance_init_at_seq_one(tmp_path: Path) -> None:
+    """Contract: Quiescing a pre-activation fence (term_seq==0) and re-arming with baseline (None, 0, 'GENESIS')
+    appends record_type='INSTANCE_INIT' at seq=1 and passes subsequent reconcile_fence_with_journal().
+    Defect caught: R1B-P1-002 (writing INSTANCE_HANDOFF at seq=1 caused permanent journal validation failure).
+    """
+    cfg = _make_cfg(tmp_path)
+    q = quiesce_dispatch_for_rollback(cfg)
+    assert q["quiesced"] is True
+    assert q["terminal_global_claim_seq"] == 0
+
+    receipt = rearm_post_restore_dispatch(
+        cfg,
+        restored_snapshot_id="snap_zero",
+        restored_warehouse_id="wh_zero_restored",
+        baseline_tuple=(None, 0, "GENESIS"),
+    )
+    assert receipt["baseline_global_claim_seq"] == 0
+    assert receipt["terminal_global_claim_seq"] == 0
+
+    journal_lines = [
+        json.loads(line)
+        for line in claims_journal_path(cfg).read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(journal_lines) == 1
+    assert journal_lines[0]["global_claim_seq"] == 1
+    assert journal_lines[0]["record_type"] == "INSTANCE_INIT"
+    assert journal_lines[0]["prev_entry_sha256"] == "GENESIS"
+    assert journal_lines[0]["rearm_receipt_sha256"] == receipt["rearm_receipt_sha256"]
+
+    reconciled = reconcile_fence_with_journal(cfg)
+    assert reconciled["terminal_global_claim_seq"] == 1
+    assert reconciled["quiesced"] is False
+    assert reconciled["active_dispatch_instance_id"] == receipt["new_dispatch_instance_id"]
+    assert reconciled["active_warehouse_id"] == "wh_zero_restored"
+    assert reconciled["active_rearm_receipt_sha256"] == receipt["rearm_receipt_sha256"]
+
+    # Also verify SEC-OPS-PATH-001 traversal rejection on ops_files keys
+    bad_snap = tmp_path / "bad_ops_snap"
+    bad_snap.mkdir()
+    body = {
+        "schema_version": "bt7h.archive.research_snapshot_manifest.v1",
+        "generation_id": "g1",
+        "generation_manifest_sha256": "0" * 64,
+        "baseline_dispatch_instance_id": None,
+        "baseline_global_claim_seq": 0,
+        "baseline_entry_sha256": "GENESIS",
+        "domains": {
+            d: {"presence": "ABSENT", "file_count": 0, "record_count": 0, "files": []}
+            for d in ("generations", "finalizations", "calendar", "rollovers", "policies", "features", "sim", "eval")
+        },
+        "ops_files": {
+            "../escape.json": {"presence": "POPULATED", "sha256": "0" * 64, "size_bytes": 1},
+        },
+    }
+    import hashlib
+
+    sha = hashlib.sha256(
+        json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    (bad_snap / "research_snapshot_manifest.json").write_text(
+        json.dumps({**body, "snapshot_manifest_sha256": sha, "snapshot_id": f"g1__{sha[:12]}"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(BackupError, match="Unsafe relative path"):
+        verify_snapshot_directory(bad_snap)

@@ -463,6 +463,9 @@ def verify_snapshot_directory(
     for rel_path, o_info in ops_files.items():
         if not isinstance(o_info, dict):
             raise BackupError(f"Invalid ops_files entry for {rel_path!r}")
+        rel_obj = Path(str(rel_path))
+        if rel_obj.is_absolute() or ".." in rel_obj.parts:
+            raise BackupError(f"Unsafe relative path in snapshot ops_files: {rel_path!r}")
         if o_info.get("presence") == "ABSENT":
             continue
         abs_path = root_dir / rel_path

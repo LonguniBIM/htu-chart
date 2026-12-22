@@ -577,12 +577,20 @@ def reconcile_fence_with_journal(
             seq = int(entry["global_claim_seq"])
             rec_type = entry["record_type"]
             if rec_type == "INSTANCE_INIT":
+                receipt_sha_opt = entry.get("rearm_receipt_sha256")
+                next_epoch = (
+                    int(fence["fence_epoch"]) + 1
+                    if receipt_sha_opt or fence.get("quiesced")
+                    else 1
+                )
                 fence = {
                     "schema_version": FENCE_STATE_SCHEMA_VERSION,
-                    "fence_epoch": 1,
+                    "fence_epoch": next_epoch,
                     "active_dispatch_instance_id": str(entry["new_dispatch_instance_id"]),
                     "active_warehouse_id": str(entry["warehouse_id"]),
-                    "active_rearm_receipt_sha256": None,
+                    "active_rearm_receipt_sha256": (
+                        str(receipt_sha_opt) if receipt_sha_opt is not None else None
+                    ),
                     "quiesced": False,
                     "quiesced_at_utc": None,
                     "terminal_global_claim_seq": 1,
@@ -675,6 +683,14 @@ def initialize_first_activation_dispatch(
             "terminal_entry_sha256": str(init_entry["entry_sha256"]),
         }
         _atomic_write_json(dispatch_fence_state_path(config), new_fence)
+        shadow_state = _load_shadow_state_raw(config)
+        updated_shadow_state = {
+            **shadow_state,
+            "lifecycle_mode": "FRESH_ACTIVE",
+            "post_restore_dispatch_armed": True,
+            "rearm_receipt_sha256": None,
+        }
+        _atomic_write_json(_shadow_state_path(config), updated_shadow_state)
         return new_fence
 
     if _lock_held:
@@ -956,20 +972,35 @@ def rearm_post_restore_dispatch(
         _atomic_write_json(r_path, receipt)
 
         handoff_seq = term_seq + 1
-        handoff_entry = _append_journal_entry(
-            claims_journal_path(config),
-            {
-                "record_type": "INSTANCE_HANDOFF",
-                "global_claim_seq": handoff_seq,
-                "prev_entry_sha256": term_sha,
-                "prev_dispatch_instance_id": fence["active_dispatch_instance_id"],
-                "new_dispatch_instance_id": new_instance_id,
-                "restored_warehouse_id": wh_id,
-                "restored_snapshot_id": snap_id,
-                "rearm_receipt_sha256": receipt_sha,
-                "handoff_at_utc": ts,
-            },
-        )
+        if term_seq == 0:
+            handoff_entry = _append_journal_entry(
+                claims_journal_path(config),
+                {
+                    "record_type": "INSTANCE_INIT",
+                    "global_claim_seq": 1,
+                    "prev_entry_sha256": GENESIS_HASH,
+                    "new_dispatch_instance_id": new_instance_id,
+                    "warehouse_id": wh_id,
+                    "activated_at_utc": ts,
+                    "restored_snapshot_id": snap_id,
+                    "rearm_receipt_sha256": receipt_sha,
+                },
+            )
+        else:
+            handoff_entry = _append_journal_entry(
+                claims_journal_path(config),
+                {
+                    "record_type": "INSTANCE_HANDOFF",
+                    "global_claim_seq": handoff_seq,
+                    "prev_entry_sha256": term_sha,
+                    "prev_dispatch_instance_id": fence["active_dispatch_instance_id"],
+                    "new_dispatch_instance_id": new_instance_id,
+                    "restored_warehouse_id": wh_id,
+                    "restored_snapshot_id": snap_id,
+                    "rearm_receipt_sha256": receipt_sha,
+                    "handoff_at_utc": ts,
+                },
+            )
         new_fence = {
             "schema_version": FENCE_STATE_SCHEMA_VERSION,
             "fence_epoch": int(fence["fence_epoch"]) + 1,

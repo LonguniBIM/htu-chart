@@ -453,14 +453,16 @@ def run_daily_sync(
         else:
             if shadow_stage.status != "STOPPED_RESOURCE_GUARD" and enable_shadow_capture and shadow_report is None:
                 shadow_stage = _skipped_stage("STOPPED_RESOURCE_GUARD", str(exc))
-            mirror_stage = _skipped_stage(
-                "SKIPPED",
-                f"Skipped heavy backup after post-start ResourceGuardError: {exc}",
-            )
-            gdrive_stage = _skipped_stage(
-                "SKIPPED",
-                "Skipped heavy backup after post-start ResourceGuardError",
-            )
+            if mirror_stage.status in {"NOT_STARTED", "SKIPPED"}:
+                mirror_stage = _skipped_stage(
+                    "SKIPPED",
+                    f"Skipped heavy backup after post-start ResourceGuardError: {exc}",
+                )
+            if gdrive_stage.status in {"NOT_STARTED", "SKIPPED"}:
+                gdrive_stage = _skipped_stage(
+                    "SKIPPED",
+                    "Skipped heavy backup after post-start ResourceGuardError",
+                )
             milestone_stage = _skipped_stage(
                 "SKIPPED",
                 "Suppressed after post-start ResourceGuardError",
