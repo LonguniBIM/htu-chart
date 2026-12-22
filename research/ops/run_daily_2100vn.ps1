@@ -11,7 +11,8 @@ param(
     [string]$PythonExe = "D:\01_DCMvn\Workspace\Lightchart\bt7h-research-venv\Scripts\python.exe",
     [switch]$HealGaps,
     [switch]$SkipMirror,
-    [switch]$SkipGDriveExport
+    [switch]$SkipGDriveExport,
+    [switch]$EnableShadowCapture
 )
 
 $ErrorActionPreference = "Stop"
@@ -33,6 +34,7 @@ $argsList = @("-m", "research.ops.daily_sync")
 if ($HealGaps) { $argsList += "--heal-gaps" }
 if ($SkipMirror) { $argsList += "--skip-mirror" }
 if ($SkipGDriveExport) { $argsList += "--skip-gdrive-export" }
+if ($EnableShadowCapture) { $argsList += "--enable-shadow-capture" }
 
 Push-Location -LiteralPath $RepoRoot
 try {

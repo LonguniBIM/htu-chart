@@ -17,7 +17,12 @@ from typing import Any
 import psutil
 
 from research.archive.backup import BackupError, export_to_gdrive, mirror_warehouse_to_local
-from research.archive.cli import DEFAULT_CONTRACTS, DEFAULT_TIMEFRAMES, run_sync
+from research.archive.cli import (
+    DEFAULT_CONTRACTS,
+    DEFAULT_TIMEFRAMES,
+    discover_archive_contracts,
+    run_sync,
+)
 from research.archive.config import (
     ArchiveConfig,
     ConfigError,
@@ -614,7 +619,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gdrive-dir", default=None)
     parser.add_argument("--source-data-dir", default=None)
     parser.add_argument("--external-alert-dir", default=None)
-    parser.add_argument("--contracts", default=",".join(DEFAULT_CONTRACTS))
+    parser.add_argument(
+        "--contracts",
+        default=None,
+        help=(
+            "Comma-separated contract IDs; defaults to dynamic 7-root discovery "
+            "(fallback DEFAULT_CONTRACTS)"
+        ),
+    )
     parser.add_argument("--timeframes", default=",".join(DEFAULT_TIMEFRAMES))
     parser.add_argument("--capture-horizon-utc", type=int, default=None)
     parser.add_argument("--heal-gaps", action="store_true")
@@ -643,7 +655,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"error": "ConfigError", "detail": str(exc)}), file=sys.stderr)
         return EXIT_ERROR
 
-    contracts = [c.strip() for c in args.contracts.split(",") if c.strip()]
+    parsed_contracts = (
+        [c.strip() for c in args.contracts.split(",") if c.strip()]
+        if args.contracts is not None
+        else []
+    )
+    if parsed_contracts:
+        contracts = parsed_contracts
+    else:
+        discovered = discover_archive_contracts(
+            config.source_data_dir,
+            provider="topstepx",
+            live_mode=False,
+        )
+        contracts = list(discovered) if discovered else list(DEFAULT_CONTRACTS)
     timeframes = [t.strip() for t in args.timeframes.split(",") if t.strip()]
     receipt = run_daily_sync(
         config,

@@ -13,10 +13,16 @@ param(
     [string]$TriggerTime = "21:00",
     [string]$RepoRoot = "D:\01_DCMvn\Workspace\Lightchart\topstep-chart-app",
     [string]$PythonExe = "D:\01_DCMvn\Workspace\Lightchart\bt7h-research-venv\Scripts\python.exe",
-    [string]$LauncherScript = "D:\01_DCMvn\Workspace\Lightchart\topstep-chart-app\research\ops\run_daily_2100vn.ps1"
+    [string]$LauncherScript = "D:\01_DCMvn\Workspace\Lightchart\topstep-chart-app\research\ops\run_daily_2100vn.ps1",
+    [switch]$EnableShadowCapture
 )
 
 $ErrorActionPreference = "Stop"
+
+$actionArguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$LauncherScript`" -RepoRoot `"$RepoRoot`" -PythonExe `"$PythonExe`""
+if ($EnableShadowCapture) {
+    $actionArguments += " -EnableShadowCapture"
+}
 
 $spec = [ordered]@{
     schema_version          = "bt7h.ops.scheduler_spec.v1"
@@ -33,8 +39,9 @@ $spec = [ordered]@{
     repo_root               = $RepoRoot
     python_exe              = $PythonExe
     launcher_script         = $LauncherScript
+    enable_shadow_capture   = [bool]$EnableShadowCapture
     action_execute          = "powershell.exe"
-    action_arguments        = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$LauncherScript`" -RepoRoot `"$RepoRoot`" -PythonExe `"$PythonExe`""
+    action_arguments        = $actionArguments
 }
 
 if ($Mode -eq "DryRun") {
