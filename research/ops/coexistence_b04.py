@@ -62,9 +62,13 @@ class B04CoexistenceReport:
     p95_latency_delta_ms: float
     p95_latency_increase_pct: float
     max_allowed_p95_increase_pct: float
+    min_available_ram_bytes: int | None = None
 
     def to_payload(self) -> dict[str, Any]:
         return asdict(self)
+
+
+_UNSET_SAMPLES: Any = object()
 
 
 def _percentile(values: Sequence[float], pct: float) -> float:
@@ -78,28 +82,37 @@ def _percentile(values: Sequence[float], pct: float) -> float:
 def _probe_loop(
     probe_url: str,
     *,
-    sample_count: int,
+    sample_count: int | None,
     interval_sec: float,
     timeout_sec: float,
     stop_event: threading.Event | None = None,
     min_samples: int = 1,
+    min_ram_box: list[int] | None = None,
 ) -> LatencyStats:
     latencies_ms: list[float] = []
     ok_count = 0
     drop_count = 0
 
+    def _record_ram() -> None:
+        if min_ram_box is None:
+            return
+        avail = int(psutil.virtual_memory().available)
+        if avail < min_ram_box[0]:
+            min_ram_box[0] = avail
+
     with httpx.Client(timeout=timeout_sec) as client:
         idx = 0
         while True:
             if stop_event is None:
-                if idx >= sample_count:
+                if sample_count is not None and idx >= sample_count:
                     break
             else:
                 if stop_event.is_set() and idx >= min_samples:
                     break
-                if idx >= sample_count:
+                if sample_count is not None and idx >= sample_count:
                     break
 
+            _record_ram()
             t0 = time.perf_counter()
             try:
                 resp = client.get(probe_url)
@@ -116,6 +129,7 @@ def _probe_loop(
             if interval_sec > 0:
                 time.sleep(interval_sec)
 
+    _record_ram()
     return LatencyStats(
         samples=idx,
         ok_samples=ok_count,
@@ -170,7 +184,8 @@ def run_b04_coexistence_benchmark(
     *,
     batch_fn: Callable[[], Any] | None = None,
     baseline_samples: int = 25,
-    concurrent_max_samples: int = 60,
+    concurrent_max_samples: int | None = 60,
+    max_concurrent_samples: int | None = _UNSET_SAMPLES,
     min_concurrent_samples: int = 20,
     probe_interval_sec: float = 0.02,
     probe_timeout_sec: float = 2.0,
@@ -180,6 +195,12 @@ def run_b04_coexistence_benchmark(
     """Measure live app baseline vs concurrent research batch coexistence (IG-09 / B04)."""
     polars_threads = verify_polars_thread_pool()
     workload = _default_bounded_research_workload if batch_fn is None else batch_fn
+    eff_max_concurrent: int | None = (
+        concurrent_max_samples
+        if max_concurrent_samples is _UNSET_SAMPLES
+        else max_concurrent_samples
+    )
+    min_ram_box = [int(psutil.virtual_memory().available)]
 
     # Warmup 2 probes to stabilize connection/DNS/loopback
     _probe_loop(probe_url, sample_count=2, interval_sec=0.01, timeout_sec=probe_timeout_sec)
@@ -189,6 +210,7 @@ def run_b04_coexistence_benchmark(
         sample_count=baseline_samples,
         interval_sec=probe_interval_sec,
         timeout_sec=probe_timeout_sec,
+        min_ram_box=min_ram_box,
     )
 
     stop_event = threading.Event()
@@ -206,25 +228,36 @@ def run_b04_coexistence_benchmark(
                     peak_rss = max(peak_rss, int(res["peak_rss_bytes"]))
                 if "polars_max_threads" in res:
                     polars_threads = int(res["polars_max_threads"])
+                if "min_available_ram_bytes" in res and res["min_available_ram_bytes"] is not None:
+                    avail_child = int(res["min_available_ram_bytes"])
+                    if avail_child < min_ram_box[0]:
+                        min_ram_box[0] = avail_child
         except Exception as exc:
             batch_errors.append(exc)
         finally:
             batch_dur_box[0] = round(time.perf_counter() - t_start, 6)
             peak_rss = max(peak_rss, int(psutil.Process(os.getpid()).memory_info().rss))
+            avail_end = int(psutil.virtual_memory().available)
+            if avail_end < min_ram_box[0]:
+                min_ram_box[0] = avail_end
             stop_event.set()
 
     worker = threading.Thread(target=_run_batch, name="bt7h-b04-batch", daemon=True)
     worker.start()
     concurrent = _probe_loop(
         probe_url,
-        sample_count=concurrent_max_samples,
+        sample_count=eff_max_concurrent,
         interval_sec=probe_interval_sec,
         timeout_sec=probe_timeout_sec,
         stop_event=stop_event,
         min_samples=min_concurrent_samples,
+        min_ram_box=min_ram_box,
     )
     worker.join(timeout=30.0)
     peak_rss = max(peak_rss, int(psutil.Process(os.getpid()).memory_info().rss))
+    avail_final = int(psutil.virtual_memory().available)
+    if avail_final < min_ram_box[0]:
+        min_ram_box[0] = avail_final
 
     added_drops = concurrent.disconnect_or_error_count - baseline.disconnect_or_error_count
     p95_delta_ms = round(concurrent.p95_ms - baseline.p95_ms, 4)
@@ -272,7 +305,18 @@ def run_b04_coexistence_benchmark(
         p95_latency_delta_ms=p95_delta_ms,
         p95_latency_increase_pct=p95_increase_pct,
         max_allowed_p95_increase_pct=max_p95_increase_pct,
+        min_available_ram_bytes=min_ram_box[0],
     )
+
+
+def _parse_optional_max_samples(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned in {"none", "unbounded", "0"}:
+        return None
+    val = int(cleaned)
+    return None if val <= 0 else val
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -283,6 +327,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--probe-url", default="http://127.0.0.1:8001/api/status")
     parser.add_argument("--baseline-samples", type=int, default=25)
     parser.add_argument("--concurrent-max-samples", type=int, default=60)
+    parser.add_argument("--max-concurrent-samples", default=None)
     parser.add_argument("--min-concurrent-samples", type=int, default=20)
     parser.add_argument("--probe-interval-sec", type=float, default=0.02)
     parser.add_argument("--output-json", default=None)
@@ -292,10 +337,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    eff_max = (
+        _parse_optional_max_samples(args.max_concurrent_samples)
+        if args.max_concurrent_samples is not None
+        else args.concurrent_max_samples
+    )
     report = run_b04_coexistence_benchmark(
         args.probe_url,
         baseline_samples=args.baseline_samples,
-        concurrent_max_samples=args.concurrent_max_samples,
+        max_concurrent_samples=eff_max,
         min_concurrent_samples=args.min_concurrent_samples,
         probe_interval_sec=args.probe_interval_sec,
     )

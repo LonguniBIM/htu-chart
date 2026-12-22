@@ -1114,3 +1114,97 @@ def test_missing_action_outcomes_dedup_cols_fails_closed_schema_degraded(tmp_pat
     assert res.triggered_milestones == ()
     assert tg_calls == []
     assert not (cfg.ops_dir / "milestone_alerts_sent.json").exists()
+
+
+def test_v3_multi_campaign_causal_15m_rollover_scoping(tmp_path: Path) -> None:
+    """Contract: v3 progress scopes rollovers strictly to campaign.root_symbols, timeframe='15m', source_kind='native',
+    ledger_available_at_utc <= capture_horizon_utc, latest revision_seq, and COUNT(DISTINCT (root_symbol, old, new)).
+    Defect caught: Counting 1m rollovers, FX rollovers inside FUT campaign, or future-dated ledger revisions.
+    """
+    from research.eval.campaign import build_v3_fut_campaign, build_v3_fx_campaign
+    from research.features.policies import (
+        POLICY_ID_CHAMPION_V3_FUT,
+        POLICY_ID_CHAMPION_V3_FX,
+        build_v3_policy_records,
+    )
+
+    cfg = _make_cfg(tmp_path)
+    policies = {p.policy_id: p for p in build_v3_policy_records(now_utc=1798761600)}
+    fut_camp = build_v3_fut_campaign(
+        data_manifest_sha256="manifest_sha",
+        champion_policy_sha256=policies[POLICY_ID_CHAMPION_V3_FUT].policy_spec_sha256,
+        activated_at_utc=1798761600,
+        now_utc=1798761600,
+    )
+    fx_camp = build_v3_fx_campaign(
+        data_manifest_sha256="manifest_sha",
+        champion_policy_sha256=policies[POLICY_ID_CHAMPION_V3_FX].policy_spec_sha256,
+        activated_at_utc=1798761600,
+        now_utc=1798761600,
+    )
+    cfg.catalog_dir.mkdir(parents=True, exist_ok=True)
+    conn = open_catalog(cfg.duckdb_path, read_only=False)
+    try:
+        ensure_archive_schema(conn)
+        for camp in (fut_camp, fx_camp):
+            d = camp.to_catalog_dict()
+            conn.execute(
+                """
+                INSERT INTO evaluation_campaigns (
+                    campaign_id, campaign_name, status, profile_id, data_manifest_sha256,
+                    schema_version, champion_policy_id, champion_policy_sha256,
+                    challenger_policy_ids_json, excluded_windows_json,
+                    eligibility_policy_json, eligibility_policy_sha256,
+                    wr_representation, retention_denominator_selector, paired_block_unit_selector,
+                    mandatory_completeness_check, policy_complete, frozen_at_utc, created_at_utc,
+                    provider, live_mode, source_kind, archive_timeframe, root_symbols_json,
+                    activated_at_utc, campaign_end_utc
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    d["campaign_id"], d["campaign_name"], d["status"], d["profile_id"],
+                    d["data_manifest_sha256"], d["schema_version"], d["champion_policy_id"],
+                    d["champion_policy_sha256"], d["challenger_policy_ids_json"],
+                    d["excluded_windows_json"], d["eligibility_policy_json"],
+                    d["eligibility_policy_sha256"], d["wr_representation"],
+                    d["retention_denominator_selector"], d["paired_block_unit_selector"],
+                    d["mandatory_completeness_check"], d["policy_complete"],
+                    d["frozen_at_utc"], d["created_at_utc"], d["provider"], d["live_mode"],
+                    d["source_kind"], d["archive_timeframe"], d["root_symbols_json"],
+                    d["activated_at_utc"], d["campaign_end_utc"],
+                ],
+            )
+        r_ts = int(datetime(2027, 3, 12, 12, 0, tzinfo=UTC).timestamp())
+        conn.execute(
+            """
+            INSERT INTO contract_rollover_ledger (
+                provider, live_mode, root_symbol, timeframe, source_kind, roll_seq, revision_seq,
+                old_contract_id, new_contract_id, roll_decision_utc, ledger_available_at_utc,
+                roll_status, missing_overlap_policy, policy_version, pre_roll_buffer_sec, reason
+            )
+            VALUES
+                -- Valid FUT 15m roll (duplicated under roll_seq 2 -> distinct count must be 1)
+                ('topstepx', FALSE, 'MES', '15m', 'native', 1, 1, 'H27', 'M27', ?, ?, 'COMMITTED', 'INELIGIBLE', 'v1', 86400, 'ok'),
+                ('topstepx', FALSE, 'MES', '15m', 'native', 2, 1, 'H27', 'M27', ?, ?, 'COMPLETED', 'INELIGIBLE', 'v1', 86400, 'dup'),
+                -- Invalid timeframe '1m' (must be excluded)
+                ('topstepx', FALSE, 'MNQ', '1m', 'native', 1, 1, 'H27', 'M27', ?, ?, 'COMMITTED', 'INELIGIBLE', 'v1', 86400, 'wrong_tf'),
+                -- Future ledger_available_at_utc (must be excluded at cutoff r_ts + 3600)
+                ('topstepx', FALSE, 'MYM', '15m', 'native', 1, 1, 'H27', 'M27', ?, ?, 'COMMITTED', 'INELIGIBLE', 'v1', 86400, 'future'),
+                -- Valid FX 15m roll (must count ONLY for FX campaign)
+                ('topstepx', FALSE, '6E', '15m', 'native', 1, 1, 'H27', 'M27', ?, ?, 'COMMITTED', 'INELIGIBLE', 'v1', 86400, 'fx')
+            """,
+            [
+                r_ts, r_ts + 60,
+                r_ts, r_ts + 60,
+                r_ts, r_ts + 60,
+                r_ts, r_ts + 86400,
+                r_ts, r_ts + 60,
+            ],
+        )
+    finally:
+        conn.close()
+
+    progs = {p.campaign_id: p for p in ma.compute_all_v3_campaign_progress(cfg.duckdb_path, observation_cutoff_utc=r_ts + 3600)}
+    assert progs[fut_camp.campaign_id].rolls_completed == 1
+    assert progs[fx_camp.campaign_id].rolls_completed == 1

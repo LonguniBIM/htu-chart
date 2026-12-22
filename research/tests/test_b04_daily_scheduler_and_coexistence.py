@@ -269,3 +269,42 @@ def test_wp2a_install_scheduler_ps1_dryrun_spec() -> None:
     assert spec["duckdb_memory_limit"] == "2GiB"
     assert spec["rss_stop_threshold"] == "4GiB"
     assert "bt7h-research-venv" in spec["python_exe"]
+
+
+def test_b04_unbounded_concurrent_samples_and_min_available_ram() -> None:
+    """Contract: max_concurrent_samples=None probes past legacy cap 60 until stop_event is set and records min_available_ram_bytes.
+    Defect caught: Truncating long B04 coexistence runs at 60 samples or omitting minimum OS RAM telemetry.
+    """
+
+    class _FastHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok"}')
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _FastHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    url = f"http://127.0.0.1:{port}/api/status"
+
+    try:
+        report = run_b04_coexistence_benchmark(
+            url,
+            batch_fn=lambda: {"min_available_ram_bytes": 123_456_789},
+            baseline_samples=3,
+            max_concurrent_samples=None,
+            min_concurrent_samples=65,
+            probe_interval_sec=0.0,
+            max_p95_increase_pct=500.0,
+        )
+        assert report.concurrent.samples >= 65
+        assert report.min_available_ram_bytes is not None
+        assert report.min_available_ram_bytes <= 123_456_789
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -109,6 +109,24 @@ def _verify_committed_manifest_files(
                 raise RecoveryError(f"{gen_id} {ds['rel_path']}: file SHA-256 mismatch")
 
 
+def read_all_catalog_inputs(
+    config: ArchiveConfig,
+) -> dict[str, Any]:
+    """Read all 7 non-generation catalog input domains matching ``recover_warehouse()`` 1-to-1."""
+    try:
+        return {
+            "finalizations": _read_finalization_records(config),
+            "calendar_events": _read_calendar_event_records(config),
+            "rollovers": _read_rollover_records(config),
+            "policies": _read_policy_records(config),
+            "causal_features": _read_causal_feature_records(config),
+            "sim_records": _read_sim_records(config),
+            "eval_records": _read_eval_records(config),
+        }
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, ValueError) as exc:
+        raise RecoveryError(f"Corrupt catalog domain input encountered: {exc}") from exc
+
+
 def _append_recovery_log(
     config: ArchiveConfig,
     *,
@@ -155,13 +173,14 @@ def recover_warehouse(
             raise RecoveryError(f"Corrupt committed manifest.json encountered: {exc}") from exc
 
         _verify_committed_manifest_files(config, entries)
-        finalizations = _read_finalization_records(config)
-        calendar_events = _read_calendar_event_records(config)
-        rollovers = _read_rollover_records(config)
-        policies = _read_policy_records(config)
-        causal_features = _read_causal_feature_records(config)
-        sim_records = _read_sim_records(config)
-        eval_records = _read_eval_records(config)
+        catalog_inputs = read_all_catalog_inputs(config)
+        finalizations = catalog_inputs["finalizations"]
+        calendar_events = catalog_inputs["calendar_events"]
+        rollovers = catalog_inputs["rollovers"]
+        policies = catalog_inputs["policies"]
+        causal_features = catalog_inputs["causal_features"]
+        sim_records = catalog_inputs["sim_records"]
+        eval_records = catalog_inputs["eval_records"]
         committed_ids = tuple(str(m["generation_id"]) for m, _, _ in entries)
 
         existing_ptr = _read_current_pointer(config)
