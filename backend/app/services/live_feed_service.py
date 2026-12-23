@@ -17,7 +17,7 @@ from bisect import bisect_left, bisect_right
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -30,6 +30,7 @@ from app.engine.bar_aggregator import (
 from app.engine.bt7h_signals import (
     DEFECTIVE_COVERAGE_STATUSES,
     bar_intersects_ranges,
+    expected_open_sub_buckets,
     filter_clean_closed_bars,
     resample_complete_buckets,
 )
@@ -74,7 +75,11 @@ from app.storage.executor_arbiter import (
     with_offload_class,
 )
 from app.storage.parquet_store import ParquetStore
-from app.storage.publication import PairedRepairAbortedError, _StoragePublicationCoordinator
+from app.storage.publication import (
+    PairedRepairAbortedError,
+    ScopedStamp,
+    _StoragePublicationCoordinator,
+)
 from app.storage.sqlite_store import (
     CoverageInterval,
     CoverageStatus,
@@ -126,6 +131,114 @@ _HTF_15M_ALIGNED_TFS: frozenset[str] = frozenset(
     {"15m", "45m", "1h", "135m", "4h", "405m", "1d"}
 )
 _SCANNER_15M_DERIVED_HTFS: tuple[str, ...] = ("45m", "1h", "135m", "4h", "405m", "1d")
+_INTRADAY_15M_DERIVED_HTFS: tuple[str, ...] = ("45m", "1h", "135m", "4h", "405m")
+_MAX_15M_DERIVED_BARRIER_REPAIRS_PER_PASS = 8
+_MAX_15M_DERIVED_DISCOVERY_BUCKETS_PER_PASS = 64
+_MAX_15M_DERIVED_SOURCE_PARQUET_BYTES = 16 * 1024 * 1024
+_ACTIVE_REPAIR_REASONS: tuple[str, ...] = ("repair_in_progress", "derived_15m_barrier_repair")
+_STRICT_LANE_REPAIR_REASONS: tuple[str, ...] = (
+    "derived_15m_barrier_repair",
+    "abandoned_derived_15m_barrier_repair",
+)
+
+
+@dataclass(frozen=True)
+class TargetRepairReceipt:
+    """Immutable receipt minted atomically at qualifying target repair commit."""
+
+    key: StorageDatasetKey
+    committed_spans: tuple[tuple[int, int], ...]
+    cutoff_ts: int
+    target_scoped_stamp: ScopedStamp
+    coverage_snapshot: tuple[int, int]
+    fence_seq: int
+    applicable_journal_seqs: tuple[tuple[str, int], ...] = ()
+    applicable_fence_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class _Derived15mHealResult:
+    has_remaining_barriers: bool
+    healed_buckets: int
+    deferred_intents: int
+
+
+def _receipt_union_covers_spans(
+    key: StorageDatasetKey,
+    receipts: Sequence[TargetRepairReceipt],
+    target_spans: Sequence[tuple[int, int]],
+) -> bool:
+    """Return True iff receipts for key cover 100% of normalized target_spans."""
+    norm_target = _coalesce_spans([(int(s), int(e)) for s, e in target_spans if int(s) < int(e)])
+    if not norm_target or not receipts:
+        return False
+    covered: list[tuple[int, int]] = []
+    for r in receipts:
+        if r.key != key or not r.committed_spans:
+            return False
+        if max(e for _, e in r.committed_spans) > r.cutoff_ts:
+            return False
+        covered.extend((int(s), int(e)) for s, e in r.committed_spans if int(s) < int(e))
+    return not _subtract_spans_fast(norm_target, covered)
+
+
+def _split_span_to_cme_buckets(
+    span_s: int,
+    span_e: int,
+    tf: str,
+    *,
+    root_symbol: str | None,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Return (open_cme_buckets, closed_session_spans) overlapping [span_s, span_e)."""
+    if span_s >= span_e:
+        return [], []
+    open_buckets: list[tuple[int, int]] = []
+    closed_spans: list[tuple[int, int]] = []
+    cur_open, _ = bucket_bounds(span_s, tf, root_symbol=root_symbol)
+    step = timeframe_seconds(tf)
+    seen: set[int] = set()
+    cursor = cur_open
+    while cursor < span_e:
+        b_open, b_end = bucket_bounds(cursor, tf, root_symbol=root_symbol)
+        if b_open in seen or b_end <= b_open:
+            cursor += step
+            continue
+        seen.add(b_open)
+        if b_end > span_s and b_open < span_e:
+            if has_open_session_in_range(b_open, b_end, root_symbol=root_symbol):
+                open_buckets.append((b_open, b_end))
+            else:
+                closed_spans.append((max(span_s, b_open), min(span_e, b_end)))
+        nxt = first_bucket_open_at_or_after(b_end, tf)
+        cursor = nxt if nxt > cursor else b_end
+    return open_buckets, closed_spans
+
+
+def _collect_closed_session_spans(
+    start_ts: int,
+    end_ts: int,
+    *,
+    root_symbol: str | None,
+) -> list[tuple[int, int]]:
+    """Collect closed CME Globex break intervals inside [start_ts, end_ts)."""
+    if start_ts >= end_ts:
+        return []
+    open_sessions: list[tuple[int, int]] = []
+    first_td = session_trading_date(start_ts)
+    last_td = session_trading_date(end_ts - 1)
+    cursor = first_td
+    while cursor <= last_td:
+        schedule = get_session_schedule(cursor, root_symbol=root_symbol)
+        if (
+            schedule.close_utc is not None
+            and schedule.open_utc < end_ts
+            and schedule.close_utc > start_ts
+        ):
+            open_sessions.append(
+                (max(start_ts, schedule.open_utc), min(end_ts, schedule.close_utc))
+            )
+        cursor += timedelta(days=1)
+    return _subtract_spans_fast([(start_ts, end_ts)], open_sessions)
 
 
 def _subtract_spans(
@@ -472,6 +585,7 @@ class _UnknownFloorSnapshot:
 
     journal_seqs: dict[str, int]
     sqlite_fence_ids: frozenset[int]
+    sqlite_fence_bounds: dict[int, tuple[int, int, str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -531,6 +645,10 @@ class ContractFeedRuntime:
     next_bucket_episode_seq: int = 0
     abandoned_repair_cursor: int = 0
     abandoned_repair_cooldowns: dict[tuple[str, int, int], float] = field(
+        default_factory=dict
+    )
+    derived_15m_barrier_cursor: int = 0
+    derived_15m_barrier_cooldowns: dict[tuple[str, int, int], float] = field(
         default_factory=dict
     )
 
@@ -1742,12 +1860,24 @@ class LiveFeedService:
                 and str(entry.get("timeframe", "")) == key.timeframe
             )
 
+    def _snapshot_journal_entry_seqs_for_stream(self, key: StorageDatasetKey) -> dict[str, int]:
+        with self._journal_io_lock:
+            return {
+                eid: int(entry.get("entry_seq", 0))
+                for eid, entry in self._journal_entries.items()
+                if str(entry.get("provider", "topstepx")) == key.provider
+                and bool(entry.get("live_mode")) is bool(key.live_mode)
+                and str(entry.get("contract_id", "")).upper() == key.contract_id
+                and str(entry.get("timeframe", "")) == key.timeframe
+            }
+
     async def _journal_retire_resolved_for_stream(
         self,
         key: StorageDatasetKey,
         resolved_spans: Sequence[tuple[int, int]],
         *,
         allowed_entry_ids: Collection[str] | None = None,
+        expected_entry_seqs: Mapping[str, int] | None = None,
     ) -> int:
         merged_resolved = self._merge_spans(resolved_spans)
         if not merged_resolved:
@@ -1776,6 +1906,10 @@ class LiveFeedService:
                         or str(entry.get("timeframe", "")) != key.timeframe
                     ):
                         continue
+                    if expected_entry_seqs is not None:
+                        exp_seq = expected_entry_seqs.get(eid)
+                        if exp_seq is None or int(entry.get("entry_seq", 0)) != int(exp_seq):
+                            continue
                     es = int(entry["interval_start"])
                     ee = int(entry["interval_end"])
                     if any(rs <= es and re >= ee for rs, re in merged_resolved):
@@ -1787,6 +1921,178 @@ class LiveFeedService:
                 }
                 self._journal_delete_if_empty_or_write_locked(remaining)
                 return len(to_retire)
+
+    def _retire_finite_journal_with_receipts_sync(
+        self,
+        *,
+        key: StorageDatasetKey,
+        entry_ids_to_seqs: Mapping[str, int],
+        required_spans: Sequence[tuple[int, int]],
+        receipts: Sequence[TargetRepairReceipt],
+    ) -> bool:
+        """Step 1 retirement boundary (L1 -> L2 -> L3 -> L4, zero await)."""
+        if not _receipt_union_covers_spans(key, receipts, required_spans):
+            return False
+        req_pairs = {(str(eid), int(seq)) for eid, seq in entry_ids_to_seqs.items()}
+        if not req_pairs:
+            return False
+        for r in receipts:
+            if not req_pairs.issubset(set(r.applicable_journal_seqs)):
+                return False
+        coord = self._coordinator
+        if coord is None:
+            return False
+        norm_req = _coalesce_spans([(int(s), int(e)) for s, e in required_spans if int(s) < int(e)])
+        if not norm_req:
+            return False
+        stamp_reqs = [(r.key, r.cutoff_ts) for r in receipts]
+        exp_stamp = tuple(r.target_scoped_stamp[0] for r in receipts)
+        with coord.get_quality_thread_lock(key):  # L1
+            with self._sqlite._lock:  # L2
+                conn = self._sqlite._ensure_conn_locked()
+                hard = conn.execute(
+                    """
+                    SELECT 1 FROM coverage_intervals
+                    WHERE provider = ? AND live_mode = ?
+                      AND contract_id = ? AND timeframe = ?
+                      AND status IN ('CORRUPTED', 'TRUNCATED') AND start_ts < end_ts
+                    LIMIT 1
+                    """,
+                    self._sqlite._key_params(key),
+                ).fetchone()
+                if hard is not None:
+                    return False
+                verified = self._sqlite._get_verified_complete_spans_locked(conn, key)
+                if _subtract_spans_fast(norm_req, verified):
+                    return False
+                union_s = norm_req[0][0]
+                union_e = norm_req[-1][1]
+                max_rc_seq = max(r.coverage_snapshot[0] for r in receipts)
+                max_rc_upd = max(r.coverage_snapshot[1] for r in receipts)
+                cur_seq, cur_upd = self._sqlite._capture_coverage_snapshot_locked(
+                    conn, key, union_s, union_e
+                )
+                if cur_seq != max_rc_seq or cur_upd != max_rc_upd:
+                    return False
+                with coord.hold_scoped_stamp_lock(stamp_reqs, exp_stamp) as stamp_ok:  # L3
+                    if not stamp_ok:
+                        return False
+                    with self._journal_io_lock:  # L4
+                        if self._journal_unreadable:
+                            return False
+                        for eid, exp_seq in req_pairs:
+                            cur = self._journal_entries.get(eid)
+                            if cur is None or int(cur.get("entry_seq", 0)) != exp_seq:
+                                return False
+                        # Reject unsnapshotted overlapping direct journal entries on key
+                        ret_ids = {eid for eid, _ in req_pairs}
+                        for eid, entry in self._journal_entries.items():
+                            if eid in ret_ids:
+                                continue
+                            if (
+                                str(entry.get("provider", "topstepx")) == key.provider
+                                and bool(entry.get("live_mode")) is bool(key.live_mode)
+                                and str(entry.get("contract_id", "")).upper() == key.contract_id
+                                and str(entry.get("timeframe", "")) == key.timeframe
+                            ):
+                                kind = str(entry.get("kind") or "close_intent")
+                                if kind == "unknown_floor":
+                                    continue
+                                if (
+                                    int(entry["interval_start"]) < union_e
+                                    and int(entry["interval_end"]) > union_s
+                                ):
+                                    return False
+                        remaining = {
+                            k: dict(v)
+                            for k, v in self._journal_entries.items()
+                            if k not in ret_ids
+                        }
+                        self._journal_delete_if_empty_or_write_locked(remaining)
+                        return True
+
+    def _make_finite_fence_commit_guard_cm(
+        self,
+        *,
+        key: StorageDatasetKey,
+        receipts: Sequence[TargetRepairReceipt],
+        allowed_fence_ids: Collection[int],
+        expected_subtracted_spans: Sequence[tuple[int, int]] | None = None,
+    ) -> Callable[
+        [int | None, tuple[tuple[int, int], ...]], contextlib.AbstractContextManager[bool]
+    ]:
+        """Step 2 retirement guard (L3 -> L4) bound to exact SQLite valid_spans (R7-G1)."""
+        coord = self._coordinator
+        stamp_reqs = [(r.key, r.cutoff_ts) for r in receipts]
+        exp_stamp = tuple(r.target_scoped_stamp[0] for r in receipts)
+        allowed_set = {int(fid) for fid in allowed_fence_ids}
+        norm_expected = (
+            _coalesce_spans(
+                [(int(s), int(e)) for s, e in expected_subtracted_spans if int(s) < int(e)]
+            )
+            if expected_subtracted_spans is not None
+            else None
+        )
+
+        @contextlib.contextmanager
+        def _cm(
+            self_min_s: int | None,
+            actual_valid_spans: tuple[tuple[int, int], ...],
+        ) -> Iterator[bool]:
+            norm_actual = _coalesce_spans(
+                [(int(s), int(e)) for s, e in actual_valid_spans if int(s) < int(e)]
+            )
+            if norm_expected is not None and norm_actual != norm_expected:
+                yield False
+                return
+            # R7-G1: Receipt union MUST cover 100% of the exact subranges subtracted in SQLite.
+            if not _receipt_union_covers_spans(key, receipts, norm_actual):
+                yield False
+                return
+            if not allowed_set:
+                yield False
+                return
+            for r in receipts:
+                if not allowed_set.issubset(set(r.applicable_fence_ids)):
+                    yield False
+                    return
+            if coord is None:
+                yield False
+                return
+            union_s = norm_actual[0][0]
+            union_e = norm_actual[-1][1]
+            with coord.hold_scoped_stamp_lock(
+                stamp_reqs,
+                exp_stamp,
+                exclude_self_in_flight={key: self_min_s},
+            ) as stamp_ok:  # L3
+                if not stamp_ok:
+                    yield False
+                    return
+                with self._journal_io_lock:  # L4
+                    if self._journal_unreadable:
+                        yield False
+                        return
+                    for entry in self._journal_entries.values():
+                        if (
+                            str(entry.get("provider", "topstepx")) == key.provider
+                            and bool(entry.get("live_mode")) is bool(key.live_mode)
+                            and str(entry.get("contract_id", "")).upper() == key.contract_id
+                            and str(entry.get("timeframe", "")) == key.timeframe
+                        ):
+                            kind = str(entry.get("kind") or "close_intent")
+                            if kind == "unknown_floor":
+                                yield False
+                                return
+                            if (
+                                int(entry["interval_start"]) < union_e
+                                and int(entry["interval_end"]) > union_s
+                            ):
+                                yield False
+                                return
+                    yield True
+
+        return _cm
 
     @staticmethod
     def _current_open_bucket_span(
@@ -2101,6 +2407,9 @@ class LiveFeedService:
         c_state: ContractFeedRuntime,
         expected_gen: int,
         expected_contract_gen: int | None,
+        require_unknown_floor_horizon_proof: tuple[int, int, int, Sequence[tuple[int, int]]]
+        | None = None,
+        forbid_finite_journal_entries: bool = False,
     ) -> bool:
         """Proof-based unknown_floor clearing: retire journal first, then exact SQLite fence IDs."""
         if not snapshot.journal_seqs and not snapshot.sqlite_fence_ids:
@@ -2136,15 +2445,18 @@ class LiveFeedService:
                     return False
                 for eid, entry in self._journal_entries.items():
                     if (
-                        str(entry.get("kind") or "close_intent") == "unknown_floor"
-                        and str(entry.get("provider", "topstepx")) == key.provider
+                        str(entry.get("provider", "topstepx")) == key.provider
                         and bool(entry.get("live_mode")) is bool(key.live_mode)
                         and str(entry.get("contract_id", "")).upper() == key.contract_id
                         and str(entry.get("timeframe", "")) == key.timeframe
                     ):
-                        if eid not in snapshot.journal_seqs:
-                            return False
-                        if int(entry.get("entry_seq", 0)) != snapshot.journal_seqs[eid]:
+                        entry_kind = str(entry.get("kind") or "close_intent")
+                        if entry_kind == "unknown_floor":
+                            if eid not in snapshot.journal_seqs:
+                                return False
+                            if int(entry.get("entry_seq", 0)) != snapshot.journal_seqs[eid]:
+                                return False
+                        elif forbid_finite_journal_entries:
                             return False
                 if snapshot.journal_seqs:
                     for eid, exp_seq in snapshot.journal_seqs.items():
@@ -2158,24 +2470,33 @@ class LiveFeedService:
                     }
                     self._journal_delete_if_empty_or_write_locked(remaining)
 
-        def _floor_fence_guard() -> bool:
+        # DR-004 / W9: Hold _journal_io_lock (L4) continuously through SQLite conn.commit().
+        @contextlib.contextmanager
+        def _floor_commit_guard_cm(
+            _self_min_s: int | None,
+            _actual_valid_spans: tuple[tuple[int, int], ...],
+        ) -> Iterator[bool]:
             if not _floor_base_guard():
-                return False
+                yield False
+                return
             with self._journal_io_lock:
                 if self._journal_unreadable:
-                    return False
+                    yield False
+                    return
                 for entry in self._journal_entries.values():
                     if (
-                        str(entry.get("kind") or "close_intent") == "unknown_floor"
-                        and str(entry.get("provider", "topstepx")) == key.provider
+                        str(entry.get("provider", "topstepx")) == key.provider
                         and bool(entry.get("live_mode")) is bool(key.live_mode)
                         and str(entry.get("contract_id", "")).upper() == key.contract_id
                         and str(entry.get("timeframe", "")) == key.timeframe
                     ):
-                        return False
-            return True
+                        entry_kind = str(entry.get("kind") or "close_intent")
+                        if entry_kind == "unknown_floor" or forbid_finite_journal_entries:
+                            yield False
+                            return
+                yield True
 
-        # Step 2: Delete SQLite unknown_floor fences by exact snapshotted IDs.
+        # Step 2: Delete SQLite unknown_floor fences by exact snapshotted IDs & bounds.
         if snapshot.sqlite_fence_ids:
             try:
                 await self._await_shielded(
@@ -2184,7 +2505,12 @@ class LiveFeedService:
                         (),
                         clear_unknown_floor=True,
                         allowed_unknown_floor_ids=snapshot.sqlite_fence_ids,
-                        commit_fence_guard=_floor_fence_guard,
+                        allowed_unknown_floor_bounds=(
+                            snapshot.sqlite_fence_bounds or None
+                        ),
+                        require_unknown_floor_horizon_proof=require_unknown_floor_horizon_proof,
+                        forbid_corrupted_overlap=True,
+                        commit_guard_cm=_floor_commit_guard_cm,
                     )
                 )
             except PairedRepairAbortedError as exc:
@@ -7839,6 +8165,11 @@ class LiveFeedService:
                     for f in htf_fences_snap
                     if int(getattr(f, "id", 0)) > 0 and f.reason == "unknown_floor"
                 ),
+                sqlite_fence_bounds={
+                    int(getattr(f, "id", 0)): (int(f.start_ts), int(f.end_ts), str(f.reason))
+                    for f in htf_fences_snap
+                    if int(getattr(f, "id", 0)) > 0 and f.reason == "unknown_floor"
+                },
             )
         htf_candidates = [bucket_open_utc(backfill_start_1m, htf) for htf in higher_tfs]
         htf_candidates.extend(
@@ -7969,7 +8300,8 @@ class LiveFeedService:
         for htf in higher_tfs:
             _ensure_htf_gen()
             key_htf = StorageDatasetKey("topstepx", c_state.live_mode, cid, htf)
-            verified_htf_journal_ids = self._snapshot_journal_entry_ids_for_stream(key_htf)
+            verified_htf_journal_seqs = self._snapshot_journal_entry_seqs_for_stream(key_htf)
+            verified_htf_journal_ids = frozenset(verified_htf_journal_seqs.keys())
             wm_htf = await self._sqlite.get_watermark(key_htf)
             _ensure_htf_gen()
             if wm_htf is not None:
@@ -8193,6 +8525,8 @@ class LiveFeedService:
                 _ensure_htf_gen()
                 return True
 
+            clean_committed_spans: list[tuple[int, int]] = []
+            healed_case_a_spans: list[tuple[int, int]] = []
             healed_case_b_spans: list[tuple[int, int]] = []
             mutated_gap_spans: list[tuple[int, int]] = []
             skipped_or_unproven_pgap_spans: list[tuple[int, int]] = []
@@ -8225,6 +8559,15 @@ class LiveFeedService:
                         for iv in cov_htf
                         if iv.status == "TRUNCATED" and iv.start_ts < iv.end_ts
                     ]
+                    strict_lane_htf = [
+                        (iv.start_ts, iv.end_ts)
+                        for iv in cov_htf
+                        if iv.status == "CORRUPTED"
+                        and getattr(iv, "repair_reason", "") in _STRICT_LANE_REPAIR_REASONS
+                        and iv.start_ts < iv.end_ts
+                    ]
+                    strict_lane_htf_c = _coalesce_spans(strict_lane_htf)
+                    strict_lane_htf_ends = [e for _, e in strict_lane_htf_c]
                     defective_htf = [
                         (iv.start_ts, iv.end_ts)
                         for iv in cov_htf
@@ -8272,13 +8615,16 @@ class LiveFeedService:
                         else []
                     )
                     complete_15m_starts = [s for s, _ in complete_15m_spans_fresh]
-                    healed_case_a_spans: list[tuple[int, int]] = []
                     healed_case_a_bars: list[OHLCVBar] = []
                     pending_pgap_spans_to_record: list[tuple[int, int]] = []
                     for b_ts in sorted(overlapping_htf_buckets):
                         b_s, b_e = bucket_bounds(
                             b_ts, htf, root_symbol=c_state.root_symbol
                         )
+                        if strict_lane_htf_c and _any_span_overlaps_sorted(
+                            strict_lane_htf_c, strict_lane_htf_ends, b_s, b_e
+                        ):
+                            continue
                         overlaps_corrupted = _any_span_overlaps_sorted(
                             corrupted_htf_c, corrupted_htf_ends, b_s, b_e
                         )
@@ -8647,7 +8993,6 @@ class LiveFeedService:
                         else [],
                         overlapping_htf_spans,
                     )
-                    clean_committed_spans: list[tuple[int, int]] = []
                     if clean_htf_spans:
                         clean_span_bars = _filter_bars_in_spans(closed_htf, clean_htf_spans)
                         clean_closed_htf: list[int] = []
@@ -9130,16 +9475,36 @@ class LiveFeedService:
                 if htf_clean and not defective_htf and not blocking_pgap_htf
                 else []
             )
+            # DR-004: Direct journal close_intent / mirrored SQLite journal_close_intent spans
+            # that were NOT freshly rewritten in this pass must NOT be retired via stale COMPLETE.
+            rewritten_htf_spans = _coalesce_spans(
+                [*clean_committed_spans, *healed_case_a_spans, *healed_case_b_spans]
+            )
+            direct_journal_htf_spans: list[tuple[int, int]] = []
+            for j_entry in self._journal_entries_for_stream(key_htf):
+                if str(j_entry.get("kind") or "close_intent") == "unknown_floor":
+                    continue
+                j_s = int(j_entry["interval_start"])
+                j_e = int(j_entry["interval_end"])
+                if j_s < j_e:
+                    direct_journal_htf_spans.append((j_s, j_e))
+            for f_row in pending_fences_htf:
+                if f_row.reason == "journal_close_intent" and f_row.start_ts < f_row.end_ts:
+                    direct_journal_htf_spans.append((int(f_row.start_ts), int(f_row.end_ts)))
+            contested_direct_htf = _subtract_spans_fast(
+                direct_journal_htf_spans, rewritten_htf_spans
+            )
             resolved_htf_spans = _subtract_spans_fast(
                 _coalesce_spans(
                     [*in_window_complete_htf, *verified_pgap_for_journal, *closed_break_omitted_htf]
                 ),
-                [*defective_htf, *blocking_pgap_htf],
+                [*defective_htf, *blocking_pgap_htf, *contested_direct_htf],
             )
             clear_floor_htf = (
                 htf_clean
                 and not defective_htf
                 and not blocking_pgap_htf
+                and not contested_direct_htf
                 and not verified_recent_interior_pgap_1m
                 and not c_state.unhealed_gap_starts.get(htf)
             )
@@ -9150,22 +9515,87 @@ class LiveFeedService:
                     key_htf,
                     resolved_htf_spans,
                     allowed_entry_ids=verified_htf_journal_ids,
+                    expected_entry_seqs=verified_htf_journal_seqs,
                 )
-                if pending_fences_htf:
-                    await self._sqlite.remove_startup_pending_fence_intervals(
-                        key_htf,
-                        resolved_htf_spans,
-                        clear_unknown_floor=False,
+                finite_fence_ids_htf = {
+                    int(f.id)
+                    for f in pending_fences_htf
+                    if int(getattr(f, "id", 0)) > 0
+                    and f.reason not in ("unknown_floor", "unreadable_journal")
+                }
+                if finite_fence_ids_htf:
+                    _norm_res_htf = _coalesce_spans(resolved_htf_spans)
+                    _res_htf_s, _res_htf_e = _norm_res_htf[0][0], _norm_res_htf[-1][1]
+                    _legacy_base_guard = self._make_write_fence_guard(
+                        expected_gen=expected_gen,
+                        c_state=c_state,
+                        expected_contract_gen=expected_contract_gen,
+                        allow_overflow_recovery=True,
                     )
+
+                    def _post_step1_guard(
+                        _rs: int = _res_htf_s,
+                        _re: int = _res_htf_e,
+                        _k: StorageDatasetKey = key_htf,
+                        _bg: Callable[[], bool] = _legacy_base_guard,
+                    ) -> bool:
+                        if not _bg():
+                            return False
+                        with self._journal_io_lock:
+                            if self._journal_unreadable:
+                                return False
+                            for entry in self._journal_entries.values():
+                                if (
+                                    str(entry.get("provider", "topstepx")) == _k.provider
+                                    and bool(entry.get("live_mode")) is bool(_k.live_mode)
+                                    and str(entry.get("contract_id", "")).upper() == _k.contract_id
+                                    and str(entry.get("timeframe", "")) == _k.timeframe
+                                ):
+                                    e_kind = str(entry.get("kind") or "close_intent")
+                                    if e_kind == "unknown_floor":
+                                        continue
+                                    if (
+                                        int(entry["interval_start"]) < _re
+                                        and int(entry["interval_end"]) > _rs
+                                    ):
+                                        return False
+                        return True
+
+                    try:
+                        await self._sqlite.remove_startup_pending_fence_intervals(
+                            key_htf,
+                            resolved_htf_spans,
+                            clear_unknown_floor=False,
+                            allowed_fence_ids=finite_fence_ids_htf,
+                            forbid_corrupted_overlap=True,
+                            commit_fence_guard=_post_step1_guard,
+                        )
+                    except PairedRepairAbortedError as exc:
+                        if not _legacy_base_guard():
+                            raise _StaleGenerationAbort from exc
                 did_retire_htf = True
             htf_sat_snap = htf_sat_snapshots[htf]
             if clear_floor_htf and (htf_sat_snap.journal_seqs or htf_sat_snap.sqlite_fence_ids):
+                htf_closed_sessions = _collect_closed_session_spans(
+                    covered_start_utc, htf_closed_end, root_symbol=c_state.root_symbol
+                )
+                horizon_proof = (
+                    (
+                        covered_start_utc,
+                        htf_closed_end,
+                        recent_cutoff_htf,
+                        [*htf_closed_sessions, *verified_pgap_for_journal],
+                    )
+                    if htf_closed_end > covered_start_utc
+                    else None
+                )
                 if await self._retire_unknown_floor_proof_based(
                     key_htf,
                     snapshot=htf_sat_snap,
                     c_state=c_state,
                     expected_gen=expected_gen,
                     expected_contract_gen=expected_contract_gen,
+                    require_unknown_floor_horizon_proof=horizon_proof,
                 ):
                     did_retire_htf = True
             if did_retire_htf or retired_htf_open_spans:
@@ -9698,23 +10128,6 @@ class LiveFeedService:
                 and f_row.contract_id == cid
                 and f_row.timeframe in _SCANNER_15M_DERIVED_HTFS
             }
-            derived_sat_snapshots: dict[str, _UnknownFloorSnapshot] = {
-                derived_htf: _UnknownFloorSnapshot(
-                    journal_seqs=self._snapshot_unknown_floor_journal_seqs_for_stream(
-                        StorageDatasetKey("topstepx", c_state.live_mode, cid, derived_htf)
-                    ),
-                    sqlite_fence_ids=frozenset(
-                        int(getattr(f_row, "id", 0))
-                        for f_row in all_pending_fences
-                        if int(getattr(f_row, "id", 0)) > 0
-                        and f_row.live_mode == c_state.live_mode
-                        and f_row.contract_id == cid
-                        and f_row.timeframe == derived_htf
-                        and f_row.reason == "unknown_floor"
-                    ),
-                )
-                for derived_htf in _SCANNER_15M_DERIVED_HTFS
-            }
             target_derived_tfs = [
                 tf
                 for tf in _SCANNER_15M_DERIVED_HTFS
@@ -9787,46 +10200,6 @@ class LiveFeedService:
                                 expected_gen=expected_gen,
                                 require_complete_key=key_15m,
                             )
-                        if (
-                            derived_htf in fenced_derived_tfs
-                            and verified_spans
-                            and not self._journal_entries_for_stream(key_derived)
-                        ):
-                            post_cov_derived = await self._sqlite.get_coverage_intervals(
-                                key_derived
-                            )
-                            self._ensure_generation(expected_gen)
-                            in_win_def = any(
-                                cov.status in DEFECTIVE_COVERAGE_STATUSES
-                                and cov.start_ts < derived_closed_end
-                                and cov.end_ts > bootstrap_start
-                                for cov in post_cov_derived
-                            )
-                            in_win_pgap = any(
-                                cov.status == "PROVIDER_GAP"
-                                and cov.start_ts < derived_closed_end
-                                and cov.end_ts > bootstrap_start
-                                for cov in post_cov_derived
-                            )
-                            await self._sqlite.remove_startup_pending_fence_intervals(
-                                key_derived,
-                                verified_spans,
-                                clear_unknown_floor=False,
-                            )
-                            if (
-                                not in_win_def
-                                and not in_win_pgap
-                                and _spans_cover(
-                                    complete_15m_spans, bootstrap_start, closed_15m_end
-                                )
-                            ):
-                                await self._retire_unknown_floor_proof_based(
-                                    key_derived,
-                                    snapshot=derived_sat_snapshots[derived_htf],
-                                    c_state=c_state,
-                                    expected_gen=expected_gen,
-                                    expected_contract_gen=expected_contract_gen,
-                                )
 
         key_405m = StorageDatasetKey("topstepx", c_state.live_mode, cid, "405m")
         raw_direct_405 = await self._parquet.read_bars(
@@ -10067,7 +10440,15 @@ class LiveFeedService:
             c_state=c_state,
             expected_contract_gen=expected_contract_gen,
         )
-        tfs = tuple(dict.fromkeys((*self._recovery_timeframes, *c_state.affected_intervals.keys())))
+        tfs = tuple(
+            dict.fromkeys(
+                (
+                    *self._recovery_timeframes,
+                    *_INTRADAY_15M_DERIVED_HTFS,
+                    *c_state.affected_intervals.keys(),
+                )
+            )
+        )
         for tf in tfs:
             try:
                 key = StorageDatasetKey("topstepx", c_state.live_mode, c_state.contract_id, tf)
@@ -10080,7 +10461,7 @@ class LiveFeedService:
             for iv in cov_rows:
                 if (
                     iv.status != "CORRUPTED"
-                    or getattr(iv, "repair_reason", "") != "repair_in_progress"
+                    or getattr(iv, "repair_reason", "") not in _ACTIVE_REPAIR_REASONS
                     or int(getattr(iv, "fence_seq", 0)) <= 0
                 ):
                     continue
@@ -10803,6 +11184,916 @@ class LiveFeedService:
                     )
             return False
 
+    def _build_derived_15m_target_bar(
+        self,
+        *,
+        tf: str,
+        b_s: int,
+        b_e: int,
+        bars_by_time: Mapping[int, list[OHLCVBar]],
+        complete_15m_spans: Sequence[tuple[int, int]],
+        defective_15m_spans: Sequence[tuple[int, int]],
+        closed_horizon_end: int,
+        root_symbol: str | None,
+        eff_now: int,
+    ) -> OHLCVBar | None:
+        """Validate all CME open-session 15m components and return exact resampled target bar."""
+        if b_e > closed_horizon_end:
+            return None
+        if defective_15m_spans and bar_intersects_ranges(b_s, b_e, defective_15m_spans):
+            return None
+        if not _spans_cover(complete_15m_spans, b_s, b_e):
+            return None
+        expected_opens = expected_open_sub_buckets(
+            b_s, b_e, "15m", root_symbol=root_symbol
+        )
+        if not expected_opens:
+            return None
+        expected_set = set(expected_opens)
+        bucket_bars: list[OHLCVBar] = []
+        seen_times: set[int] = set()
+        for ts in expected_opens:
+            matches = bars_by_time.get(ts)
+            if not matches or len(matches) != 1:
+                return None
+            bar = matches[0]
+            if not bar.is_closed or bucket_open_utc(bar.time, "15m") != bar.time:
+                return None
+            val = validate_ohlcv_bar(
+                {
+                    "time": bar.time,
+                    "open": bar.open,
+                    "high": bar.high,
+                    "low": bar.low,
+                    "close": bar.close,
+                    "volume": bar.volume,
+                    "is_closed": True,
+                },
+                is_closed=True,
+                now_utc=eff_now,
+            )
+            if not val.is_valid or val.bar is None:
+                return None
+            seen_times.add(bar.time)
+            bucket_bars.append(val.bar)
+        # Check for any stray off-grid or duplicate 15m bars inside [b_s, b_e)
+        for ts, matches in bars_by_time.items():
+            if b_s <= ts < b_e:
+                if len(matches) != 1 or ts not in expected_set:
+                    return None
+        if seen_times != expected_set or len(bucket_bars) != len(expected_opens):
+            return None
+        bucket_bars.sort(key=lambda item: item.time)
+        candidate = {
+            "time": b_s,
+            "open": float(bucket_bars[0].open),
+            "high": max(float(item.high) for item in bucket_bars),
+            "low": min(float(item.low) for item in bucket_bars),
+            "close": float(bucket_bars[-1].close),
+            "volume": sum(float(item.volume) for item in bucket_bars),
+            "is_closed": True,
+        }
+        val_target = validate_ohlcv_bar(
+            candidate,
+            is_closed=True,
+            max_timestamp=max(closed_horizon_end, b_s) + DEFAULT_MAX_FUTURE_SKEW_SEC,
+        )
+        if not val_target.is_valid or val_target.bar is None:
+            return None
+        return val_target.bar
+
+    async def _run_certified_derived_15m_unit(
+        self,
+        *,
+        c_state: ContractFeedRuntime,
+        key_15m: StorageDatasetKey,
+        key_tf: StorageDatasetKey,
+        unit_buckets: Sequence[tuple[int, int]],
+        target_bars: Sequence[OHLCVBar],
+        applicable_journal_seqs: Sequence[tuple[str, int]],
+        applicable_fence_ids: Sequence[int],
+        eff_now: int,
+        expected_gen: int,
+        expected_contract_gen: int | None,
+    ) -> TargetRepairReceipt | None:
+        """Execute one composed Rule B strict-lane repair from COMPLETE 15m and mint receipt."""
+        coord = self._coordinator
+        if coord is None or not unit_buckets or len(target_bars) != len(unit_buckets):
+            return None
+        sorted_buckets = sorted((int(s), int(e)) for s, e in unit_buckets if int(s) < int(e))
+        if not sorted_buckets:
+            return None
+        unit_min_s = sorted_buckets[0][0]
+        unit_cutoff_ts = max(e for _, e in sorted_buckets)
+
+        # Pre-check uncontested 15m source (zero journal / zero startup_pending_fences)
+        if self._journal_unreadable:
+            return None
+        with self._journal_io_lock:
+            for entry in self._journal_entries.values():
+                if (
+                    str(entry.get("provider", "topstepx")) == key_15m.provider
+                    and bool(entry.get("live_mode")) is bool(key_15m.live_mode)
+                    and str(entry.get("contract_id", "")).upper() == key_15m.contract_id
+                    and str(entry.get("timeframe", "")) == key_15m.timeframe
+                ):
+                    if str(entry.get("kind") or "close_intent") == "unknown_floor":
+                        return None
+                    if (
+                        int(entry["interval_start"]) < unit_cutoff_ts
+                        and int(entry["interval_end"]) > unit_min_s
+                    ):
+                        return None
+        src_fences = await self._sqlite.get_startup_pending_fences(key=key_15m)
+        if any(
+            f.reason in ("unknown_floor", "unreadable_journal")
+            or (f.start_ts < unit_cutoff_ts and f.end_ts > unit_min_s)
+            for f in src_fences
+        ):
+            return None
+
+        src_stamp = coord.capture_scoped_stamp([(key_15m, unit_cutoff_ts)])
+        if src_stamp is None:
+            return None
+        src_cov_snap = await self._sqlite.capture_coverage_snapshot(
+            key_15m, unit_min_s, unit_cutoff_ts
+        )
+
+        base_guard = self._make_write_fence_guard(
+            expected_gen=expected_gen,
+            c_state=c_state,
+            expected_contract_gen=expected_contract_gen,
+            allow_overflow_recovery=True,
+        )
+        self._ensure_generation(
+            expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+        )
+
+        pq_stamp_out: list[ScopedStamp | None] = []
+        receipt_out: list[dict[str, Any]] = []
+        wm_bar_time = max(b.time for b in target_bars)
+
+        def _composed_commit_guard_cm_factory(
+            expected_pq_stamp: ScopedStamp | None,
+        ) -> Callable[[int | None], contextlib.AbstractContextManager[bool]]:
+            @contextlib.contextmanager
+            def _cm(self_min_s: int | None) -> Iterator[bool]:
+                if expected_pq_stamp is None or not base_guard():
+                    yield False
+                    return
+                # ONE single coord._lock acquisition for source 15m (never excluded)
+                # and target HTF (only target's own in-flight mark excluded).
+                with coord.hold_scoped_stamp_lock(
+                    [(key_15m, unit_cutoff_ts), (key_tf, unit_cutoff_ts)],
+                    (src_stamp[0], expected_pq_stamp[0]),
+                    exclude_self_in_flight={key_tf: self_min_s},
+                ) as stamp_ok:  # L3
+                    if not stamp_ok:
+                        yield False
+                        return
+                    with self._journal_io_lock:  # L4
+                        if self._journal_unreadable:
+                            yield False
+                            return
+                        for entry in self._journal_entries.values():
+                            if (
+                                str(entry.get("provider", "topstepx")) == key_15m.provider
+                                and bool(entry.get("live_mode")) is bool(key_15m.live_mode)
+                                and str(entry.get("contract_id", "")).upper()
+                                == key_15m.contract_id
+                                and str(entry.get("timeframe", "")) == key_15m.timeframe
+                            ):
+                                if str(entry.get("kind") or "close_intent") == "unknown_floor":
+                                    yield False
+                                    return
+                                if (
+                                    int(entry["interval_start"]) < unit_cutoff_ts
+                                    and int(entry["interval_end"]) > unit_min_s
+                                ):
+                                    yield False
+                                    return
+                        yield True
+
+            return _cm
+
+        async def _verified_parquet_write() -> None:
+            outer_repair_guard = coord.get_active_fence_guard()
+
+            def _composed_upsert_guard() -> bool:
+                if outer_repair_guard is not None and not outer_repair_guard():
+                    return False
+                return base_guard()
+
+            with coord.active_fence_guard(_composed_upsert_guard):
+                res = await self._parquet.upsert_bars(
+                    key_tf,
+                    list(target_bars),
+                    root_symbol=c_state.root_symbol,
+                    now_utc=eff_now,
+                    _quality_lock_held=True,
+                    fence_guard=_composed_upsert_guard,
+                    post_commit_stamp_cutoff=unit_cutoff_ts,
+                    out_post_commit_stamp=pq_stamp_out,
+                )
+            if res.accepted_count != len(target_bars) or res.rejected or res.written_rows < 1:
+                raise PairedRepairAbortedError(
+                    f"Verified Parquet upsert failed for {key_tf}: "
+                    f"accepted={res.accepted_count}/{len(target_bars)}, "
+                    f"rejected={len(res.rejected)}, written={res.written_rows}"
+                )
+
+        self._sqlite.claim_active_repair(key_tf)
+        fence_seq: int | None = None
+        committed = False
+        try:
+            fence_seq = await self._await_shielded(
+                self._sqlite.begin_paired_repair_spans(
+                    key_tf,
+                    sorted_buckets,
+                    repair_reason="derived_15m_barrier_repair",
+                    commit_fence_guard=base_guard,
+                    forbid_hard_defects=True,
+                    allow_reclaim_reasons=("abandoned_derived_15m_barrier_repair",),
+                )
+            )
+            self._sqlite.register_active_repair_fence(fence_seq)
+            self._ensure_generation(
+                expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+            )
+            if fence_seq <= 0:
+                return None
+            committed = await self._await_shielded(
+                self._sqlite.commit_paired_repair(
+                    key_tf,
+                    unit_min_s,
+                    unit_cutoff_ts,
+                    fence_seq=fence_seq,
+                    parquet_write=_verified_parquet_write,
+                    extra_complete_spans=sorted_buckets,
+                    commit_fence_guard=base_guard,
+                    require_source_complete_key=key_15m,
+                    require_source_snapshot=(key_15m, src_cov_snap[0], src_cov_snap[1]),
+                    require_source_no_pending_fences=(key_15m, unit_min_s, unit_cutoff_ts),
+                    commit_guard_cm_factory=_composed_commit_guard_cm_factory,
+                    expected_target_parquet_stamp_ref=pq_stamp_out,
+                    receipt_cutoff_ts=unit_cutoff_ts,
+                    out_receipt=receipt_out,
+                    watermark_bar_time=wm_bar_time,
+                )
+            )
+        except PairedRepairAbortedError as exc:
+            if not base_guard():
+                raise _StaleGenerationAbort from exc
+            committed = False
+        finally:
+            self._sqlite.release_active_repair(key_tf, fence_seq)
+
+        if not committed or len(receipt_out) != 1:
+            if fence_seq is not None and fence_seq > 0 and base_guard():
+                try:
+                    await self._await_shielded(
+                        self._sqlite.abort_abandoned_paired_repair(
+                            key_tf, fence_seq, commit_fence_guard=base_guard
+                        )
+                    )
+                except PairedRepairAbortedError:
+                    pass
+            return None
+
+        rc = receipt_out[0]
+        c_state.coverage_heal_seq += 1
+        for b_s, b_e in sorted_buckets:
+            self._clear_healed_gap_buckets(c_state, key_tf.timeframe, b_s, b_e)
+        wm_after = await self._sqlite.get_watermark(key_tf)
+        self._ensure_generation(
+            expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+        )
+        if wm_after is not None:
+            c_state.watermarks[key_tf.timeframe] = wm_after.last_closed_bar_time
+            self._aggregator.set_last_closed_time(
+                key_tf.contract_id,
+                key_tf.live_mode,
+                key_tf.timeframe,
+                wm_after.last_closed_bar_time,
+                authoritative=True,
+            )
+        return TargetRepairReceipt(
+            key=key_tf,
+            committed_spans=rc["committed_spans"],
+            cutoff_ts=rc["cutoff_ts"],
+            target_scoped_stamp=rc["target_scoped_stamp"],
+            coverage_snapshot=rc["coverage_snapshot"],
+            fence_seq=rc["fence_seq"],
+            applicable_journal_seqs=tuple(sorted(applicable_journal_seqs)),
+            applicable_fence_ids=tuple(sorted(int(fid) for fid in applicable_fence_ids)),
+        )
+
+    async def _heal_fenced_15m_aligned_htfs_for_contract(
+        self,
+        c_state: ContractFeedRuntime,
+        *,
+        eff_now: int,
+        expected_gen: int,
+        expected_contract_gen: int | None = None,
+    ) -> _Derived15mHealResult:
+        """Scanner-independent cache-only recovery for fenced intraday 15m-derived HTFs."""
+        cid = c_state.contract_id
+        managed = self._live_managed_timeframes()
+        target_tfs = tuple(
+            tf
+            for tf in _INTRADAY_15M_DERIVED_HTFS
+            if tf in managed or tf in self._recovery_timeframes
+        )
+        if not target_tfs:
+            return _Derived15mHealResult(False, 0, 0)
+
+        # Fast zero-overhead barrier discovery (0 Parquet reads on healthy contracts!)
+        tf_journal_entries: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        tf_unknown_floor_jseqs: dict[str, dict[str, int]] = {}
+        tf_fences: dict[str, list[Any]] = {}
+        tf_strict_abandoned: dict[str, list[tuple[int, int]]] = {}
+        any_barrier = False
+        for tf in target_tfs:
+            try:
+                key_tf = StorageDatasetKey("topstepx", c_state.live_mode, cid, tf)
+            except ValueError:
+                continue
+            direct_j: list[tuple[str, dict[str, Any]]] = []
+            uf_jseqs: dict[str, int] = {}
+            with self._journal_io_lock:
+                for eid, entry in self._journal_entries.items():
+                    if (
+                        str(entry.get("provider", "topstepx")) == key_tf.provider
+                        and bool(entry.get("live_mode")) is bool(key_tf.live_mode)
+                        and str(entry.get("contract_id", "")).upper() == key_tf.contract_id
+                        and str(entry.get("timeframe", "")) == key_tf.timeframe
+                    ):
+                        if str(entry.get("kind") or "close_intent") == "unknown_floor":
+                            uf_jseqs[eid] = int(entry.get("entry_seq", 0))
+                        else:
+                            direct_j.append((eid, dict(entry)))
+            fences = await self._sqlite.get_startup_pending_fences(key=key_tf)
+            cov_rows = await self._sqlite.get_coverage_intervals(key_tf)
+            self._ensure_generation(
+                expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+            )
+            abandoned_strict = [
+                (int(iv.start_ts), int(iv.end_ts))
+                for iv in cov_rows
+                if iv.status == "CORRUPTED"
+                and getattr(iv, "repair_reason", "") == "abandoned_derived_15m_barrier_repair"
+                and iv.start_ts < iv.end_ts
+            ]
+            if direct_j or uf_jseqs or fences or abandoned_strict:
+                any_barrier = True
+                tf_journal_entries[tf] = direct_j
+                tf_unknown_floor_jseqs[tf] = uf_jseqs
+                tf_fences[tf] = fences
+                tf_strict_abandoned[tf] = abandoned_strict
+
+        if not any_barrier:
+            return _Derived15mHealResult(False, 0, 0)
+
+        if self._journal_unreadable:
+            return _Derived15mHealResult(True, 0, 0)
+
+        now_mono = self._mono_clock()
+        cooldown_sec = max(60.0, float(self._degraded_retry_interval_sec))
+
+        # =====================================================================
+        # MANDATORY GATE R7-G2: Classify ALL durable direct journal intents and
+        # exclude overlapping SQLite subranges from the fence-only worklist
+        # BEFORE ANY Parquet read or repair write begins!
+        # =====================================================================
+        deferred_intents = 0
+        excluded_direct_spans_by_tf: dict[str, list[tuple[int, int]]] = {}
+        eligible_direct_units: list[
+            tuple[str, StorageDatasetKey, str, int, list[tuple[int, int]], list[int]]
+        ] = []
+        fence_only_candidates: list[tuple[str, StorageDatasetKey, int, int, int]] = []
+        discovered_buckets = 0
+        any_remaining_barriers = False
+
+        for tf in target_tfs:
+            if tf not in tf_fences:
+                continue
+            key_tf = StorageDatasetKey("topstepx", c_state.live_mode, cid, tf)
+            closed_horizon = latest_closed_bucket_end_utc(
+                eff_now, tf, root_symbol=c_state.root_symbol
+            )
+            direct_j = sorted(
+                tf_journal_entries[tf],
+                key=lambda item: (int(item[1]["interval_start"]), item[0]),
+            )
+            fences = tf_fences[tf]
+            finite_fences = [
+                f for f in fences if f.reason not in ("unknown_floor", "unreadable_journal")
+            ]
+            excl_spans: list[tuple[int, int]] = []
+            # Build map of all direct intent spans (for competing-overlap check)
+            all_direct_meta: list[tuple[str, int, int, int, list[tuple[int, int]]]] = []
+            for eid, entry in direct_j:
+                s_ts = int(entry["interval_start"])
+                e_ts = int(entry["interval_end"])
+                seq = int(entry.get("entry_seq", 0))
+                unit_buckets, _closed_br = _split_span_to_cme_buckets(
+                    s_ts, e_ts, tf, root_symbol=c_state.root_symbol
+                )
+                all_direct_meta.append((eid, seq, s_ts, e_ts, unit_buckets))
+                excl_spans.append((s_ts, e_ts))
+                excl_spans.extend(unit_buckets)
+            excluded_direct_spans_by_tf[tf] = _coalesce_spans(excl_spans)
+
+            # Classify direct journal intents
+            for eid, seq, _s_ts, e_ts, unit_buckets in all_direct_meta:
+                if not unit_buckets:
+                    # Closed-break-only intent: mark remaining (never blindly drop).
+                    any_remaining_barriers = True
+                    continue
+                if (
+                    e_ts > closed_horizon
+                    or any(b_e > closed_horizon for _, b_e in unit_buckets)
+                    or len(unit_buckets) > _MAX_15M_DERIVED_BARRIER_REPAIRS_PER_PASS
+                ):
+                    deferred_intents += 1
+                    any_remaining_barriers = True
+                    continue
+                unit_min_s = unit_buckets[0][0]
+                unit_max_e = unit_buckets[-1][1]
+                # Check cooldown across any bucket in this unit
+                if any(
+                    (cd := c_state.derived_15m_barrier_cooldowns.get((tf, bs, be))) is not None
+                    and now_mono < cd
+                    for bs, be in unit_buckets
+                ):
+                    any_remaining_barriers = True
+                    continue
+                # Only bind finite fence IDs that have NO other unresolved direct intent overlap
+                has_other_overlap = any(
+                    o_eid != eid and o_s < unit_max_e and o_e > unit_min_s
+                    for o_eid, _, o_s, o_e, _ in all_direct_meta
+                )
+                if has_other_overlap:
+                    bound_fids: list[int] = []
+                else:
+                    bound_fids = [
+                        int(f.id)
+                        for f in finite_fences
+                        if int(getattr(f, "id", 0)) > 0
+                        and f.start_ts < unit_max_e
+                        and f.end_ts > unit_min_s
+                    ]
+                eligible_direct_units.append(
+                    (tf, key_tf, eid, seq, unit_buckets, bound_fids)
+                )
+
+            # Build fence-only worklist EXCLUDING ALL hard-deferred & unresolved direct spans!
+            excl_c = excluded_direct_spans_by_tf[tf]
+            excl_ends = [e for _, e in excl_c]
+            sorted_finite = sorted(finite_fences, key=lambda f: (int(f.start_ts), int(f.id)))
+            for f in sorted_finite:
+                fid = int(getattr(f, "id", 0))
+                if fid <= 0:
+                    continue
+                clipped_e = min(int(f.end_ts), closed_horizon)
+                if clipped_e <= int(f.start_ts):
+                    any_remaining_barriers = True
+                    continue
+                if int(f.end_ts) > closed_horizon:
+                    any_remaining_barriers = True
+                remaining_parts = _subtract_spans_fast(
+                    [(int(f.start_ts), clipped_e)], excl_c
+                )
+                for p_s, p_e in remaining_parts:
+                    open_b, _closed_b = _split_span_to_cme_buckets(
+                        p_s, p_e, tf, root_symbol=c_state.root_symbol
+                    )
+                    for b_s, b_e in open_b:
+                        if discovered_buckets >= _MAX_15M_DERIVED_DISCOVERY_BUCKETS_PER_PASS:
+                            any_remaining_barriers = True
+                            break
+                        if b_e > closed_horizon:
+                            any_remaining_barriers = True
+                            continue
+                        if excl_c and _any_span_overlaps_sorted(excl_c, excl_ends, b_s, b_e):
+                            any_remaining_barriers = True
+                            continue
+                        cd = c_state.derived_15m_barrier_cooldowns.get((tf, b_s, b_e))
+                        if cd is not None and now_mono < cd:
+                            any_remaining_barriers = True
+                            continue
+                        discovered_buckets += 1
+                        fence_only_candidates.append((tf, key_tf, fid, b_s, b_e))
+
+            # Also include standalone abandoned strict-lane rows not overlapping direct intents
+            for a_s, a_e in tf_strict_abandoned[tf]:
+                clipped_e = min(a_e, closed_horizon)
+                if clipped_e <= a_s:
+                    any_remaining_barriers = True
+                    continue
+                remaining_parts = _subtract_spans_fast([(a_s, clipped_e)], excl_c)
+                for p_s, p_e in remaining_parts:
+                    open_b, _ = _split_span_to_cme_buckets(
+                        p_s, p_e, tf, root_symbol=c_state.root_symbol
+                    )
+                    for b_s, b_e in open_b:
+                        if discovered_buckets >= _MAX_15M_DERIVED_DISCOVERY_BUCKETS_PER_PASS:
+                            any_remaining_barriers = True
+                            break
+                        if b_e > closed_horizon:
+                            any_remaining_barriers = True
+                            continue
+                        if excl_c and _any_span_overlaps_sorted(excl_c, excl_ends, b_s, b_e):
+                            any_remaining_barriers = True
+                            continue
+                        cd = c_state.derived_15m_barrier_cooldowns.get((tf, b_s, b_e))
+                        if cd is not None and now_mono < cd:
+                            any_remaining_barriers = True
+                            continue
+                        discovered_buckets += 1
+                        fence_only_candidates.append((tf, key_tf, 0, b_s, b_e))
+
+        # Apply round-robin cursor on fence-only candidates for starvation avoidance
+        if fence_only_candidates:
+            # Sort deterministically by (start_ts, tf, fid) first so ascending progress is natural
+            fence_only_candidates.sort(key=lambda item: (item[3], item[0], item[2]))
+            start_idx = c_state.derived_15m_barrier_cursor % len(fence_only_candidates)
+            if start_idx:
+                fence_only_candidates = (
+                    fence_only_candidates[start_idx:] + fence_only_candidates[:start_idx]
+                )
+
+        # Determine if there is any eligible unit within the 8-bucket pass budget
+        has_runnable_work = any(
+            len(u_b) <= _MAX_15M_DERIVED_BARRIER_REPAIRS_PER_PASS
+            for _, _, _, _, u_b, _ in eligible_direct_units
+        ) or bool(fence_only_candidates)
+
+        healed_buckets = 0
+        if has_runnable_work:
+            key_15m = StorageDatasetKey("topstepx", c_state.live_mode, cid, "15m")
+            pq_15m_path = self._parquet.resolve_path(key_15m)
+            # Check 15m source file size gate BEFORE reading Parquet!
+            src_15m_size_ok = (
+                pq_15m_path.exists()
+                and pq_15m_path.stat().st_size <= _MAX_15M_DERIVED_SOURCE_PARQUET_BYTES
+            )
+            cov_15m = await self._sqlite.get_coverage_intervals(key_15m)
+            self._ensure_generation(
+                expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+            )
+            complete_15m_spans = _coalesce_spans(
+                [
+                    (int(iv.start_ts), int(iv.end_ts))
+                    for iv in cov_15m
+                    if iv.status == "COMPLETE" and not iv.truncated and iv.start_ts < iv.end_ts
+                ]
+            )
+            defective_15m_spans = _coalesce_spans(
+                [
+                    (int(iv.start_ts), int(iv.end_ts))
+                    for iv in cov_15m
+                    if iv.status in DEFECTIVE_COVERAGE_STATUSES and iv.start_ts < iv.end_ts
+                ]
+            )
+
+            # Check if 15m has any active journal / unknown_floor barriers (fail closed, 0 reads)
+            src_15m_fences = await self._sqlite.get_startup_pending_fences(key=key_15m)
+            src_15m_j = self._journal_entries_for_stream(key_15m)
+            src_15m_clean = (
+                src_15m_size_ok
+                and bool(complete_15m_spans)
+                and not any(
+                    f.reason in ("unknown_floor", "unreadable_journal") for f in src_15m_fences
+                )
+                and not any(
+                    str(e.get("kind") or "close_intent") == "unknown_floor" for e in src_15m_j
+                )
+            )
+
+            if not src_15m_clean:
+                any_remaining_barriers = True
+            else:
+                # Compute union read range across runnable units (<= 1 Parquet read per pass!)
+                all_spans_to_read: list[tuple[int, int]] = []
+                for _, _, _, _, u_b, _ in eligible_direct_units:
+                    if len(u_b) <= _MAX_15M_DERIVED_BARRIER_REPAIRS_PER_PASS:
+                        all_spans_to_read.extend(u_b)
+                for _, _, _, b_s, b_e in fence_only_candidates[
+                    :_MAX_15M_DERIVED_BARRIER_REPAIRS_PER_PASS
+                ]:
+                    all_spans_to_read.append((b_s, b_e))
+
+                if all_spans_to_read:
+                    read_min_s = min(s for s, _ in all_spans_to_read)
+                    read_max_e = max(e for _, e in all_spans_to_read)
+                    raw_15m_bars = await self._parquet.read_bars(
+                        key_15m,
+                        start_ts=read_min_s,
+                        end_ts=read_max_e,
+                        include_provisional=False,
+                    )
+                    self._ensure_generation(
+                        expected_gen,
+                        c_state=c_state,
+                        expected_contract_gen=expected_contract_gen,
+                    )
+                    bars_by_time: dict[int, list[OHLCVBar]] = {}
+                    for b in raw_15m_bars:
+                        bars_by_time.setdefault(int(b.time), []).append(b)
+
+                    budget_left = _MAX_15M_DERIVED_BARRIER_REPAIRS_PER_PASS
+
+                    # Step E: Eligible direct journal intents (strictly ascending within 1 attempt)
+                    for tf, key_tf, eid, seq, unit_buckets, bound_fids in eligible_direct_units:
+                        if len(unit_buckets) > budget_left:
+                            any_remaining_barriers = True
+                            continue
+                        closed_horizon = latest_closed_bucket_end_utc(
+                            eff_now, tf, root_symbol=c_state.root_symbol
+                        )
+                        target_bars: list[OHLCVBar] = []
+                        valid_unit = True
+                        for b_s, b_e in sorted(unit_buckets, key=lambda x: x[0]):
+                            tb = self._build_derived_15m_target_bar(
+                                tf=tf,
+                                b_s=b_s,
+                                b_e=b_e,
+                                bars_by_time=bars_by_time,
+                                complete_15m_spans=complete_15m_spans,
+                                defective_15m_spans=defective_15m_spans,
+                                closed_horizon_end=closed_horizon,
+                                root_symbol=c_state.root_symbol,
+                                eff_now=eff_now,
+                            )
+                            if tb is None:
+                                valid_unit = False
+                                break
+                            target_bars.append(tb)
+                        if not valid_unit:
+                            for b_s, b_e in unit_buckets:
+                                c_state.derived_15m_barrier_cooldowns[(tf, b_s, b_e)] = (
+                                    now_mono + cooldown_sec
+                                )
+                            any_remaining_barriers = True
+                            continue
+
+                        rc = await self._run_certified_derived_15m_unit(
+                            c_state=c_state,
+                            key_15m=key_15m,
+                            key_tf=key_tf,
+                            unit_buckets=unit_buckets,
+                            target_bars=target_bars,
+                            applicable_journal_seqs=((eid, seq),),
+                            applicable_fence_ids=tuple(bound_fids),
+                            eff_now=eff_now,
+                            expected_gen=expected_gen,
+                            expected_contract_gen=expected_contract_gen,
+                        )
+                        if rc is None:
+                            for b_s, b_e in unit_buckets:
+                                c_state.derived_15m_barrier_cooldowns[(tf, b_s, b_e)] = (
+                                    now_mono + cooldown_sec
+                                )
+                            any_remaining_barriers = True
+                            continue
+
+                        # Step 1: Retire journal entry under async _journal_lock -> L1->L2->L3->L4
+                        async with self._journal_lock:
+                            j_ok = await run_in_arbiter(
+                                self._retire_finite_journal_with_receipts_sync,
+                                key=key_tf,
+                                entry_ids_to_seqs={eid: seq},
+                                required_spans=unit_buckets,
+                                receipts=[rc],
+                                arbiter=self._arbiter,
+                                op_default_class=PriorityClass.P0,
+                            )
+                        if not j_ok:
+                            for b_s, b_e in unit_buckets:
+                                c_state.derived_15m_barrier_cooldowns[(tf, b_s, b_e)] = (
+                                    now_mono + cooldown_sec
+                                )
+                            any_remaining_barriers = True
+                            continue
+
+                        # Step 2: Retire bound SQLite finite fences via R7-G1 valid_spans guard
+                        if bound_fids:
+                            try:
+                                guard_cm = self._make_finite_fence_commit_guard_cm(
+                                    key=key_tf,
+                                    receipts=[rc],
+                                    allowed_fence_ids=bound_fids,
+                                )
+                                await self._await_shielded(
+                                    self._sqlite.remove_startup_pending_fence_intervals(
+                                        key_tf,
+                                        unit_buckets,
+                                        allowed_fence_ids=set(bound_fids),
+                                        forbid_corrupted_overlap=True,
+                                        require_target_complete_spans=unit_buckets,
+                                        require_target_coverage_snapshot=(
+                                            unit_buckets[0][0],
+                                            unit_buckets[-1][1],
+                                            rc.coverage_snapshot[0],
+                                            rc.coverage_snapshot[1],
+                                        ),
+                                        commit_guard_cm=guard_cm,
+                                    )
+                                )
+                            except PairedRepairAbortedError:
+                                any_remaining_barriers = True
+                                continue
+
+                        for b_s, b_e in unit_buckets:
+                            c_state.derived_15m_barrier_cooldowns.pop((tf, b_s, b_e), None)
+                        healed_buckets += len(unit_buckets)
+                        budget_left -= len(unit_buckets)
+
+                    # Step F: Fence-only SQLite batches (<= budget_left, grouped by (tf, fid))
+                    processed_f_count = 0
+                    grouped_f: dict[tuple[str, StorageDatasetKey, int], list[tuple[int, int]]] = {}
+                    for tf, key_tf, fid, b_s, b_e in fence_only_candidates:
+                        if budget_left <= 0:
+                            any_remaining_barriers = True
+                            break
+                        if processed_f_count >= budget_left:
+                            any_remaining_barriers = True
+                            break
+                        grouped_f.setdefault((tf, key_tf, fid), []).append((b_s, b_e))
+                        processed_f_count += 1
+                    c_state.derived_15m_barrier_cursor = (
+                        (c_state.derived_15m_barrier_cursor + processed_f_count)
+                        if fence_only_candidates
+                        else 0
+                    )
+
+                    for (tf, key_tf, fid), raw_buckets in grouped_f.items():
+                        # Deduplicate and keep strictly ascending
+                        unit_buckets = sorted(set(raw_buckets), key=lambda x: x[0])
+                        closed_horizon = latest_closed_bucket_end_utc(
+                            eff_now, tf, root_symbol=c_state.root_symbol
+                        )
+                        valid_pairs: list[tuple[tuple[int, int], OHLCVBar]] = []
+                        for b_s, b_e in unit_buckets:
+                            tb = self._build_derived_15m_target_bar(
+                                tf=tf,
+                                b_s=b_s,
+                                b_e=b_e,
+                                bars_by_time=bars_by_time,
+                                complete_15m_spans=complete_15m_spans,
+                                defective_15m_spans=defective_15m_spans,
+                                closed_horizon_end=closed_horizon,
+                                root_symbol=c_state.root_symbol,
+                                eff_now=eff_now,
+                            )
+                            if tb is None:
+                                c_state.derived_15m_barrier_cooldowns[(tf, b_s, b_e)] = (
+                                    now_mono + cooldown_sec
+                                )
+                                any_remaining_barriers = True
+                                continue
+                            valid_pairs.append(((b_s, b_e), tb))
+                        if not valid_pairs:
+                            continue
+                        v_buckets = [p[0] for p in valid_pairs]
+                        v_bars = [p[1] for p in valid_pairs]
+                        rc = await self._run_certified_derived_15m_unit(
+                            c_state=c_state,
+                            key_15m=key_15m,
+                            key_tf=key_tf,
+                            unit_buckets=v_buckets,
+                            target_bars=v_bars,
+                            applicable_journal_seqs=(),
+                            applicable_fence_ids=((fid,) if fid > 0 else ()),
+                            eff_now=eff_now,
+                            expected_gen=expected_gen,
+                            expected_contract_gen=expected_contract_gen,
+                        )
+                        if rc is None:
+                            for b_s, b_e in v_buckets:
+                                c_state.derived_15m_barrier_cooldowns[(tf, b_s, b_e)] = (
+                                    now_mono + cooldown_sec
+                                )
+                            any_remaining_barriers = True
+                            continue
+                        if fid > 0:
+                            try:
+                                guard_cm = self._make_finite_fence_commit_guard_cm(
+                                    key=key_tf,
+                                    receipts=[rc],
+                                    allowed_fence_ids={fid},
+                                )
+                                await self._await_shielded(
+                                    self._sqlite.remove_startup_pending_fence_intervals(
+                                        key_tf,
+                                        v_buckets,
+                                        allowed_fence_ids={fid},
+                                        forbid_corrupted_overlap=True,
+                                        require_target_complete_spans=v_buckets,
+                                        require_target_coverage_snapshot=(
+                                            v_buckets[0][0],
+                                            v_buckets[-1][1],
+                                            rc.coverage_snapshot[0],
+                                            rc.coverage_snapshot[1],
+                                        ),
+                                        commit_guard_cm=guard_cm,
+                                    )
+                                )
+                            except PairedRepairAbortedError:
+                                any_remaining_barriers = True
+                                continue
+                        for b_s, b_e in v_buckets:
+                            c_state.derived_15m_barrier_cooldowns.pop((tf, b_s, b_e), None)
+                        healed_buckets += len(v_buckets)
+                        budget_left -= len(v_buckets)
+
+        # Step G: Check exact-horizon unknown_floor sentinel clearing for clean intraday HTFs
+        for tf in target_tfs:
+            if tf not in tf_fences:
+                continue
+            key_tf = StorageDatasetKey("topstepx", c_state.live_mode, cid, tf)
+            post_fences = await self._sqlite.get_startup_pending_fences(key=key_tf)
+            self._ensure_generation(
+                expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+            )
+            has_finite_f = any(
+                f.reason not in ("unknown_floor", "unreadable_journal") for f in post_fences
+            )
+            has_unreadable_f = any(f.reason == "unreadable_journal" for f in post_fences)
+            uf_rows = [f for f in post_fences if f.reason == "unknown_floor"]
+            uf_jseqs = self._snapshot_unknown_floor_journal_seqs_for_stream(key_tf)
+            has_direct_j = any(
+                str(e.get("kind") or "close_intent") != "unknown_floor"
+                for e in self._journal_entries_for_stream(key_tf)
+            )
+            if has_finite_f or has_unreadable_f or has_direct_j:
+                any_remaining_barriers = True
+                continue
+            if uf_rows or uf_jseqs:
+                closed_horizon = latest_closed_bucket_end_utc(
+                    eff_now, tf, root_symbol=c_state.root_symbol
+                )
+                closed_1m_horizon = latest_closed_bucket_end_utc(
+                    eff_now, "1m", root_symbol=c_state.root_symbol
+                )
+                recent_cutoff = closed_1m_horizon - 900
+                cov_rows = await self._sqlite.get_coverage_intervals(key_tf)
+                self._ensure_generation(
+                    expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+                )
+                comp_starts = [
+                    int(iv.start_ts)
+                    for iv in cov_rows
+                    if iv.status == "COMPLETE" and not iv.truncated and iv.start_ts < iv.end_ts
+                ]
+                if not comp_starts:
+                    any_remaining_barriers = True
+                    continue
+                hf_s = min(comp_starts)
+                hf_e = closed_horizon
+                closed_sessions = _collect_closed_session_spans(
+                    hf_s, hf_e, root_symbol=c_state.root_symbol
+                )
+                uf_snap = _UnknownFloorSnapshot(
+                    journal_seqs=uf_jseqs,
+                    sqlite_fence_ids=frozenset(
+                        int(f.id) for f in uf_rows if int(getattr(f, "id", 0)) > 0
+                    ),
+                    sqlite_fence_bounds={
+                        int(f.id): (int(f.start_ts), int(f.end_ts), str(f.reason))
+                        for f in uf_rows
+                        if int(getattr(f, "id", 0)) > 0
+                    },
+                )
+                cleared = await self._retire_unknown_floor_proof_based(
+                    key_tf,
+                    snapshot=uf_snap,
+                    c_state=c_state,
+                    expected_gen=expected_gen,
+                    expected_contract_gen=expected_contract_gen,
+                    require_unknown_floor_horizon_proof=(
+                        hf_s,
+                        hf_e,
+                        recent_cutoff,
+                        closed_sessions,
+                    ),
+                    forbid_finite_journal_entries=True,
+                )
+                if not cleared:
+                    any_remaining_barriers = True
+                else:
+                    healed_buckets += 1
+
+        if healed_buckets > 0:
+            await self._refresh_dirty_startup_active()
+
+        return _Derived15mHealResult(
+            has_remaining_barriers=any_remaining_barriers,
+            healed_buckets=healed_buckets,
+            deferred_intents=deferred_intents,
+        )
+
     async def _run_bounded_abandoned_repairs_for_contract(
         self,
         c_state: ContractFeedRuntime,
@@ -10851,6 +12142,8 @@ class LiveFeedService:
                     continue
                 any_corrupted = True
                 repair_reason = getattr(iv, "repair_reason", "")
+                if repair_reason in _STRICT_LANE_REPAIR_REASONS:
+                    continue
                 if not (
                     repair_reason == "abandoned_repair_reclaimed"
                     or (tf == "1d" and repair_reason == "quarantine")
@@ -11427,6 +12720,19 @@ class LiveFeedService:
                 c_state=c_state,
                 expected_contract_gen=expected_contract_gen,
             )
+            derived_res = await self._heal_fenced_15m_aligned_htfs_for_contract(
+                c_state,
+                eff_now=eff_now,
+                expected_gen=expected_global_gen,
+                expected_contract_gen=expected_contract_gen,
+            )
+            if derived_res.has_remaining_barriers:
+                contract_had_gap = True
+            self._ensure_generation(
+                expected_global_gen,
+                c_state=c_state,
+                expected_contract_gen=expected_contract_gen,
+            )
             if await self._run_bounded_abandoned_repairs_for_contract(
                 c_state,
                 eff_now=eff_now,
@@ -11928,6 +13234,15 @@ class LiveFeedService:
                                 self._mono_clock() + self._rate_limit_cooldown_sec
                             )
 
+                self._ensure_generation(recovery_gen)
+                derived_res = await self._heal_fenced_15m_aligned_htfs_for_contract(
+                    c_state,
+                    eff_now=eff_now,
+                    expected_gen=recovery_gen,
+                    expected_contract_gen=c_state.generation,
+                )
+                if derived_res.has_remaining_barriers:
+                    contract_had_gap = True
                 self._ensure_generation(recovery_gen)
                 if await self._run_bounded_abandoned_repairs_for_contract(
                     c_state,

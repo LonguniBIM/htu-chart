@@ -37,7 +37,7 @@ from app.engine.session_calendar import (
     timeframe_seconds,
 )
 from app.storage.executor_arbiter import PriorityClass, _SharedExecutorArbiter, run_in_arbiter
-from app.storage.publication import _StoragePublicationCoordinator
+from app.storage.publication import ScopedStamp, _StoragePublicationCoordinator
 
 if TYPE_CHECKING:
     from app.storage.sqlite_store import SqliteStore
@@ -492,6 +492,8 @@ class ParquetStore:
         preserve_existing_closed: bool = False,
         _quality_lock_held: bool = False,
         fence_guard: Callable[[], bool] | None = None,
+        post_commit_stamp_cutoff: int | None = None,
+        out_post_commit_stamp: list[ScopedStamp | None] | None = None,
     ) -> UpsertResult:
         """Validate, merge with provisional-bar precedence, and atomically persist bars."""
         self._require_mutations_allowed()
@@ -592,11 +594,21 @@ class ParquetStore:
             finally:
                 self._active_replaced_flag_by_key.pop(path_lock_key, None)
                 if coord is not None:
-                    coord.end_write(
-                        key,
-                        committed=bool(replaced_flag),
-                        min_ts=min_touched_ts,
-                    )
+                    if post_commit_stamp_cutoff is not None:
+                        st = coord.end_write_and_capture_stamp(
+                            key,
+                            committed=bool(replaced_flag),
+                            min_ts=min_touched_ts,
+                            stamp_cutoffs=[(key, post_commit_stamp_cutoff)],
+                        )
+                        if out_post_commit_stamp is not None:
+                            out_post_commit_stamp.append(st)
+                    else:
+                        coord.end_write(
+                            key,
+                            committed=bool(replaced_flag),
+                            min_ts=min_touched_ts,
+                        )
             if aborted_flag:
                 return 0, None, None, None, ()
             if self._sqlite_store is not None and (valid_bars or target.exists()):

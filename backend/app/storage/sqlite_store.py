@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,7 +34,17 @@ from app.engine.instruments import StorageDatasetKey, infer_root_symbol
 from app.engine.ohlcv import OHLCVBar
 from app.engine.session_calendar import bucket_bounds
 from app.storage.executor_arbiter import PriorityClass, _SharedExecutorArbiter, run_in_arbiter
-from app.storage.publication import PairedRepairAbortedError, _StoragePublicationCoordinator
+from app.storage.publication import (
+    PairedRepairAbortedError,
+    ScopedStamp,
+    _StoragePublicationCoordinator,
+)
+
+_ACTIVE_REPAIR_REASONS = ("repair_in_progress", "derived_15m_barrier_repair")
+_STRICT_LANE_REPAIR_REASONS = (
+    "derived_15m_barrier_repair",
+    "abandoned_derived_15m_barrier_repair",
+)
 
 CoverageStatus = Literal["COMPLETE", "CORRUPTED", "TRUNCATED", "PROVIDER_GAP"]
 _VALID_COVERAGE_STATUSES = frozenset({"COMPLETE", "CORRUPTED", "TRUNCATED", "PROVIDER_GAP"})
@@ -2815,7 +2826,7 @@ class SqliteStore:
                         ):
                             log_status = (
                                 "REPAIR_IN_PROGRESS"
-                                if repair_reason == "repair_in_progress"
+                                if repair_reason in _ACTIVE_REPAIR_REASONS
                                 else status
                             )
                             conn.execute(
@@ -3782,10 +3793,17 @@ class SqliteStore:
                         cur = conn.execute(
                             """
                             UPDATE coverage_intervals
-                            SET repair_reason = 'abandoned_repair_reclaimed'
+                            SET repair_reason = CASE
+                                WHEN repair_reason = 'derived_15m_barrier_repair'
+                                THEN 'abandoned_derived_15m_barrier_repair'
+                                ELSE 'abandoned_repair_reclaimed'
+                            END
                             WHERE provider = ? AND live_mode = ?
                               AND contract_id = ? AND timeframe = ?
-                              AND status = 'CORRUPTED' AND repair_reason = 'repair_in_progress'
+                              AND status = 'CORRUPTED'
+                              AND repair_reason IN (
+                                  'repair_in_progress', 'derived_15m_barrier_repair'
+                              )
                               AND fence_seq = ?
                             """,
                             (*key_params, eff_seq),
@@ -4151,7 +4169,7 @@ class SqliteStore:
         )
         log_status = (
             "REPAIR_IN_PROGRESS"
-            if repair_reason == "repair_in_progress"
+            if repair_reason in _ACTIVE_REPAIR_REASONS
             else "CORRUPTED"
         )
         conn.executemany(
@@ -4192,6 +4210,27 @@ class SqliteStore:
         )
         if not has_guard:
             with quality_thread_lock, self._lock:
+                conn_chk = self._ensure_conn_locked()
+                strict_ov_u = conn_chk.execute(
+                    """
+                    SELECT repair_reason FROM coverage_intervals
+                    WHERE provider = ? AND live_mode = ?
+                      AND contract_id = ? AND timeframe = ?
+                      AND status IN ('CORRUPTED', 'TRUNCATED')
+                      AND repair_reason IN (
+                          'derived_15m_barrier_repair',
+                          'abandoned_derived_15m_barrier_repair'
+                      )
+                      AND start_ts < ? AND end_ts > ?
+                    LIMIT 1
+                    """,
+                    (*self._key_params(key), end_ts, start_ts),
+                ).fetchone()
+                if strict_ov_u is not None:
+                    raise PairedRepairAbortedError(
+                        f"Strict-lane marker ({strict_ov_u['repair_reason']}) "
+                        "blocks competing single-span begin"
+                    )
                 fence_seq = self._allocate_fence_seq()
                 self._record_coverage_sync(
                     key,
@@ -4222,6 +4261,26 @@ class SqliteStore:
                             conn.execute("BEGIN IMMEDIATE")
                             started_tx = True
                         verified_complete: list[tuple[int, int]] | None = None
+                        strict_ov = conn.execute(
+                            """
+                            SELECT repair_reason FROM coverage_intervals
+                            WHERE provider = ? AND live_mode = ?
+                              AND contract_id = ? AND timeframe = ?
+                              AND status IN ('CORRUPTED', 'TRUNCATED')
+                              AND repair_reason IN (
+                                  'derived_15m_barrier_repair',
+                                  'abandoned_derived_15m_barrier_repair'
+                              )
+                              AND start_ts < ? AND end_ts > ?
+                            LIMIT 1
+                            """,
+                            (*key_params, end_ts, start_ts),
+                        ).fetchone()
+                        if strict_ov is not None:
+                            raise PairedRepairAbortedError(
+                                f"Strict-lane marker ({strict_ov['repair_reason']}) "
+                                "blocks competing single-span begin"
+                            )
                         if require_existing_corrupted:
                             if start_ts >= end_ts:
                                 if started_tx and conn.in_transaction:
@@ -4377,6 +4436,8 @@ class SqliteStore:
         *,
         repair_reason: str = "repair_in_progress",
         commit_fence_guard: Callable[[], bool] | None = None,
+        forbid_hard_defects: bool = False,
+        allow_reclaim_reasons: Collection[str] = (),
     ) -> int:
         raw_valid: list[tuple[int, int]] = []
         for raw_s, raw_e in spans:
@@ -4417,6 +4478,34 @@ class SqliteStore:
                             raise PairedRepairAbortedError(
                                 f"Commit fence guard rejected paired repair begin for {key}"
                             )
+                        allowed_r = set(allow_reclaim_reasons)
+                        for vs, ve in valid_spans:
+                            rows_h = conn.execute(
+                                """
+                                SELECT status, repair_reason
+                                FROM coverage_intervals
+                                WHERE provider = ? AND live_mode = ?
+                                  AND contract_id = ? AND timeframe = ?
+                                  AND status IN ('CORRUPTED', 'TRUNCATED')
+                                  AND start_ts < ? AND end_ts > ?
+                                """,
+                                (*key_params, ve, vs),
+                            ).fetchall()
+                            for row_h in rows_h:
+                                r_st = str(row_h["status"])
+                                r_rsn = str(row_h["repair_reason"] or "")
+                                if r_rsn in _STRICT_LANE_REPAIR_REASONS:
+                                    if r_rsn not in allowed_r or r_st == "TRUNCATED":
+                                        raise PairedRepairAbortedError(
+                                            f"Strict-lane marker ({r_st}/{r_rsn}) "
+                                            "blocks competing begin"
+                                        )
+                                elif forbid_hard_defects and (
+                                    r_st == "TRUNCATED" or r_rsn not in allowed_r
+                                ):
+                                    raise PairedRepairAbortedError(
+                                        f"Hard defect ({r_st}/{r_rsn}) blocks begin"
+                                    )
                         fence_seq = self._allocate_fence_seq()
                         self._write_paired_repair_spans_locked(
                             conn,
@@ -4454,6 +4543,8 @@ class SqliteStore:
         *,
         repair_reason: str = "repair_in_progress",
         commit_fence_guard: Callable[[], bool] | None = None,
+        forbid_hard_defects: bool = False,
+        allow_reclaim_reasons: Collection[str] = (),
     ) -> int:
         """Rule B Step 0 (disjoint batch): fence exact spans in one BEGIN IMMEDIATE tx."""
         return await run_in_arbiter(
@@ -4462,6 +4553,8 @@ class SqliteStore:
             list(spans),
             repair_reason=repair_reason,
             commit_fence_guard=commit_fence_guard,
+            forbid_hard_defects=forbid_hard_defects,
+            allow_reclaim_reasons=tuple(allow_reclaim_reasons),
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
         )
@@ -4525,7 +4618,8 @@ class SqliteStore:
             SELECT start_ts, end_ts
             FROM coverage_intervals
             WHERE provider = ? AND live_mode = ? AND contract_id = ? AND timeframe = ?
-              AND status = 'CORRUPTED' AND repair_reason = 'repair_in_progress'
+              AND status = 'CORRUPTED'
+              AND repair_reason IN ('repair_in_progress', 'derived_15m_barrier_repair')
               AND fence_seq = ?
             """,
             (*self._key_params(key), int(fence_seq)),
@@ -4684,6 +4778,11 @@ class SqliteStore:
         require_1m_full_cover: bool = True,
         forbid_source_complete_key: StorageDatasetKey | None = None,
         watermark_bar_time: int | None = None,
+        require_source_no_pending_fences: tuple[StorageDatasetKey, int, int] | None = None,
+        commit_guard_cm: Callable[[int | None], AbstractContextManager[bool]] | None = None,
+        expected_target_parquet_stamp: ScopedStamp | None = None,
+        receipt_cutoff_ts: int | None = None,
+        out_receipt: list[dict[str, Any]] | None = None,
     ) -> None:
         """Atomically commit extra_gap_spans and extra_complete_spans in one transaction."""
         if start_ts > end_ts:
@@ -4949,8 +5048,47 @@ class SqliteStore:
                                 (*key_params, watermark_bar_time, now_ts),
                             )
 
-                        conn.commit()
-                        commit_ok = True
+                        if require_source_no_pending_fences is not None:
+                            src_k, src_s, src_e = require_source_no_pending_fences
+                            src_pf = conn.execute(
+                                """
+                                SELECT 1 FROM startup_pending_fences
+                                WHERE provider = ? AND live_mode = ?
+                                  AND contract_id = ? AND timeframe = ?
+                                  AND (reason IN ('unknown_floor', 'unreadable_journal')
+                                       OR (start_ts < ? AND end_ts > ?))
+                                LIMIT 1
+                                """,
+                                (*self._key_params(src_k), int(src_e), int(src_s)),
+                            ).fetchone()
+                            if src_pf is not None:
+                                raise PairedRepairAbortedError(
+                                    f"Source {src_k} has overlapping startup_pending_fences"
+                                )
+                        _cov_snap: tuple[int, int] | None = None
+                        _rc_cut = 0
+                        if out_receipt is not None and valid_complete_spans:
+                            _rc_min_s = min(s for s, _ in valid_complete_spans)
+                            _rc_cut = (
+                                int(receipt_cutoff_ts)
+                                if receipt_cutoff_ts is not None
+                                else max(e for _, e in valid_complete_spans)
+                            )
+                            _cov_snap = self._capture_coverage_snapshot_locked(
+                                conn, key, _rc_min_s, _rc_cut
+                            )
+                        if commit_guard_cm is not None:
+                            with commit_guard_cm(eff_min_ts) as _guard_ok:
+                                if not _guard_ok:
+                                    raise PairedRepairAbortedError(
+                                        "Unified source+target commit_guard_cm rejected "
+                                        f"commit for {key}"
+                                    )
+                                conn.commit()
+                                commit_ok = True
+                        else:
+                            conn.commit()
+                            commit_ok = True
                     except BaseException:
                         if conn.in_transaction:
                             conn.rollback()
@@ -4958,12 +5096,44 @@ class SqliteStore:
             finally:
                 if coord is not None:
                     if valid_complete_spans:
-                        coord.end_write(
-                            key,
-                            committed=commit_ok,
-                            min_ts=eff_min_ts,
-                            is_quality_mutation=True,
-                        )
+                        if out_receipt is not None and commit_ok:
+                            _rc_cut = (
+                                int(receipt_cutoff_ts)
+                                if receipt_cutoff_ts is not None
+                                else max(e for _, e in valid_complete_spans)
+                            )
+                            _post_stamp = coord.end_write_and_capture_stamp(
+                                key,
+                                committed=True,
+                                min_ts=eff_min_ts,
+                                is_quality_mutation=True,
+                                stamp_cutoffs=[(key, _rc_cut)],
+                            )
+                            if (
+                                _post_stamp is not None
+                                and _cov_snap is not None
+                                and (
+                                    expected_target_parquet_stamp is None
+                                    or _post_stamp
+                                    == ((key, expected_target_parquet_stamp[0][1] + 1),)
+                                )
+                            ):
+                                out_receipt.append(
+                                    {
+                                        "target_scoped_stamp": _post_stamp,
+                                        "coverage_snapshot": _cov_snap,
+                                        "committed_spans": tuple(valid_complete_spans),
+                                        "cutoff_ts": _rc_cut,
+                                        "fence_seq": int(fence_seq),
+                                    }
+                                )
+                        else:
+                            coord.end_write(
+                                key,
+                                committed=commit_ok,
+                                min_ts=eff_min_ts,
+                                is_quality_mutation=True,
+                            )
                     else:
                         coord.end_write(
                             key,
@@ -4994,6 +5164,15 @@ class SqliteStore:
         require_1m_full_cover: bool = True,
         forbid_source_complete_key: StorageDatasetKey | None = None,
         watermark_bar_time: int | None = None,
+        require_source_no_pending_fences: tuple[StorageDatasetKey, int, int] | None = None,
+        commit_guard_cm: Callable[[int | None], AbstractContextManager[bool]] | None = None,
+        commit_guard_cm_factory: Callable[
+            [ScopedStamp | None], Callable[[int | None], AbstractContextManager[bool]]
+        ]
+        | None = None,
+        expected_target_parquet_stamp_ref: list[ScopedStamp | None] | None = None,
+        receipt_cutoff_ts: int | None = None,
+        out_receipt: list[dict[str, Any]] | None = None,
     ) -> bool:
         """Rule B Step 1+2: Hold quality lock across ownership check, Parquet, and SQLite commit."""
         has_extra_spans = extra_complete_spans is not None or extra_gap_spans is not None
@@ -5105,6 +5284,23 @@ class SqliteStore:
                         require_1m_full_cover=require_1m_full_cover,
                         forbid_source_complete_key=forbid_source_complete_key,
                         watermark_bar_time=watermark_bar_time,
+                        require_source_no_pending_fences=require_source_no_pending_fences,
+                        commit_guard_cm=(
+                            commit_guard_cm_factory(
+                                expected_target_parquet_stamp_ref[0]
+                                if expected_target_parquet_stamp_ref
+                                else None
+                            )
+                            if commit_guard_cm_factory is not None
+                            else commit_guard_cm
+                        ),
+                        expected_target_parquet_stamp=(
+                            expected_target_parquet_stamp_ref[0]
+                            if expected_target_parquet_stamp_ref
+                            else None
+                        ),
+                        receipt_cutoff_ts=receipt_cutoff_ts,
+                        out_receipt=out_receipt,
                         arbiter=self._arbiter,
                         op_default_class=PriorityClass.P0,
                     )
@@ -6060,7 +6256,9 @@ class SqliteStore:
                 WHERE provider = ? AND live_mode = ? AND contract_id = ?
                   AND (
                     (status = 'CORRUPTED'
-                     AND COALESCE(repair_reason, '') != 'repair_in_progress')
+                     AND COALESCE(repair_reason, '') NOT IN (
+                         'repair_in_progress', 'derived_15m_barrier_repair'
+                     ))
                     OR quarantined_count > 0
                   )
                 """,
@@ -6099,8 +6297,17 @@ class SqliteStore:
         clear_unknown_floor: bool = False,
         allowed_fence_ids: Collection[int] | None = None,
         allowed_unknown_floor_ids: Collection[int] | None = None,
+        allowed_unknown_floor_bounds: Mapping[int, tuple[int, int, str]] | None = None,
+        require_target_complete_spans: Sequence[tuple[int, int]] | None = None,
+        require_target_coverage_snapshot: tuple[int, int, int, int] | None = None,
+        require_unknown_floor_horizon_proof: tuple[int, int, int, Sequence[tuple[int, int]]]
+        | None = None,
         forbid_corrupted_overlap: bool = False,
         commit_fence_guard: Callable[[], bool] | None = None,
+        commit_guard_cm: Callable[
+            [int | None, tuple[tuple[int, int], ...]], AbstractContextManager[bool]
+        ]
+        | None = None,
     ) -> int:
         valid_spans = _coalesce_intervals(
             [(int(s), int(e)) for s, e in resolved_spans if int(e) > int(s)]
@@ -6130,9 +6337,14 @@ class SqliteStore:
                     conn = self._ensure_conn_locked()
                     use_immediate = (
                         commit_fence_guard is not None
+                        or commit_guard_cm is not None
                         or forbid_corrupted_overlap
                         or allowed_id_set is not None
                         or allowed_floor_set is not None
+                        or allowed_unknown_floor_bounds is not None
+                        or require_target_complete_spans is not None
+                        or require_target_coverage_snapshot is not None
+                        or require_unknown_floor_horizon_proof is not None
                     )
                     started_tx = False
                     try:
@@ -6170,13 +6382,39 @@ class SqliteStore:
                                 FROM coverage_intervals
                                 WHERE provider = ? AND live_mode = ?
                                   AND contract_id = ? AND timeframe = ?
-                                  AND status = 'CORRUPTED' AND start_ts < end_ts
+                                  AND status IN ('CORRUPTED', 'TRUNCATED') AND start_ts < end_ts
                                 """,
                                 (provider, live_int, cid, tf),
                             ).fetchall()
                             corrupted_spans = [
                                 (int(c["start_ts"]), int(c["end_ts"])) for c in cov_c
                             ]
+                        if require_target_complete_spans:
+                            req_c = _coalesce_intervals(
+                                [
+                                    (int(s), int(e))
+                                    for s, e in require_target_complete_spans
+                                    if int(s) < int(e)
+                                ]
+                            )
+                            verified_c = self._get_verified_complete_spans_locked(conn, key)
+                            if req_c and _subtract_intervals_many(req_c, verified_c):
+                                raise PairedRepairAbortedError(
+                                    "Target COMPLETE proof missing for fence removal"
+                                )
+                        if require_target_coverage_snapshot is not None:
+                            snap_s, snap_e, exp_seq, exp_upd = require_target_coverage_snapshot
+                            cur_seq, cur_upd = self._capture_coverage_snapshot_locked(
+                                conn, key, int(snap_s), int(snap_e)
+                            )
+                            if cur_seq != int(exp_seq) or cur_upd != int(exp_upd):
+                                raise PairedRepairAbortedError(
+                                    "Target coverage snapshot drifted before fence removal"
+                                )
+                        finite_rows_present = any(
+                            str(r["reason"]) not in ("unknown_floor", "unreadable_journal")
+                            for r in rows
+                        )
                         for row in rows:
                             row_id = int(row["id"])
                             r_s = int(row["start_ts"])
@@ -6184,9 +6422,77 @@ class SqliteStore:
                             reason = str(row["reason"])
                             created_at = int(row["created_at_utc"])
                             if reason in ("unknown_floor", "unreadable_journal"):
-                                if clear_unknown_floor and (
-                                    allowed_floor_set is None or row_id in allowed_floor_set
+                                if (
+                                    clear_unknown_floor
+                                    and (allowed_floor_set is None or row_id in allowed_floor_set)
+                                    and (
+                                        allowed_unknown_floor_bounds is None
+                                        or allowed_unknown_floor_bounds.get(row_id)
+                                        == (r_s, r_e, reason)
+                                    )
                                 ):
+                                    if require_unknown_floor_horizon_proof is not None:
+                                        if finite_rows_present:
+                                            raise PairedRepairAbortedError(
+                                                "Finite fences remain; cannot clear unknown_floor"
+                                            )
+                                        (
+                                            hf_s,
+                                            hf_e,
+                                            hf_recent_cutoff,
+                                            hf_closed_sessions,
+                                        ) = require_unknown_floor_horizon_proof
+                                        any_def = conn.execute(
+                                            """
+                                            SELECT 1 FROM coverage_intervals
+                                            WHERE provider = ? AND live_mode = ?
+                                              AND contract_id = ? AND timeframe = ?
+                                              AND status IN ('CORRUPTED', 'TRUNCATED')
+                                              AND start_ts < end_ts
+                                            LIMIT 1
+                                            """,
+                                            (provider, live_int, cid, tf),
+                                        ).fetchone()
+                                        if any_def is not None:
+                                            raise PairedRepairAbortedError(
+                                                "Defective coverage blocks unknown_floor clear"
+                                            )
+                                        cov_ok_rows = conn.execute(
+                                            """
+                                            SELECT start_ts, end_ts, status, truncated
+                                            FROM coverage_intervals
+                                            WHERE provider = ? AND live_mode = ?
+                                              AND contract_id = ? AND timeframe = ?
+                                              AND status IN ('COMPLETE', 'PROVIDER_GAP')
+                                              AND start_ts < end_ts
+                                            """,
+                                            (provider, live_int, cid, tf),
+                                        ).fetchall()
+                                        adm_spans = [
+                                            (int(cr["start_ts"]), int(cr["end_ts"]))
+                                            for cr in cov_ok_rows
+                                            if (
+                                                str(cr["status"]) == "COMPLETE"
+                                                and not bool(cr["truncated"])
+                                            )
+                                            or (
+                                                str(cr["status"]) == "PROVIDER_GAP"
+                                                and not bool(cr["truncated"])
+                                                and int(cr["end_ts"]) <= int(hf_recent_cutoff)
+                                            )
+                                        ]
+                                        adm_spans.extend(
+                                            (int(cs), int(ce))
+                                            for cs, ce in hf_closed_sessions
+                                            if int(cs) < int(ce)
+                                        )
+                                        if int(hf_s) < int(hf_e) and _subtract_intervals_many(
+                                            [(int(hf_s), int(hf_e))],
+                                            _coalesce_intervals(adm_spans),
+                                        ):
+                                            raise PairedRepairAbortedError(
+                                                "Horizon proof incomplete at unknown_floor removal"
+                                            )
                                     if forbid_corrupted_overlap and any(
                                         c_s < r_e and c_e > r_s for c_s, c_e in corrupted_spans
                                     ):
@@ -6243,6 +6549,18 @@ class SqliteStore:
                             raise PairedRepairAbortedError(
                                 "remove_startup_pending_fence_intervals aborted by stale guard"
                             )
+                        if commit_guard_cm is not None:
+                            # R7-G1: Bind guard directly to exact normalized valid_spans
+                            # subtracted inside this transaction.
+                            with commit_guard_cm(min_s, tuple(valid_spans)) as guard_ok:
+                                if not guard_ok:
+                                    raise PairedRepairAbortedError(
+                                        "remove_startup_pending_fence_intervals aborted by "
+                                        "commit_guard_cm"
+                                    )
+                                conn.commit()
+                                committed = True
+                                return removed
                         conn.commit()
                         committed = True
                         return removed
@@ -6267,8 +6585,17 @@ class SqliteStore:
         clear_unknown_floor: bool = False,
         allowed_fence_ids: Collection[int] | None = None,
         allowed_unknown_floor_ids: Collection[int] | None = None,
+        allowed_unknown_floor_bounds: Mapping[int, tuple[int, int, str]] | None = None,
+        require_target_complete_spans: Sequence[tuple[int, int]] | None = None,
+        require_target_coverage_snapshot: tuple[int, int, int, int] | None = None,
+        require_unknown_floor_horizon_proof: tuple[int, int, int, Sequence[tuple[int, int]]]
+        | None = None,
         forbid_corrupted_overlap: bool = False,
         commit_fence_guard: Callable[[], bool] | None = None,
+        commit_guard_cm: Callable[
+            [int | None, tuple[tuple[int, int], ...]], AbstractContextManager[bool]
+        ]
+        | None = None,
     ) -> int:
         """Retire resolved subranges from startup_pending_fences, keeping unresolved rows."""
         return await run_in_arbiter(
@@ -6278,8 +6605,13 @@ class SqliteStore:
             clear_unknown_floor=clear_unknown_floor,
             allowed_fence_ids=allowed_fence_ids,
             allowed_unknown_floor_ids=allowed_unknown_floor_ids,
+            allowed_unknown_floor_bounds=allowed_unknown_floor_bounds,
+            require_target_complete_spans=require_target_complete_spans,
+            require_target_coverage_snapshot=require_target_coverage_snapshot,
+            require_unknown_floor_horizon_proof=require_unknown_floor_horizon_proof,
             forbid_corrupted_overlap=forbid_corrupted_overlap,
             commit_fence_guard=commit_fence_guard,
+            commit_guard_cm=commit_guard_cm,
             arbiter=self._arbiter,
             op_default_class=PriorityClass.P0,
         )

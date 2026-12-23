@@ -8,7 +8,7 @@ import contextlib
 import contextvars
 import threading
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 
 from app.engine.instruments import StorageDatasetKey
 
@@ -204,17 +204,79 @@ class _StoragePublicationCoordinator:
                     is_quality_mutation=is_quality_mutation,
                 )
 
+    def end_write_and_capture_stamp(
+        self,
+        key: StorageDatasetKey,
+        *,
+        committed: bool,
+        min_ts: int | None = None,
+        is_quality_mutation: bool = False,
+        stamp_cutoffs: Sequence[tuple[StorageDatasetKey, int | None]] = (),
+    ) -> ScopedStamp | None:
+        """Atomically end write, bump tracker iff committed, and capture scoped stamp."""
+        norm_ts = int(min_ts) if min_ts is not None else None
+        with self._lock:
+            active = self._in_flight.get(key)
+            if active:
+                try:
+                    active.remove(norm_ts)
+                except ValueError:
+                    active.pop()
+                if not active:
+                    self._in_flight.pop(key, None)
+            if committed:
+                self._get_tracker_locked(key).record_commit(
+                    norm_ts,
+                    is_quality_mutation=is_quality_mutation,
+                )
+            if not committed or not stamp_cutoffs:
+                return None
+            return self._capture_scoped_stamp_locked(stamp_cutoffs)
+
     def _has_conflicting_in_flight_locked(
         self,
         key: StorageDatasetKey,
         cutoff: int | None,
+        *,
+        exclude_one_mark: tuple[bool, int | None] = (False, None),
     ) -> bool:
         active = self._in_flight.get(key)
         if not active:
             return False
-        if cutoff is None:
-            return True
-        return any(ts is None or ts < cutoff for ts in active)
+        has_excl, excl_ts = exclude_one_mark
+        excluded = False
+        for ts in active:
+            if has_excl and not excluded and ts == excl_ts:
+                excluded = True
+                continue
+            if cutoff is None or ts is None or ts < cutoff:
+                return True
+        return False
+
+    @contextlib.contextmanager
+    def hold_scoped_stamp_lock(
+        self,
+        relevant_keys_with_cutoffs: Sequence[tuple[StorageDatasetKey, int | None]],
+        expected_stamp: ScopedStamp,
+        *,
+        extra_guard: Callable[[], bool] | None = None,
+        exclude_self_in_flight: Mapping[StorageDatasetKey, int | None] | None = None,
+    ) -> Iterator[bool]:
+        """Acquire self._lock once and hold it across stamp check, extra_guard, and commit."""
+        excl_map = exclude_self_in_flight or {}
+        with self._lock:
+            valid = True
+            actual: list[tuple[StorageDatasetKey, int]] = []
+            for k, cutoff in relevant_keys_with_cutoffs:
+                excl = (k in excl_map, excl_map.get(k))
+                if self._has_conflicting_in_flight_locked(k, cutoff, exclude_one_mark=excl):
+                    valid = False
+                    break
+                actual.append((k, _resolve_key_version(self._get_tracker_locked(k), cutoff)))
+            ok = bool(valid and tuple(actual) == expected_stamp)
+            if ok and extra_guard is not None and not extra_guard():
+                ok = False
+            yield ok
 
     def has_conflicting_in_flight(
         self,
