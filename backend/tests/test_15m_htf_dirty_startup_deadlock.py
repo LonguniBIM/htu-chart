@@ -1080,6 +1080,70 @@ async def test_dr004_w9_continuous_journal_guard_and_legacy_clear_floor(tmp_path
             t_wr.join(timeout=3.0)
             assert writer_finished_before_release == [False]
 
+            # 1b) Reverse ordering: real journal writer acquires _journal_io_lock FIRST,
+            #     merges unknown_floor, and remover's commit_guard_cm waits and aborts cleanly.
+            await svc._journal_retire_entries(list(svc._journal_entries.keys()))
+            await sqlite.add_startup_pending_fences(key_1h, [(0, t_1h_e, "unknown_floor")])
+            uf_rev = (await sqlite.get_startup_pending_fences(key=key_1h))[0]
+            uf_rev_bounds = {uf_rev.id: (uf_rev.start_ts, uf_rev.end_ts, uf_rev.reason)}
+            writer_in_lock = threading.Event()
+            remover_started = threading.Event()
+            remover_saw_entry: list[bool] = []
+            remover_aborted: list[bool] = []
+
+            @contextlib.contextmanager
+            def _checking_cm(_ms: int | None, _vs: tuple[tuple[int, int], ...]) -> Any:
+                remover_started.set()
+                with svc._journal_io_lock:
+                    has_uf = any(
+                        str(e.get("kind") or "close_intent") == "unknown_floor"
+                        and str(e.get("contract_id", "")).upper() == key_1h.contract_id
+                        and str(e.get("timeframe", "")) == key_1h.timeframe
+                        for e in svc._journal_entries.values()
+                    )
+                    remover_saw_entry.append(has_uf)
+                    yield not has_uf
+
+            def _writer_first() -> None:
+                with svc._journal_io_lock:
+                    writer_in_lock.set()
+                    remover_started.wait(timeout=2.0)
+                    time.sleep(0.05)
+                    svc._journal_merge_batch_entries_sync(
+                        [(key_1h, 0, 1, "6A", svc._generation, 0)], kind="unknown_floor"
+                    )
+
+            def _remover_second() -> None:
+                try:
+                    sqlite._remove_startup_pending_fence_intervals_sync(
+                        key_1h,
+                        (),
+                        clear_unknown_floor=True,
+                        allowed_unknown_floor_ids={uf_rev.id},
+                        allowed_unknown_floor_bounds=uf_rev_bounds,
+                        require_unknown_floor_horizon_proof=(t_1800, t_1h_e, t_1800 - 900, ()),
+                        forbid_corrupted_overlap=True,
+                        commit_guard_cm=_checking_cm,
+                    )
+                    remover_aborted.append(False)
+                except PairedRepairAbortedError:
+                    remover_aborted.append(True)
+
+            t_wr2 = threading.Thread(target=_writer_first)
+            t_wr2.start()
+            assert writer_in_lock.wait(timeout=2.0)
+            t_rem2 = threading.Thread(target=_remover_second)
+            t_rem2.start()
+            t_wr2.join(timeout=3.0)
+            t_rem2.join(timeout=3.0)
+            assert remover_saw_entry == [True]
+            assert remover_aborted == [True]
+            assert any(
+                f.id == uf_rev.id for f in await sqlite.get_startup_pending_fences(key=key_1h)
+            )
+            await svc._journal_retire_entries(list(svc._journal_entries.keys()))
+            await sqlite.clear_startup_pending_fences(key=key_1h)
+
             # 2) Same-bounds quarantine and older horizon hole reject unknown_floor removal.
             await sqlite.add_startup_pending_fences(key_1h, [(0, t_1h_e, "unknown_floor")])
             uf2 = (await sqlite.get_startup_pending_fences(key=key_1h))[0]

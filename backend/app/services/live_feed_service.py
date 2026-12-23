@@ -9179,6 +9179,7 @@ class LiveFeedService:
                             self._sqlite.release_active_repair(key_htf, htf_fence_c)
                         _ensure_htf_gen()
                         if committed_plain:
+                            clean_committed_spans.append((covered_start_utc, htf_closed_end))
                             c_state.coverage_heal_seq += 1
                             if closed_htf:
                                 recovered_any_closed = True
@@ -9486,11 +9487,17 @@ class LiveFeedService:
                     continue
                 j_s = int(j_entry["interval_start"])
                 j_e = int(j_entry["interval_end"])
-                if j_s < j_e:
-                    direct_journal_htf_spans.append((j_s, j_e))
+                if j_s < j_e and j_s < htf_closed_end:
+                    direct_journal_htf_spans.append((j_s, min(j_e, htf_closed_end)))
             for f_row in pending_fences_htf:
-                if f_row.reason == "journal_close_intent" and f_row.start_ts < f_row.end_ts:
-                    direct_journal_htf_spans.append((int(f_row.start_ts), int(f_row.end_ts)))
+                if (
+                    f_row.reason == "journal_close_intent"
+                    and f_row.start_ts < f_row.end_ts
+                    and int(f_row.start_ts) < htf_closed_end
+                ):
+                    direct_journal_htf_spans.append(
+                        (int(f_row.start_ts), min(int(f_row.end_ts), htf_closed_end))
+                    )
             contested_direct_htf = _subtract_spans_fast(
                 direct_journal_htf_spans, rewritten_htf_spans
             )
@@ -10200,6 +10207,80 @@ class LiveFeedService:
                                 expected_gen=expected_gen,
                                 require_complete_key=key_15m,
                             )
+                        # Finite fences (journal_close_intent / partial_parquet) are retired
+                        # exclusively by _heal_fenced_15m_aligned_htfs_for_contract with
+                        # TargetRepairReceipt proof. Only an uncontested unknown_floor sentinel
+                        # (zero finite fences, zero unreadable_journal, zero direct close_intent,
+                        # zero in-window defects/gaps, full 15m bootstrap cover) is cleared here
+                        # using the hardened continuous _journal_io_lock proof helper (DR-004/W9).
+                        if (
+                            derived_htf in fenced_derived_tfs
+                            and verified_spans
+                            and _spans_cover(complete_15m_spans, bootstrap_start, closed_15m_end)
+                        ):
+                            post_fences_derived = await self._sqlite.get_startup_pending_fences(
+                                key=key_derived
+                            )
+                            has_finite_or_unreadable = any(
+                                f_row.reason != "unknown_floor" for f_row in post_fences_derived
+                            )
+                            has_direct_j = any(
+                                str(e.get("kind") or "close_intent") != "unknown_floor"
+                                for e in self._journal_entries_for_stream(key_derived)
+                            )
+                            if not has_finite_or_unreadable and not has_direct_j:
+                                post_cov_derived = await self._sqlite.get_coverage_intervals(
+                                    key_derived
+                                )
+                                self._ensure_generation(expected_gen)
+                                in_win_def = any(
+                                    cov.status in DEFECTIVE_COVERAGE_STATUSES
+                                    and cov.start_ts < derived_closed_end
+                                    and cov.end_ts > bootstrap_start
+                                    for cov in post_cov_derived
+                                )
+                                in_win_pgap = any(
+                                    cov.status == "PROVIDER_GAP"
+                                    and cov.start_ts < derived_closed_end
+                                    and cov.end_ts > bootstrap_start
+                                    for cov in post_cov_derived
+                                )
+                                uf_rows_d = [
+                                    f_row
+                                    for f_row in post_fences_derived
+                                    if int(getattr(f_row, "id", 0)) > 0
+                                    and f_row.reason == "unknown_floor"
+                                ]
+                                uf_jseqs_d = self._snapshot_unknown_floor_journal_seqs_for_stream(
+                                    key_derived
+                                )
+                                if (
+                                    not in_win_def
+                                    and not in_win_pgap
+                                    and (uf_rows_d or uf_jseqs_d)
+                                ):
+                                    uf_snap_d = _UnknownFloorSnapshot(
+                                        journal_seqs=uf_jseqs_d,
+                                        sqlite_fence_ids=frozenset(
+                                            int(f_row.id) for f_row in uf_rows_d
+                                        ),
+                                        sqlite_fence_bounds={
+                                            int(f_row.id): (
+                                                int(f_row.start_ts),
+                                                int(f_row.end_ts),
+                                                str(f_row.reason),
+                                            )
+                                            for f_row in uf_rows_d
+                                        },
+                                    )
+                                    await self._retire_unknown_floor_proof_based(
+                                        key_derived,
+                                        snapshot=uf_snap_d,
+                                        c_state=c_state,
+                                        expected_gen=expected_gen,
+                                        expected_contract_gen=expected_contract_gen,
+                                        forbid_finite_journal_entries=True,
+                                    )
 
         key_405m = StorageDatasetKey("topstepx", c_state.live_mode, cid, "405m")
         raw_direct_405 = await self._parquet.read_bars(
