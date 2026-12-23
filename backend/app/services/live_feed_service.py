@@ -206,7 +206,6 @@ def _split_span_to_cme_buckets(
     if span_s >= span_e:
         return [], []
     open_buckets: list[tuple[int, int]] = []
-    closed_spans: list[tuple[int, int]] = []
     cur_open, _ = bucket_bounds(span_s, tf, root_symbol=root_symbol)
     step = timeframe_seconds(tf)
     seen: set[int] = set()
@@ -217,13 +216,15 @@ def _split_span_to_cme_buckets(
             cursor += step
             continue
         seen.add(b_open)
-        if b_end > span_s and b_open < span_e:
-            if has_open_session_in_range(b_open, b_end, root_symbol=root_symbol):
-                open_buckets.append((b_open, b_end))
-            else:
-                closed_spans.append((max(span_s, b_open), min(span_e, b_end)))
+        if b_end > span_s and b_open < span_e and has_open_session_in_range(
+            b_open, b_end, root_symbol=root_symbol
+        ):
+            open_buckets.append((b_open, b_end))
         nxt = first_bucket_open_at_or_after(b_end, tf)
         cursor = nxt if nxt > cursor else b_end
+    # P1-001: Exact complement captures pure [17:00, 18:00) ET daily/early-close breaks even
+    # when bucket_bounds clamps span_s onto the preceding close boundary.
+    closed_spans = _subtract_spans_fast([(span_s, span_e)], open_buckets)
     return open_buckets, closed_spans
 
 
@@ -1963,17 +1964,22 @@ class LiveFeedService:
         with coord.get_quality_thread_lock(key):  # L1
             with self._sqlite._lock:  # L2
                 conn = self._sqlite._ensure_conn_locked()
-                hard = conn.execute(
+                hard_rows = conn.execute(
                     """
-                    SELECT 1 FROM coverage_intervals
+                    SELECT start_ts, end_ts FROM coverage_intervals
                     WHERE provider = ? AND live_mode = ?
                       AND contract_id = ? AND timeframe = ?
                       AND status IN ('CORRUPTED', 'TRUNCATED') AND start_ts < end_ts
-                    LIMIT 1
                     """,
                     self._sqlite._key_params(key),
-                ).fetchone()
-                if hard is not None:
+                ).fetchall()
+                # P1-002: Only block on CORRUPTED/TRUNCATED overlapping norm_req so disjoint
+                # older defects cannot starve newer viable direct intents.
+                if any(
+                    int(row["start_ts"]) < req_e and int(row["end_ts"]) > req_s
+                    for row in hard_rows
+                    for req_s, req_e in norm_req
+                ):
                     return False
                 verified = self._sqlite._get_verified_complete_spans_locked(conn, key)
                 if _subtract_spans_fast(norm_req, verified):
@@ -2457,39 +2463,148 @@ class LiveFeedService:
                 return False
             return True
 
-        # Step 1: Verify snapshot journal entry_seq and retire matching unknown_floor entries.
-        async with self._journal_lock:
-            with self._journal_io_lock:
-                if not _floor_base_guard():
-                    raise _StaleGenerationAbort
-                if self._journal_unreadable:
-                    return False
-                for eid, entry in self._journal_entries.items():
-                    if (
-                        str(entry.get("provider", "topstepx")) == key.provider
-                        and bool(entry.get("live_mode")) is bool(key.live_mode)
-                        and str(entry.get("contract_id", "")).upper() == key.contract_id
-                        and str(entry.get("timeframe", "")) == key.timeframe
-                    ):
-                        entry_kind = str(entry.get("kind") or "close_intent")
-                        if entry_kind == "unknown_floor":
-                            if eid not in snapshot.journal_seqs:
-                                return False
-                            if int(entry.get("entry_seq", 0)) != snapshot.journal_seqs[eid]:
-                                return False
-                        elif forbid_finite_journal_entries:
+        # Step 1: Verify SQLite horizon/defect proof (when applicable) and snapshot journal
+        # entry_seq atomically under L1 -> L2 -> L4 BEFORE deleting snapshot.journal_seqs
+        # (prevents P2-UF-001 journal-only unknown_floor bypass).
+        if snapshot.journal_seqs:
+            coord = self._coordinator
+
+            def _step1_uf_sync() -> bool:
+                q_lock = (
+                    coord.get_quality_thread_lock(key)
+                    if coord is not None
+                    else contextlib.nullcontext()
+                )
+                with q_lock, self._sqlite._lock:  # L1 -> L2
+                    if require_unknown_floor_horizon_proof is not None:
+                        conn = self._sqlite._ensure_conn_locked()
+                        k_params = self._sqlite._key_params(key)
+                        bad_pf = conn.execute(
+                            """
+                            SELECT 1 FROM startup_pending_fences
+                            WHERE provider = ? AND live_mode = ?
+                              AND contract_id = ? AND timeframe = ?
+                              AND reason != 'unknown_floor'
+                            LIMIT 1
+                            """,
+                            k_params,
+                        ).fetchone()
+                        if bad_pf is not None:
                             return False
-                if snapshot.journal_seqs:
-                    for eid, exp_seq in snapshot.journal_seqs.items():
-                        cur_entry = self._journal_entries.get(eid)
-                        if cur_entry is None or int(cur_entry.get("entry_seq", 0)) != exp_seq:
+                        any_def = conn.execute(
+                            """
+                            SELECT 1 FROM coverage_intervals
+                            WHERE provider = ? AND live_mode = ?
+                              AND contract_id = ? AND timeframe = ?
+                              AND status IN ('CORRUPTED', 'TRUNCATED')
+                              AND start_ts < end_ts
+                            LIMIT 1
+                            """,
+                            k_params,
+                        ).fetchone()
+                        if any_def is not None:
                             return False
-                    remaining = {
-                        k: dict(v)
-                        for k, v in self._journal_entries.items()
-                        if k not in snapshot.journal_seqs
-                    }
-                    self._journal_delete_if_empty_or_write_locked(remaining)
+                        (
+                            hf_s,
+                            hf_e,
+                            hf_recent_cutoff,
+                            hf_closed_sessions,
+                        ) = require_unknown_floor_horizon_proof
+                        cov_ok_rows = conn.execute(
+                            """
+                            SELECT start_ts, end_ts, status, truncated
+                            FROM coverage_intervals
+                            WHERE provider = ? AND live_mode = ?
+                              AND contract_id = ? AND timeframe = ?
+                              AND status IN ('COMPLETE', 'PROVIDER_GAP')
+                              AND start_ts < end_ts
+                            """,
+                            k_params,
+                        ).fetchall()
+                        adm_spans = [
+                            (int(cr["start_ts"]), int(cr["end_ts"]))
+                            for cr in cov_ok_rows
+                            if (str(cr["status"]) == "COMPLETE" and not bool(cr["truncated"]))
+                            or (
+                                str(cr["status"]) == "PROVIDER_GAP"
+                                and not bool(cr["truncated"])
+                                and int(cr["end_ts"]) <= int(hf_recent_cutoff)
+                            )
+                        ]
+                        adm_spans.extend(
+                            (int(cs), int(ce))
+                            for cs, ce in hf_closed_sessions
+                            if int(cs) < int(ce)
+                        )
+                        if int(hf_s) < int(hf_e) and _subtract_spans_fast(
+                            [(int(hf_s), int(hf_e))], _coalesce_spans(adm_spans)
+                        ):
+                            return False
+                    with self._journal_io_lock:  # L4
+                        if not _floor_base_guard():
+                            raise _StaleGenerationAbort
+                        if self._journal_unreadable:
+                            return False
+                        for eid, entry in self._journal_entries.items():
+                            if (
+                                str(entry.get("provider", "topstepx")) == key.provider
+                                and bool(entry.get("live_mode")) is bool(key.live_mode)
+                                and str(entry.get("contract_id", "")).upper() == key.contract_id
+                                and str(entry.get("timeframe", "")) == key.timeframe
+                            ):
+                                entry_kind = str(entry.get("kind") or "close_intent")
+                                if entry_kind == "unknown_floor":
+                                    if eid not in snapshot.journal_seqs:
+                                        return False
+                                    if (
+                                        int(entry.get("entry_seq", 0))
+                                        != snapshot.journal_seqs[eid]
+                                    ):
+                                        return False
+                                elif forbid_finite_journal_entries:
+                                    return False
+                        for eid, exp_seq in snapshot.journal_seqs.items():
+                            cur_entry = self._journal_entries.get(eid)
+                            if (
+                                cur_entry is None
+                                or int(cur_entry.get("entry_seq", 0)) != exp_seq
+                            ):
+                                return False
+                        remaining = {
+                            k: dict(v)
+                            for k, v in self._journal_entries.items()
+                            if k not in snapshot.journal_seqs
+                        }
+                        self._journal_delete_if_empty_or_write_locked(remaining)
+                        return True
+
+            async with self._journal_lock:
+                step1_ok = await run_in_arbiter(
+                    _step1_uf_sync,
+                    arbiter=self._arbiter,
+                    op_default_class=PriorityClass.P0,
+                )
+            if not step1_ok:
+                return False
+        else:
+            async with self._journal_lock:
+                with self._journal_io_lock:
+                    if not _floor_base_guard():
+                        raise _StaleGenerationAbort
+                    if self._journal_unreadable:
+                        return False
+                    for entry in self._journal_entries.values():
+                        if (
+                            str(entry.get("provider", "topstepx")) == key.provider
+                            and bool(entry.get("live_mode")) is bool(key.live_mode)
+                            and str(entry.get("contract_id", "")).upper() == key.contract_id
+                            and str(entry.get("timeframe", "")) == key.timeframe
+                        ):
+                            entry_kind = str(entry.get("kind") or "close_intent")
+                            if entry_kind == "unknown_floor":
+                                return False
+                            if forbid_finite_journal_entries:
+                                return False
 
         # DR-004 / W9: Hold _journal_io_lock (L4) continuously through SQLite conn.commit().
         @contextlib.contextmanager

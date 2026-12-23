@@ -1392,6 +1392,110 @@ async def test_p2_003_bootstrap_unknown_floor_requires_horizon_proof(tmp_path: P
             sqlite.close()
 
 
+@pytest.mark.asyncio
+async def test_deferred_edge_cases_pure_break_disjoint_defect_and_journal_only_uf(
+    tmp_path: Path,
+) -> None:
+    """Contract:
+    - P1-001: _split_span_to_cme_buckets on pure [17:00, 18:00) ET daily break returns
+      open_b=[] and closed_b=[(17:00, 18:00)] so closed_break_only_fences retires it.
+    - P1-002: _retire_finite_journal_with_receipts_sync is NOT starved by a disjoint older
+      CORRUPTED/TRUNCATED coverage row outside norm_req.
+    - P2-UF-001: Journal-only unknown_floor sentinel (empty sqlite_fence_ids) MUST fail closed
+      and remain in journal when horizon proof is incomplete or CORRUPTED exists.
+    """
+    from app.services.live_feed_service import (
+        _split_span_to_cme_buckets,
+        _UnknownFloorSnapshot,
+    )
+
+    b_brk = (_et_ts(2026, 11, 10, 17, 0), _et_ts(2026, 11, 10, 18, 0))
+    open_b, closed_b = _split_span_to_cme_buckets(
+        b_brk[0], b_brk[1], "135m", root_symbol="6A"
+    )
+    assert open_b == []
+    assert closed_b == [b_brk]
+
+    b_old = (_et_ts(2026, 11, 10, 18, 0), _et_ts(2026, 11, 10, 20, 15))
+    b_new = (_et_ts(2026, 11, 10, 20, 15), _et_ts(2026, 11, 10, 22, 30))
+    t_now = b_new[1] + 120
+    key_15m = StorageDatasetKey("topstepx", False, CID_6A, "15m")
+    key_135 = StorageDatasetKey("topstepx", False, CID_6A, "135m")
+
+    async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+        svc, sqlite, parquet, _ = await _make_service(
+            tmp_path, client, contracts=[CID_6A], now_utc=t_now
+        )
+        try:
+            # P1-001 end-to-end: pure daily-break fence retires cleanly to [].
+            await sqlite.add_startup_pending_fences(
+                key_135, [(b_brk[0], b_brk[1], "partial_parquet")]
+            )
+            c_state = svc._contracts[CID_6A]
+            res_cb = await svc._heal_fenced_15m_aligned_htfs_for_contract(
+                c_state, eff_now=t_now, expected_gen=svc._generation
+            )
+            assert res_cb.has_remaining_barriers is False
+            assert await sqlite.get_startup_pending_fences(key=key_135) == []
+
+            # P1-002: Disjoint CORRUPTED row on b_old does NOT block retiring certified b_new.
+            await parquet.upsert_bars(
+                key_15m, _make_15m_bars(b_new[0], b_new[1]), root_symbol="6A", now_utc=t_now
+            )
+            await sqlite.record_coverage(key_15m, b_new[0], b_new[1], status="COMPLETE")
+            await sqlite.record_coverage(key_135, b_old[0], b_old[1], status="CORRUPTED")
+            await svc._journal_merge_batch_entries(
+                [(key_135, b_new[0], b_new[1], "6A", svc._generation, 0)], kind="close_intent"
+            )
+            eid = next(iter(svc._journal_entries.keys()))
+            seq = int(svc._journal_entries[eid]["entry_seq"])
+            tb_new = OHLCVBar(b_new[0], 0.65, 0.66, 0.64, 0.655, 100.0, is_closed=True)
+            rc_new = await svc._run_certified_derived_15m_unit(
+                c_state=c_state,
+                key_15m=key_15m,
+                key_tf=key_135,
+                unit_buckets=[b_new],
+                target_bars=[tb_new],
+                applicable_journal_seqs=((eid, seq),),
+                applicable_fence_ids=(),
+                eff_now=t_now,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+            )
+            assert rc_new is not None
+            assert (
+                svc._retire_finite_journal_with_receipts_sync(
+                    key=key_135,
+                    entry_ids_to_seqs={eid: seq},
+                    required_spans=[b_new],
+                    receipts=[rc_new],
+                )
+                is True
+            )
+            assert svc._journal_entries_for_stream(key_135) == []
+
+            # P2-UF-001: Journal-only unknown_floor (empty sqlite_fence_ids) MUST stay in
+            # journal when CORRUPTED exists or horizon proof is incomplete.
+            await svc._journal_merge_batch_entries(
+                [(key_135, 0, 1, "6A", svc._generation, 0)], kind="unknown_floor"
+            )
+            uf_jseqs = svc._snapshot_unknown_floor_journal_seqs_for_stream(key_135)
+            uf_snap = _UnknownFloorSnapshot(journal_seqs=uf_jseqs, sqlite_fence_ids=frozenset())
+            cleared = await svc._retire_unknown_floor_proof_based(
+                key_135,
+                snapshot=uf_snap,
+                c_state=c_state,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+                require_unknown_floor_horizon_proof=(b_old[0], b_new[1], b_new[1] - 900, ()),
+                forbid_finite_journal_entries=True,
+            )
+            assert cleared is False
+            assert len(svc._journal_entries_for_stream(key_135)) == 1
+        finally:
+            sqlite.close()
+
+
 def _UnknownFloorSnapshot_from_row(uf_row: Any) -> Any:
     from app.services.live_feed_service import _UnknownFloorSnapshot
 
