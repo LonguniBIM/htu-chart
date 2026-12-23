@@ -163,6 +163,19 @@ class _Derived15mHealResult:
     deferred_intents: int
 
 
+def _subtract_closed_session_breaks(
+    spans: Sequence[tuple[int, int]],
+    *,
+    root_symbol: str | None,
+) -> list[tuple[int, int]]:
+    """Remove only exact CME Globex closed-session break intervals from spans."""
+    open_only: list[tuple[int, int]] = []
+    for s, e in _coalesce_spans([(int(a), int(b)) for a, b in spans if int(a) < int(b)]):
+        closed_breaks = _collect_closed_session_spans(s, e, root_symbol=root_symbol)
+        open_only.extend(_subtract_spans_fast([(s, e)], closed_breaks))
+    return _coalesce_spans(open_only)
+
+
 def _receipt_union_covers_spans(
     key: StorageDatasetKey,
     receipts: Sequence[TargetRepairReceipt],
@@ -2018,6 +2031,8 @@ class LiveFeedService:
         receipts: Sequence[TargetRepairReceipt],
         allowed_fence_ids: Collection[int],
         expected_subtracted_spans: Sequence[tuple[int, int]] | None = None,
+        root_symbol: str | None = None,
+        ignore_closed_session_breaks: bool = False,
     ) -> Callable[
         [int | None, tuple[tuple[int, int], ...]], contextlib.AbstractContextManager[bool]
     ]:
@@ -2045,8 +2060,13 @@ class LiveFeedService:
             if norm_expected is not None and norm_actual != norm_expected:
                 yield False
                 return
-            # R7-G1: Receipt union MUST cover 100% of the exact subranges subtracted in SQLite.
-            if not _receipt_union_covers_spans(key, receipts, norm_actual):
+            # R7-G1: Receipt union MUST cover 100% of every open CME subrange subtracted in SQLite.
+            required_for_receipts = (
+                _subtract_closed_session_breaks(norm_actual, root_symbol=root_symbol)
+                if ignore_closed_session_breaks
+                else norm_actual
+            )
+            if not _receipt_union_covers_spans(key, receipts, required_for_receipts):
                 yield False
                 return
             if not allowed_set:
@@ -2081,9 +2101,10 @@ class LiveFeedService:
                             and str(entry.get("timeframe", "")) == key.timeframe
                         ):
                             kind = str(entry.get("kind") or "close_intent")
+                            # P1-001/P2-001: unknown_floor stays active until Step G proves
+                            # the full closed horizon; it must not block finite fence retirement.
                             if kind == "unknown_floor":
-                                yield False
-                                return
+                                continue
                             if (
                                 int(entry["interval_start"]) < union_e
                                 and int(entry["interval_end"]) > union_s
@@ -9156,6 +9177,12 @@ class LiveFeedService:
                     _ensure_htf_gen()
                 else:
                     if htf_closed_end > covered_start_utc:
+                        plain_commit_guard = self._make_write_fence_guard(
+                            expected_gen=expected_gen,
+                            c_state=c_state,
+                            expected_contract_gen=expected_contract_gen,
+                            allow_overflow_recovery=True,
+                        )
                         self._sqlite.claim_active_repair(key_htf)
                         htf_fence_c: int | None = None
                         committed_plain = False
@@ -9175,6 +9202,10 @@ class LiveFeedService:
                                     parquet_write=_write_htf_closed,
                                 )
                             )
+                        except PairedRepairAbortedError as exc:
+                            # P1-004: Strict-lane markers on intraday HTFs reject ordinary begin.
+                            if not plain_commit_guard():
+                                raise _StaleGenerationAbort from exc
                         finally:
                             self._sqlite.release_active_repair(key_htf, htf_fence_c)
                         _ensure_htf_gen()
@@ -10273,12 +10304,38 @@ class LiveFeedService:
                                             for f_row in uf_rows_d
                                         },
                                     )
+                                    # P2-003: Pass exact closed horizon proof backed by
+                                    # verified 15m spans + CME closed breaks.
+                                    hf_s_d = first_bucket_open_at_or_after(
+                                        bootstrap_start, derived_htf
+                                    )
+                                    hf_e_d = derived_closed_end
+                                    recent_cutoff_d = (
+                                        latest_closed_bucket_end_utc(
+                                            eff_now, "1m", root_symbol=c_state.root_symbol
+                                        )
+                                        - 900
+                                    )
+                                    closed_sess_d = _collect_closed_session_spans(
+                                        hf_s_d, hf_e_d, root_symbol=c_state.root_symbol
+                                    )
+                                    horizon_proof_d = (
+                                        (
+                                            hf_s_d,
+                                            hf_e_d,
+                                            recent_cutoff_d,
+                                            [*closed_sess_d, *verified_spans],
+                                        )
+                                        if hf_e_d > hf_s_d
+                                        else None
+                                    )
                                     await self._retire_unknown_floor_proof_based(
                                         key_derived,
                                         snapshot=uf_snap_d,
                                         c_state=c_state,
                                         expected_gen=expected_gen,
                                         expected_contract_gen=expected_contract_gen,
+                                        require_unknown_floor_horizon_proof=horizon_proof_d,
                                         forbid_finite_journal_entries=True,
                                     )
 
@@ -11507,7 +11564,7 @@ class LiveFeedService:
                 self._sqlite.commit_paired_repair(
                     key_tf,
                     unit_min_s,
-                    unit_cutoff_ts,
+                    unit_min_s,
                     fence_seq=fence_seq,
                     parquet_write=_verified_parquet_write,
                     extra_complete_spans=sorted_buckets,
@@ -11652,6 +11709,7 @@ class LiveFeedService:
             tuple[str, StorageDatasetKey, str, int, list[tuple[int, int]], list[int]]
         ] = []
         fence_only_candidates: list[tuple[str, StorageDatasetKey, int, int, int]] = []
+        closed_break_only_fences: list[tuple[str, StorageDatasetKey, int, int, int]] = []
         discovered_buckets = 0
         any_remaining_barriers = False
 
@@ -11746,9 +11804,14 @@ class LiveFeedService:
                     [(int(f.start_ts), clipped_e)], excl_c
                 )
                 for p_s, p_e in remaining_parts:
-                    open_b, _closed_b = _split_span_to_cme_buckets(
+                    open_b, closed_b = _split_span_to_cme_buckets(
                         p_s, p_e, tf, root_symbol=c_state.root_symbol
                     )
+                    if not open_b and closed_b:
+                        # P1-002: Pure closed-session break remainder with zero open CME buckets.
+                        if not (excl_c and _any_span_overlaps_sorted(excl_c, excl_ends, p_s, p_e)):
+                            closed_break_only_fences.append((tf, key_tf, fid, p_s, p_e))
+                        continue
                     for b_s, b_e in open_b:
                         if discovered_buckets >= _MAX_15M_DERIVED_DISCOVERY_BUCKETS_PER_PASS:
                             any_remaining_barriers = True
@@ -11959,17 +12022,26 @@ class LiveFeedService:
                             continue
 
                         # Step 2: Retire bound SQLite finite fences via R7-G1 valid_spans guard
+                        # including any CME closed-session breaks enclosed by certified buckets.
                         if bound_fids:
                             try:
+                                enclosed_breaks_e = _collect_closed_session_spans(
+                                    unit_buckets[0][0],
+                                    unit_buckets[-1][1],
+                                    root_symbol=c_state.root_symbol,
+                                )
+                                sub_spans_e = _coalesce_spans([*unit_buckets, *enclosed_breaks_e])
                                 guard_cm = self._make_finite_fence_commit_guard_cm(
                                     key=key_tf,
                                     receipts=[rc],
                                     allowed_fence_ids=bound_fids,
+                                    root_symbol=c_state.root_symbol,
+                                    ignore_closed_session_breaks=bool(enclosed_breaks_e),
                                 )
                                 await self._await_shielded(
                                     self._sqlite.remove_startup_pending_fence_intervals(
                                         key_tf,
-                                        unit_buckets,
+                                        sub_spans_e,
                                         allowed_fence_ids=set(bound_fids),
                                         forbid_corrupted_overlap=True,
                                         require_target_complete_spans=unit_buckets,
@@ -11983,6 +12055,10 @@ class LiveFeedService:
                                     )
                                 )
                             except PairedRepairAbortedError:
+                                for b_s, b_e in unit_buckets:
+                                    c_state.derived_15m_barrier_cooldowns[(tf, b_s, b_e)] = (
+                                        now_mono + cooldown_sec
+                                    )
                                 any_remaining_barriers = True
                                 continue
 
@@ -12060,15 +12136,23 @@ class LiveFeedService:
                             continue
                         if fid > 0:
                             try:
+                                enclosed_breaks_f = _collect_closed_session_spans(
+                                    v_buckets[0][0],
+                                    v_buckets[-1][1],
+                                    root_symbol=c_state.root_symbol,
+                                )
+                                sub_spans_f = _coalesce_spans([*v_buckets, *enclosed_breaks_f])
                                 guard_cm = self._make_finite_fence_commit_guard_cm(
                                     key=key_tf,
                                     receipts=[rc],
                                     allowed_fence_ids={fid},
+                                    root_symbol=c_state.root_symbol,
+                                    ignore_closed_session_breaks=bool(enclosed_breaks_f),
                                 )
                                 await self._await_shielded(
                                     self._sqlite.remove_startup_pending_fence_intervals(
                                         key_tf,
-                                        v_buckets,
+                                        sub_spans_f,
                                         allowed_fence_ids={fid},
                                         forbid_corrupted_overlap=True,
                                         require_target_complete_spans=v_buckets,
@@ -12082,6 +12166,10 @@ class LiveFeedService:
                                     )
                                 )
                             except PairedRepairAbortedError:
+                                for b_s, b_e in v_buckets:
+                                    c_state.derived_15m_barrier_cooldowns[(tf, b_s, b_e)] = (
+                                        now_mono + cooldown_sec
+                                    )
                                 any_remaining_barriers = True
                                 continue
                         for b_s, b_e in v_buckets:
@@ -12089,7 +12177,81 @@ class LiveFeedService:
                         healed_buckets += len(v_buckets)
                         budget_left -= len(v_buckets)
 
+        # P1-002: Retire pure CME closed-session break remainders with zero open buckets
+        # (never overlapping any direct journal intent or CORRUPTED/TRUNCATED coverage).
+        for _tf, key_tf, fid, cb_s, cb_e in closed_break_only_fences:
+            if has_open_session_in_range(cb_s, cb_e, root_symbol=c_state.root_symbol):
+                continue
+
+            @contextlib.contextmanager
+            def _closed_break_guard_cm(
+                _self_min_s: int | None,
+                actual_valid_spans: tuple[tuple[int, int], ...],
+                _k: StorageDatasetKey = key_tf,
+                _root: str | None = c_state.root_symbol,
+            ) -> Iterator[bool]:
+                if not actual_valid_spans or any(
+                    has_open_session_in_range(int(s), int(e), root_symbol=_root)
+                    for s, e in actual_valid_spans
+                ):
+                    yield False
+                    return
+                u_s = min(int(s) for s, _ in actual_valid_spans)
+                u_e = max(int(e) for _, e in actual_valid_spans)
+                with self._journal_io_lock:
+                    if self._journal_unreadable:
+                        yield False
+                        return
+                    for entry in self._journal_entries.values():
+                        if (
+                            str(entry.get("provider", "topstepx")) == _k.provider
+                            and bool(entry.get("live_mode")) is bool(_k.live_mode)
+                            and str(entry.get("contract_id", "")).upper() == _k.contract_id
+                            and str(entry.get("timeframe", "")) == _k.timeframe
+                        ):
+                            if str(entry.get("kind") or "close_intent") == "unknown_floor":
+                                continue
+                            if (
+                                int(entry["interval_start"]) < u_e
+                                and int(entry["interval_end"]) > u_s
+                            ):
+                                yield False
+                                return
+                    yield True
+
+            try:
+                removed_cb = await self._await_shielded(
+                    self._sqlite.remove_startup_pending_fence_intervals(
+                        key_tf,
+                        [(cb_s, cb_e)],
+                        allowed_fence_ids={fid},
+                        forbid_corrupted_overlap=True,
+                        commit_guard_cm=_closed_break_guard_cm,
+                    )
+                )
+                if removed_cb > 0:
+                    healed_buckets += 1
+            except PairedRepairAbortedError:
+                any_remaining_barriers = True
+
         # Step G: Check exact-horizon unknown_floor sentinel clearing for clean intraday HTFs
+        key_15m_g = StorageDatasetKey("topstepx", c_state.live_mode, cid, "15m")
+        key_1m_g = StorageDatasetKey("topstepx", c_state.live_mode, cid, "1m")
+        cov_15m_g = await self._sqlite.get_coverage_intervals(key_15m_g)
+        cov_1m_g = await self._sqlite.get_coverage_intervals(key_1m_g)
+        self._ensure_generation(
+            expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+        )
+        src_15m_starts = [
+            int(iv.start_ts)
+            for iv in cov_15m_g
+            if iv.status == "COMPLETE" and not iv.truncated and iv.start_ts < iv.end_ts
+        ]
+        src_1m_starts = [
+            int(iv.start_ts)
+            for iv in cov_1m_g
+            if iv.status == "COMPLETE" and not iv.truncated and iv.start_ts < iv.end_ts
+        ]
         for tf in target_tfs:
             if tf not in tf_fences:
                 continue
@@ -12128,11 +12290,31 @@ class LiveFeedService:
                     for iv in cov_rows
                     if iv.status == "COMPLETE" and not iv.truncated and iv.start_ts < iv.end_ts
                 ]
-                if not comp_starts:
+                # P2-002: Never self-confirm hf_s from only key_tf's own COMPLETE rows;
+                # anchor against all coverage rows, 15m/1m source floors, and backfill floor.
+                authoritative_floors: list[int] = [
+                    int(iv.start_ts) for iv in cov_rows if iv.start_ts < iv.end_ts
+                ]
+                if src_15m_starts:
+                    authoritative_floors.append(
+                        first_bucket_open_at_or_after(min(src_15m_starts), tf)
+                    )
+                if src_1m_starts:
+                    authoritative_floors.append(
+                        first_bucket_open_at_or_after(min(src_1m_starts), tf)
+                    )
+                backfill_floor_raw = eff_now - max(1, int(self._initial_backfill_bars)) * 60
+                authoritative_floors.append(
+                    first_bucket_open_at_or_after(backfill_floor_raw, tf)
+                )
+                if not comp_starts or not authoritative_floors:
                     any_remaining_barriers = True
                     continue
-                hf_s = min(comp_starts)
+                hf_s = min(authoritative_floors)
                 hf_e = closed_horizon
+                if hf_s >= hf_e:
+                    any_remaining_barriers = True
+                    continue
                 closed_sessions = _collect_closed_session_spans(
                     hf_s, hf_e, root_symbol=c_state.root_symbol
                 )

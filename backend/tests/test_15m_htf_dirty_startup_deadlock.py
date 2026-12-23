@@ -785,36 +785,64 @@ async def test_w10_composed_commit_order_and_intent_binding(
             await svc._journal_retire_entries(list(svc._journal_entries.keys()))
             monkeypatch.setattr(sqlite, "commit_paired_repair", orig_commit_paired)
 
-            # W10B: Reverse-order receipt invalidation rejected by receipt_union/retire.
+            # W10B: True reverse-order receipt invalidation (mint b2 FIRST, then b1 SECOND)
+            # with valid applicable_journal_seqs matching the live journal entry so rejection
+            # genuinely proves hold_scoped_stamp_lock caught rc_b2's drifted target stamp.
             assert _receipt_union_covers_spans(key_135, [rc_clean], [b1, b2]) is False
-            rc_b2 = await svc._run_certified_derived_15m_unit(
-                c_state=c_state,
-                key_15m=key_15m,
-                key_tf=key_135,
-                unit_buckets=[b2],
-                target_bars=[tb2],
-                applicable_journal_seqs=(),
-                applicable_fence_ids=(),
-                eff_now=t_now,
-                expected_gen=svc._generation,
-                expected_contract_gen=c_state.generation,
-            )
-            assert rc_b2 is not None
-            # Minting b1 after b2 bumps target version so rc_b2's stamp is now stale!
             await svc._journal_merge_batch_entries(
                 [(key_135, b1[0], b2[1], "6A", svc._generation, 0)], kind="close_intent"
             )
             eid = next(iter(svc._journal_entries.keys()))
             seq1 = int(svc._journal_entries[eid]["entry_seq"])
+            rc_rev_b2 = await svc._run_certified_derived_15m_unit(
+                c_state=c_state,
+                key_15m=key_15m,
+                key_tf=key_135,
+                unit_buckets=[b2],
+                target_bars=[tb2],
+                applicable_journal_seqs=((eid, seq1),),
+                applicable_fence_ids=(),
+                eff_now=t_now,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+            )
+            assert rc_rev_b2 is not None
+            # Certifying b1 AFTER b2 bumps target version before b2's cutoff, staling rc_rev_b2!
+            rc_rev_b1 = await svc._run_certified_derived_15m_unit(
+                c_state=c_state,
+                key_15m=key_15m,
+                key_tf=key_135,
+                unit_buckets=[b1],
+                target_bars=[tb1],
+                applicable_journal_seqs=((eid, seq1),),
+                applicable_fence_ids=(),
+                eff_now=t_now,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+            )
+            assert rc_rev_b1 is not None
+            assert _receipt_union_covers_spans(key_135, [rc_rev_b1, rc_rev_b2], [b1, b2]) is True
+            hold_results: list[bool] = []
+            orig_hold_rev = coord.hold_scoped_stamp_lock
+
+            @contextlib.contextmanager
+            def _spy_hold_rev(*args: Any, **kwargs: Any) -> Any:
+                with orig_hold_rev(*args, **kwargs) as ok:
+                    hold_results.append(ok)
+                    yield ok
+
+            monkeypatch.setattr(coord, "hold_scoped_stamp_lock", _spy_hold_rev)
             assert (
                 svc._retire_finite_journal_with_receipts_sync(
                     key=key_135,
                     entry_ids_to_seqs={eid: seq1},
                     required_spans=[b1, b2],
-                    receipts=[rc_clean, rc_b2],
+                    receipts=[rc_rev_b1, rc_rev_b2],
                 )
                 is False
             )
+            assert hold_results == [False]
+            monkeypatch.setattr(coord, "hold_scoped_stamp_lock", orig_hold_rev)
 
             # W10C: Same-ID journal replacement (seq1 -> seq2) rejected with seq1 receipt.
             await sqlite.add_startup_pending_fences(key_135, [(b1[0], b1[1], "partial_parquet")])
@@ -1173,8 +1201,210 @@ async def test_dr004_w9_continuous_journal_guard_and_legacy_clear_floor(tmp_path
                     require_unknown_floor_horizon_proof=(t_1800 - 3600, t_1h_e, t_1800 - 900, ()),
                     forbid_corrupted_overlap=True,
                 )
+            # 3) Legacy _recover_higher_timeframes_from_1m must NOT retire an unrewritten
+            #    direct close_intent over stale COMPLETE coverage (DR-004 / P1-003).
+            key_1m = StorageDatasetKey("topstepx", False, CID_6A, "1m")
+            key_45 = StorageDatasetKey("topstepx", False, CID_6A, "45m")
+            t_45_e = t_1800 + 2700
+            await sqlite.record_coverage(key_1m, t_1800, t_1h_e, status="COMPLETE")
+            await sqlite.record_coverage(key_45, t_1800, t_45_e, status="COMPLETE")
+            await sqlite.add_startup_pending_fences(
+                key_45, [(t_1800, t_45_e, "journal_close_intent")]
+            )
+            await svc._journal_merge_batch_entries(
+                [(key_45, t_1800, t_45_e, "6A", svc._generation, 0)], kind="close_intent"
+            )
+            # Mark 1m gap inside [t_1800, t_45_e) so _recover_higher_timeframes_from_1m does
+            # NOT rewrite [t_1800, t_45_e), leaving stale COMPLETE under direct close_intent.
+            await sqlite.record_coverage(
+                key_1m, t_1800 + 60, t_1800 + 180, status="PROVIDER_GAP", provider_gap=True
+            )
+            c_state = svc._contracts[CID_6A]
+            await svc._recover_higher_timeframes_from_1m(
+                cid=CID_6A,
+                c_state=c_state,
+                higher_tfs=("45m",),
+                backfill_start_1m=t_1800,
+                recon_1m=type("R1m", (), {"open_bar": None, "closed_bars": ()})(),
+                eff_now=t_now,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+                had_1m_gap=False,
+            )
+            assert len(svc._journal_entries_for_stream(key_45)) == 1
+            assert any(
+                f.reason == "journal_close_intent"
+                for f in await sqlite.get_startup_pending_fences(key=key_45)
+            )
         finally:
             sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_g4_review_fixes_coexisting_floor_missing_prefix_and_cme_break(
+    tmp_path: Path,
+) -> None:
+    """Contract (G4 fixes P1-001/P2-001/P2-002/P2-003/P1-002/P1-004):
+    - Finite fence + coexisting unknown_floor journal entry must NOT deadlock (P1-001/P2-001).
+    - Step G must reject unknown_floor when earlier buckets before min(comp_starts) are missing
+      relative to authoritative 15m/1m floors (P2-002).
+    - Multi-day finite fence crossing the 17:00-18:00 ET CME daily break must retire cleanly
+      with zero permanent closed-break remainder (P1-002).
+    - _recover_higher_timeframes_from_1m plain else branch must catch PairedRepairAbortedError
+      when an intraday HTF holds a strict-lane marker (P1-004).
+    - _bootstrap_scanner_15m_history must keep unknown_floor when derived horizon is uncovered
+      by verified 15m spans (P2-003).
+    """
+    # P1-001/P2-001 + P1-002: Tue 14:15..16:30 + 16:30..17:00 ET, daily break 17:00..18:00 ET,
+    # then 18:00..20:15 ET (canonical 135m CME Globex boundaries).
+    b_pre = (_et_ts(2026, 11, 10, 14, 15), _et_ts(2026, 11, 10, 17, 0))
+    b_brk = (_et_ts(2026, 11, 10, 17, 0), _et_ts(2026, 11, 10, 18, 0))
+    b_post = (_et_ts(2026, 11, 10, 18, 0), _et_ts(2026, 11, 10, 20, 15))
+    t_now = b_post[1] + 120
+    key_1m = StorageDatasetKey("topstepx", False, CID_6A, "1m")
+    key_15m = StorageDatasetKey("topstepx", False, CID_6A, "15m")
+    key_135 = StorageDatasetKey("topstepx", False, CID_6A, "135m")
+
+    async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+        svc, sqlite, parquet, _ = await _make_service(
+            tmp_path, client, contracts=[CID_6A], now_utc=t_now
+        )
+        try:
+            bars_pre = _make_15m_bars(b_pre[0], b_pre[1])
+            bars_post = _make_15m_bars(b_post[0], b_post[1])
+            await parquet.upsert_bars(
+                key_15m, [*bars_pre, *bars_post], root_symbol="6A", now_utc=t_now
+            )
+            await sqlite.record_coverage(key_15m, b_pre[0], b_pre[1], status="COMPLETE")
+            await sqlite.record_coverage(key_15m, b_post[0], b_post[1], status="COMPLETE")
+            await sqlite.record_coverage(key_1m, b_pre[0], b_post[1], status="COMPLETE")
+
+            # Seed multi-day finite fence crossing 17:00-18:00 ET break + coexisting unknown_floor
+            await sqlite.add_startup_pending_fences(
+                key_135,
+                [(b_pre[0], b_post[1], "partial_parquet"), (0, b_post[1], "unknown_floor")],
+            )
+            await svc._journal_merge_batch_entries(
+                [(key_135, 0, 1, "6A", svc._generation, 0)], kind="unknown_floor"
+            )
+
+            c_state = svc._contracts[CID_6A]
+            res = await svc._heal_fenced_15m_aligned_htfs_for_contract(
+                c_state, eff_now=t_now, expected_gen=svc._generation
+            )
+            # Both finite multi-day fence (including 17:00-18:00 break) AND unknown_floor cleared!
+            assert res.has_remaining_barriers is False
+            assert await sqlite.get_startup_pending_fences(key=key_135) == []
+            assert svc._journal_entries_for_stream(key_135) == []
+            got_135 = [b.time for b in await parquet.read_bars(key_135)]
+            assert b_pre[0] in got_135 and b_post[0] in got_135
+            assert b_brk[0] not in got_135
+
+            # P2-002: Missing prefix before min(comp_starts) retains unknown_floor!
+            key_1h = StorageDatasetKey("topstepx", False, CID_6A, "1h")
+            # 1h only has COMPLETE on [b_post_s, b_post_e) while 15m/1m start at b_pre_s!
+            await sqlite.record_coverage(key_1h, b_post[0], b_post[1], status="COMPLETE")
+            await sqlite.add_startup_pending_fences(key_1h, [(0, b_post[1], "unknown_floor")])
+            res_p2 = await svc._heal_fenced_15m_aligned_htfs_for_contract(
+                c_state, eff_now=t_now, expected_gen=svc._generation
+            )
+            assert res_p2.has_remaining_barriers is True
+            assert [
+                f.reason for f in await sqlite.get_startup_pending_fences(key=key_1h)
+            ] == ["unknown_floor"]
+
+            # P1-004: _recover_higher_timeframes_from_1m plain else branch catches
+            # PairedRepairAbortedError when an intraday HTF holds a strict-lane marker.
+            key_45 = StorageDatasetKey("topstepx", False, CID_6A, "45m")
+            await sqlite.begin_paired_repair_spans(
+                key_45,
+                [(b_post[0], b_post[0] + 2700)],
+                repair_reason="derived_15m_barrier_repair",
+                forbid_hard_defects=True,
+            )
+            # No 1m gaps -> takes plain else branch, must NOT raise PairedRepairAbortedError!
+            await svc._recover_higher_timeframes_from_1m(
+                cid=CID_6A,
+                c_state=c_state,
+                higher_tfs=("45m",),
+                backfill_start_1m=b_post[0],
+                recon_1m=type("R1m", (), {"open_bar": None, "closed_bars": ()})(),
+                eff_now=t_now,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+                had_1m_gap=False,
+            )
+            assert any(
+                iv.repair_reason == "derived_15m_barrier_repair"
+                for iv in await sqlite.get_coverage_intervals(key_45)
+            )
+        finally:
+            sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_p2_003_bootstrap_unknown_floor_requires_horizon_proof(tmp_path: Path) -> None:
+    """Contract (P2-003): _bootstrap_scanner_15m_history must pass exact closed horizon proof
+    to _retire_unknown_floor_proof_based so an uncovered derived HTF retains unknown_floor.
+    """
+    t_1800 = _et_ts(2026, 11, 10, 18, 0, 0)
+    t_end = t_1800 + 2 * 8100
+    t_now = t_end + 120
+    key_15m = StorageDatasetKey("topstepx", False, CID_6A, "15m")
+    key_135 = StorageDatasetKey("topstepx", False, CID_6A, "135m")
+
+    async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+        svc, sqlite, parquet, _ = await _make_service(
+            tmp_path,
+            client,
+            contracts=[CID_6A],
+            now_utc=t_now,
+            scanner_enabled=True,
+        )
+        try:
+            # Seed complete 15m coverage over [t_1800, t_end), but omit first 15m bar in Parquet
+            # so verified_spans covers ONLY the 2nd 135m bucket -> horizon proof MUST fail closed!
+            bars_15m = _make_15m_bars(t_1800 + 8100, t_end)
+            await parquet.upsert_bars(key_15m, bars_15m, root_symbol="6A", now_utc=t_now)
+            await sqlite.record_coverage(key_15m, t_1800, t_end, status="COMPLETE")
+            await sqlite.add_startup_pending_fences(key_135, [(0, t_end, "unknown_floor")])
+
+            c_state = svc._contracts[CID_6A]
+            uf_row = (await sqlite.get_startup_pending_fences(key=key_135))[0]
+            uf_snap = _UnknownFloorSnapshot_from_row(uf_row)
+            # Only 2nd bucket verified -> SQLite rejects clearing unknown_floor on [t_1800, t_end).
+            cleared = await svc._retire_unknown_floor_proof_based(
+                key_135,
+                snapshot=uf_snap,
+                c_state=c_state,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+                require_unknown_floor_horizon_proof=(
+                    t_1800,
+                    t_end,
+                    t_end - 900,
+                    [(t_1800 + 8100, t_end)],
+                ),
+                forbid_finite_journal_entries=True,
+            )
+            assert cleared is False
+            assert [
+                f.reason for f in await sqlite.get_startup_pending_fences(key=key_135)
+            ] == ["unknown_floor"]
+        finally:
+            sqlite.close()
+
+
+def _UnknownFloorSnapshot_from_row(uf_row: Any) -> Any:
+    from app.services.live_feed_service import _UnknownFloorSnapshot
+
+    return _UnknownFloorSnapshot(
+        journal_seqs={},
+        sqlite_fence_ids=frozenset({int(uf_row.id)}),
+        sqlite_fence_bounds={
+            int(uf_row.id): (int(uf_row.start_ts), int(uf_row.end_ts), str(uf_row.reason))
+        },
+    )
 
 
 @pytest.mark.asyncio
