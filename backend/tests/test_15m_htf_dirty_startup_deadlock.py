@@ -1496,6 +1496,96 @@ async def test_deferred_edge_cases_pure_break_disjoint_defect_and_journal_only_u
             sqlite.close()
 
 
+@pytest.mark.asyncio
+async def test_p1_overlap_deadlock_connected_component_direct_intents(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract (P1-OVERLAP-DEADLOCK-001): Two overlapping direct close_intent journal entries
+    with distinct global_gen IDs on the same HTF stream must retire together as one connected
+    component (and an overlapping component whose union exceeds 8 open buckets must hard-defer
+    with 0 Parquet writes and preserve all entries and mirrored SQLite fences).
+    """
+    t_start = _et_ts(2026, 11, 9, 18, 0, 0)
+    buckets: list[tuple[int, int]] = []
+    cur = t_start
+    while len(buckets) < 10:
+        b_s, b_e = bucket_bounds(cur, "135m", root_symbol="6A")
+        if b_e > b_s and (b_e - b_s) == 8100:
+            buckets.append((b_s, b_e))
+        cur = b_e
+        if datetime.fromtimestamp(cur, tz=_NY_TZ).hour == 17:
+            cur += 3600
+    t_now = buckets[-1][1] + 120
+    key_1m = StorageDatasetKey("topstepx", False, CID_6A, "1m")
+    key_15m = StorageDatasetKey("topstepx", False, CID_6A, "15m")
+    key_135 = StorageDatasetKey("topstepx", False, CID_6A, "135m")
+
+    async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+        svc, sqlite, parquet, _ = await _make_service(
+            tmp_path, client, contracts=[CID_6A], now_utc=t_now
+        )
+        try:
+            all_15m: list[OHLCVBar] = []
+            for bs, be in buckets:
+                all_15m.extend(_make_15m_bars(bs, be))
+                await sqlite.record_coverage(key_15m, bs, be, status="COMPLETE")
+                await sqlite.record_coverage(key_1m, bs, be, status="COMPLETE")
+            await parquet.upsert_bars(key_15m, all_15m, root_symbol="6A", now_utc=t_now)
+
+            # 1) Overlapping eligible component: [b1, b2] (gen 1) + [b2, b3] (gen 2) = 3 buckets.
+            await svc._journal_merge_batch_entries(
+                [
+                    (key_135, buckets[0][0], buckets[1][1], "6A", 1, 1),
+                    (key_135, buckets[1][0], buckets[2][1], "6A", 2, 1),
+                ],
+                kind="close_intent",
+            )
+            assert len(svc._journal_entries_for_stream(key_135)) == 2
+            await sqlite.add_startup_pending_fences(
+                key_135, [(buckets[0][0], buckets[2][1], "partial_parquet")]
+            )
+            c_state = svc._contracts[CID_6A]
+            res_ok = await svc._heal_fenced_15m_aligned_htfs_for_contract(
+                c_state, eff_now=t_now, expected_gen=svc._generation
+            )
+            assert res_ok.has_remaining_barriers is False
+            assert res_ok.healed_buckets == 3
+            assert svc._journal_entries_for_stream(key_135) == []
+            assert await sqlite.get_startup_pending_fences(key=key_135) == []
+
+            # 2) Overlapping oversized component: [b0..b5] (gen 3) + [b4..b9] (gen 4) = 10 > 8.
+            write_calls = 0
+            orig_upsert = parquet.upsert_bars
+
+            async def _spy_upsert(*a: Any, **kw: Any) -> Any:
+                nonlocal write_calls
+                write_calls += 1
+                return await orig_upsert(*a, **kw)
+
+            monkeypatch.setattr(parquet, "upsert_bars", _spy_upsert)
+            await svc._journal_merge_batch_entries(
+                [
+                    (key_135, buckets[0][0], buckets[5][1], "6A", 3, 1),
+                    (key_135, buckets[4][0], buckets[9][1], "6A", 4, 1),
+                ],
+                kind="close_intent",
+            )
+            await sqlite.add_startup_pending_fences(
+                key_135, [(buckets[0][0], buckets[9][1], "partial_parquet")]
+            )
+            res_big = await svc._heal_fenced_15m_aligned_htfs_for_contract(
+                c_state, eff_now=t_now, expected_gen=svc._generation
+            )
+            assert res_big.deferred_intents == 2
+            assert res_big.has_remaining_barriers is True
+            assert write_calls == 0
+            assert len(svc._journal_entries_for_stream(key_135)) == 2
+            assert len(await sqlite.get_startup_pending_fences(key=key_135)) == 1
+        finally:
+            sqlite.close()
+
+
 def _UnknownFloorSnapshot_from_row(uf_row: Any) -> Any:
     from app.services.live_feed_service import _UnknownFloorSnapshot
 

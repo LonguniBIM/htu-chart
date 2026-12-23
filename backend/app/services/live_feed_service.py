@@ -11821,7 +11821,13 @@ class LiveFeedService:
         deferred_intents = 0
         excluded_direct_spans_by_tf: dict[str, list[tuple[int, int]]] = {}
         eligible_direct_units: list[
-            tuple[str, StorageDatasetKey, str, int, list[tuple[int, int]], list[int]]
+            tuple[
+                str,
+                StorageDatasetKey,
+                tuple[tuple[str, int], ...],
+                list[tuple[int, int]],
+                list[int],
+            ]
         ] = []
         fence_only_candidates: list[tuple[str, StorageDatasetKey, int, int, int]] = []
         closed_break_only_fences: list[tuple[str, StorageDatasetKey, int, int, int]] = []
@@ -11858,38 +11864,64 @@ class LiveFeedService:
                 excl_spans.extend(unit_buckets)
             excluded_direct_spans_by_tf[tf] = _coalesce_spans(excl_spans)
 
-            # Classify direct journal intents
-            for eid, seq, _s_ts, e_ts, unit_buckets in all_direct_meta:
-                if not unit_buckets:
-                    # Closed-break-only intent: mark remaining (never blindly drop).
-                    any_remaining_barriers = True
-                    continue
-                if (
-                    e_ts > closed_horizon
-                    or any(b_e > closed_horizon for _, b_e in unit_buckets)
-                    or len(unit_buckets) > _MAX_15M_DERIVED_BARRIER_REPAIRS_PER_PASS
-                ):
-                    deferred_intents += 1
-                    any_remaining_barriers = True
-                    continue
-                unit_min_s = unit_buckets[0][0]
-                unit_max_e = unit_buckets[-1][1]
-                # Check cooldown across any bucket in this unit
-                if any(
-                    (cd := c_state.derived_15m_barrier_cooldowns.get((tf, bs, be))) is not None
-                    and now_mono < cd
-                    for bs, be in unit_buckets
-                ):
-                    any_remaining_barriers = True
-                    continue
-                # Only bind finite fence IDs that have NO other unresolved direct intent overlap
-                has_other_overlap = any(
-                    o_eid != eid and o_s < unit_max_e and o_e > unit_min_s
-                    for o_eid, _, o_s, o_e, _ in all_direct_meta
+            # P1-OVERLAP-DEADLOCK-001: Group overlapping direct close_intent entries (by raw
+            # interval or expanded CME bucket convex hull) into connected-component units so
+            # overlapping crash generations retire atomically instead of deadlocking each other.
+            if all_direct_meta:
+                all_direct_meta.sort(
+                    key=lambda m: (
+                        min(m[2], m[4][0][0] if m[4] else m[2]),
+                        max(m[3], m[4][-1][1] if m[4] else m[3]),
+                        m[0],
+                    )
                 )
-                if has_other_overlap:
-                    bound_fids: list[int] = []
-                else:
+                components: list[list[tuple[str, int, int, int, list[tuple[int, int]]]]] = []
+                cur_comp: list[tuple[str, int, int, int, list[tuple[int, int]]]] = []
+                cur_hi = -1
+                for meta in all_direct_meta:
+                    m_lo = min(meta[2], meta[4][0][0] if meta[4] else meta[2])
+                    m_hi = max(meta[3], meta[4][-1][1] if meta[4] else meta[3])
+                    if not cur_comp or m_lo < cur_hi:
+                        cur_comp.append(meta)
+                        cur_hi = max(cur_hi, m_hi) if len(cur_comp) > 1 else m_hi
+                    else:
+                        components.append(cur_comp)
+                        cur_comp = [meta]
+                        cur_hi = m_hi
+                if cur_comp:
+                    components.append(cur_comp)
+
+                for comp in components:
+                    comp_buckets = sorted(
+                        {b for _, _, _, _, u_b in comp for b in u_b},
+                        key=lambda x: x[0],
+                    )
+                    if not comp_buckets:
+                        # Closed-break-only intent component: mark remaining (never blindly drop).
+                        any_remaining_barriers = True
+                        continue
+                    comp_journal_seqs = tuple(
+                        sorted((eid, seq) for eid, seq, _, _, _ in comp)
+                    )
+                    if (
+                        any(e_ts > closed_horizon for _, _, _, e_ts, _ in comp)
+                        or any(b_e > closed_horizon for _, b_e in comp_buckets)
+                        or len(comp_buckets) > _MAX_15M_DERIVED_BARRIER_REPAIRS_PER_PASS
+                    ):
+                        deferred_intents += len(comp)
+                        any_remaining_barriers = True
+                        continue
+                    unit_min_s = comp_buckets[0][0]
+                    unit_max_e = comp_buckets[-1][1]
+                    if any(
+                        (cd := c_state.derived_15m_barrier_cooldowns.get((tf, bs, be))) is not None
+                        and now_mono < cd
+                        for bs, be in comp_buckets
+                    ):
+                        any_remaining_barriers = True
+                        continue
+                    # All overlapping direct intents are inside this component, so bind every
+                    # overlapping finite SQLite fence ID cleanly.
                     bound_fids = [
                         int(f.id)
                         for f in finite_fences
@@ -11897,9 +11929,9 @@ class LiveFeedService:
                         and f.start_ts < unit_max_e
                         and f.end_ts > unit_min_s
                     ]
-                eligible_direct_units.append(
-                    (tf, key_tf, eid, seq, unit_buckets, bound_fids)
-                )
+                    eligible_direct_units.append(
+                        (tf, key_tf, comp_journal_seqs, comp_buckets, bound_fids)
+                    )
 
             # Build fence-only worklist EXCLUDING ALL hard-deferred & unresolved direct spans!
             excl_c = excluded_direct_spans_by_tf[tf]
@@ -11985,7 +12017,7 @@ class LiveFeedService:
         # Determine if there is any eligible unit within the 8-bucket pass budget
         has_runnable_work = any(
             len(u_b) <= _MAX_15M_DERIVED_BARRIER_REPAIRS_PER_PASS
-            for _, _, _, _, u_b, _ in eligible_direct_units
+            for _, _, _, u_b, _ in eligible_direct_units
         ) or bool(fence_only_candidates)
 
         healed_buckets = 0
@@ -12035,7 +12067,7 @@ class LiveFeedService:
             else:
                 # Compute union read range across runnable units (<= 1 Parquet read per pass!)
                 all_spans_to_read: list[tuple[int, int]] = []
-                for _, _, _, _, u_b, _ in eligible_direct_units:
+                for _, _, _, u_b, _ in eligible_direct_units:
                     if len(u_b) <= _MAX_15M_DERIVED_BARRIER_REPAIRS_PER_PASS:
                         all_spans_to_read.extend(u_b)
                 for _, _, _, b_s, b_e in fence_only_candidates[
@@ -12064,7 +12096,9 @@ class LiveFeedService:
                     budget_left = _MAX_15M_DERIVED_BARRIER_REPAIRS_PER_PASS
 
                     # Step E: Eligible direct journal intents (strictly ascending within 1 attempt)
-                    for tf, key_tf, eid, seq, unit_buckets, bound_fids in eligible_direct_units:
+                    for tf, key_tf, comp_journal_seqs, unit_buckets, bound_fids in (
+                        eligible_direct_units
+                    ):
                         if len(unit_buckets) > budget_left:
                             any_remaining_barriers = True
                             continue
@@ -12103,7 +12137,7 @@ class LiveFeedService:
                             key_tf=key_tf,
                             unit_buckets=unit_buckets,
                             target_bars=target_bars,
-                            applicable_journal_seqs=((eid, seq),),
+                            applicable_journal_seqs=comp_journal_seqs,
                             applicable_fence_ids=tuple(bound_fids),
                             eff_now=eff_now,
                             expected_gen=expected_gen,
@@ -12117,12 +12151,12 @@ class LiveFeedService:
                             any_remaining_barriers = True
                             continue
 
-                        # Step 1: Retire journal entry under async _journal_lock -> L1->L2->L3->L4
+                        # Step 1: Retire component journal entries under _journal_lock.
                         async with self._journal_lock:
                             j_ok = await run_in_arbiter(
                                 self._retire_finite_journal_with_receipts_sync,
                                 key=key_tf,
-                                entry_ids_to_seqs={eid: seq},
+                                entry_ids_to_seqs=dict(comp_journal_seqs),
                                 required_spans=unit_buckets,
                                 receipts=[rc],
                                 arbiter=self._arbiter,
