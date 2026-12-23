@@ -19,12 +19,7 @@ from app.engine.bar_aggregator import BarAggregator
 from app.engine.instruments import StorageDatasetKey
 from app.engine.ohlcv import OHLCVBar
 from app.engine.session_calendar import bucket_bounds
-from app.services.live_feed_service import (
-    _INTRADAY_15M_DERIVED_HTFS,
-    ContractFeedRuntime,
-    LiveFeedService,
-    _receipt_union_covers_spans,
-)
+from app.services.live_feed_service import ContractFeedRuntime, LiveFeedService
 from app.storage.parquet_store import ParquetStore, UpsertResult
 from app.storage.publication import PairedRepairAbortedError, _StoragePublicationCoordinator
 from app.storage.sqlite_store import SqliteStore
@@ -788,6 +783,8 @@ async def test_w10_composed_commit_order_and_intent_binding(
             # W10B: True reverse-order receipt invalidation (mint b2 FIRST, then b1 SECOND)
             # with valid applicable_journal_seqs matching the live journal entry so rejection
             # genuinely proves hold_scoped_stamp_lock caught rc_b2's drifted target stamp.
+            from app.services.live_feed_service import _receipt_union_covers_spans
+
             assert _receipt_union_covers_spans(key_135, [rc_clean], [b1, b2]) is False
             await svc._journal_merge_batch_entries(
                 [(key_135, b1[0], b2[1], "6A", svc._generation, 0)], kind="close_intent"
@@ -1420,6 +1417,8 @@ async def test_dr005_cme_components_fairness_and_7contract_budget(
     Defect caught: Missing/off-grid 15m bars or permanently blocked old buckets could corrupt
     or starve HTFs, and healthy contracts could suffer unnecessary disk I/O.
     """
+    from app.services.live_feed_service import _INTRADAY_15M_DERIVED_HTFS
+
     assert "1d" not in _INTRADAY_15M_DERIVED_HTFS
     t_1800 = _et_ts(2026, 11, 10, 18, 0, 0)
     b1 = (t_1800, t_1800 + 8100)
