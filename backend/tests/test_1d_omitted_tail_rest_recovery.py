@@ -2110,7 +2110,7 @@ async def test_1d_round4_extreme_coexist_sliding_window_and_double_cancel(
                 expected_contract_gen=cs_b.generation,
             )
             assert r1.healed_buckets == 0
-            assert cs_b.barrier_1d_window_cursor > base_s
+            assert any(v > base_s for v in cs_b.barrier_1d_window_cursors.values())
             r2 = await svc_b._heal_fenced_1d_via_rest_for_contract(
                 cs_b,
                 eff_now=now_b,
@@ -2191,3 +2191,102 @@ async def test_1d_round4_extreme_coexist_sliding_window_and_double_cancel(
             assert await sqlite_c.get_startup_pending_fences(key=key_1d)
     finally:
         sqlite_c.close()
+
+    # (d) First CancelledError during abort_abandoned_paired_repair cleanup still propagates.
+    dir_d = tmp_path / "cancel_during_abort"
+    dir_d.mkdir()
+    coord_d = _StoragePublicationCoordinator()
+    sqlite_d = SqliteStore(dir_d / "meta.db", coordinator=coord_d)
+    sqlite_d.initialize()
+    parquet_d = ParquetStore(dir_d / "data", sqlite_store=sqlite_d, coordinator=coord_d)
+    try:
+        await sqlite_d.add_startup_pending_fences(key_1d, [(d0_s, d0_e, "omitted_tail")])
+        rest_d = _Configurable1dRestStub(
+            bars_1d_by_day_open={d0_s: [_wire_bar(_midnight_utc_for_globex_day(d0_s, d0_e))]}
+        )
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_d, sqlite_d, _, _ = await _make_service(
+                dir_d,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest_d,
+                coord=coord_d,
+                sqlite=sqlite_d,
+                parquet=parquet_d,
+            )
+            entered_abort = asyncio.Event()
+            release_abort = asyncio.Event()
+            orig_commit_d = sqlite_d.commit_paired_repair
+            orig_abort_d = sqlite_d.abort_abandoned_paired_repair
+
+            async def _fail_commit(*_args: Any, **_kwargs: Any) -> bool:
+                return False
+
+            async def _slow_abort(key: Any, fence_seq: int, *args: Any, **kwargs: Any) -> None:
+                entered_abort.set()
+                await release_abort.wait()
+                await orig_abort_d(key, fence_seq, *args, **kwargs)
+
+            monkeypatch.setattr(sqlite_d, "commit_paired_repair", _fail_commit)
+            monkeypatch.setattr(sqlite_d, "abort_abandoned_paired_repair", _slow_abort)
+            cs_d = svc_d._contracts[CID_MYM]
+            task_d = asyncio.create_task(
+                svc_d._heal_fenced_1d_via_rest_for_contract(
+                    cs_d,
+                    eff_now=t_now,
+                    expected_gen=svc_d._generation,
+                    expected_contract_gen=cs_d.generation,
+                )
+            )
+            await entered_abort.wait()
+            task_d.cancel()
+            await asyncio.sleep(0)
+            release_abort.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task_d
+            assert sqlite_d._active_repair_keys.get(key_1d, 0) == 0
+            monkeypatch.setattr(sqlite_d, "commit_paired_repair", orig_commit_d)
+    finally:
+        sqlite_d.close()
+
+    # (e) Two disjoint >64-day fences maintain independent sliding window cursors.
+    dir_e = tmp_path / "two_long_fences"
+    dir_e.mkdir()
+    coord_e = _StoragePublicationCoordinator()
+    sqlite_e = SqliteStore(dir_e / "meta.db", coordinator=coord_e)
+    sqlite_e.initialize()
+    parquet_e = ParquetStore(dir_e / "data", sqlite_store=sqlite_e, coordinator=coord_e)
+    try:
+        f1_s, f1_e = _et_ts(2026, 2, 1, 18, 0), _et_ts(2026, 4, 20, 17, 0)
+        f2_s, f2_e = _et_ts(2026, 7, 1, 18, 0), _et_ts(2026, 9, 20, 17, 0)
+        now_e = _et_ts(2026, 9, 21, 21, 5)
+        await sqlite_e.record_coverage(key_1d, f1_s, f1_e, status="CORRUPTED")
+        await sqlite_e.record_coverage(key_1d, f2_s, f2_e, status="CORRUPTED")
+        await sqlite_e.add_startup_pending_fences(
+            key_1d, [(f1_s, f1_e, "omitted_tail"), (f2_s, f2_e, "omitted_tail")]
+        )
+        fences_e = await sqlite_e.get_startup_pending_fences(key=key_1d)
+        fid1, fid2 = [f.id for f in fences_e]
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_e, sqlite_e, _, _ = await _make_service(
+                dir_e,
+                client,
+                contracts=[CID_MYM],
+                now_utc=now_e,
+                rest=_Configurable1dRestStub(bars_1d_by_day_open={}),
+                coord=coord_e,
+                sqlite=sqlite_e,
+                parquet=parquet_e,
+            )
+            cs_e = svc_e._contracts[CID_MYM]
+            await svc_e._heal_fenced_1d_via_rest_for_contract(
+                cs_e,
+                eff_now=now_e,
+                expected_gen=svc_e._generation,
+                expected_contract_gen=cs_e.generation,
+            )
+            assert cs_e.barrier_1d_window_cursors[fid1] > f1_s
+            assert cs_e.barrier_1d_window_cursors[fid2] > f2_s
+    finally:
+        sqlite_e.close()
