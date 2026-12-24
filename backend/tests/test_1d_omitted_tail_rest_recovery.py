@@ -1587,3 +1587,253 @@ async def test_1d_http_429_skips_bounded_abandoned_repairs_in_same_pass(
             assert svc._contracts[CID_MYM].state == "DEGRADED"
     finally:
         sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_1d_round2_guards_extreme_journal_and_defective_break(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Covers G4 Round-2 guards:
+    - P1-001/P2-002: New overlapping direct close_intent or gen takeover during Parquet write
+      aborts paired commit inside L3/L4 (_journal_io_lock).
+    - P2-001: Failure cooldown uses fresh _mono_clock() after REST latency, not pass-start clock.
+    - P1-004/P2-003: Extreme year-10000 / >14d direct journal intent hard-defers in O(1) without
+      calling session_calendar.
+    - P1-002: CORRUPTED in an enclosed 17:00-18:00 ET break splits clean days into separate runs
+      so both clean days retire while the defective break remains fenced.
+    - P1-003: Stale generation cannot retire a pure closed-session break fence.
+    """
+    d0_s, d0_e = _et_ts(2026, 11, 8, 18, 0), _et_ts(2026, 11, 9, 17, 0)
+    d1_s, d1_e = _et_ts(2026, 11, 9, 18, 0), _et_ts(2026, 11, 10, 17, 0)
+    t_now = _et_ts(2026, 11, 10, 21, 5)
+    key_1d = StorageDatasetKey("topstepx", False, CID_MYM, "1d")
+
+    # 1. P1-001 + P2-002: New overlapping direct close_intent injected during Parquet write.
+    dir_j = tmp_path / "new_intent_race"
+    dir_j.mkdir()
+    coord_j = _StoragePublicationCoordinator()
+    sqlite_j = SqliteStore(dir_j / "meta.db", coordinator=coord_j)
+    sqlite_j.initialize()
+    parquet_j = ParquetStore(dir_j / "data", sqlite_store=sqlite_j, coordinator=coord_j)
+    try:
+        await sqlite_j.add_startup_pending_fences(key_1d, [(d0_s, d0_e, "omitted_tail")])
+        rest_j = _Configurable1dRestStub(
+            bars_1d_by_day_open={d0_s: [_wire_bar(_midnight_utc_for_globex_day(d0_s, d0_e))]}
+        )
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_j, sqlite_j, parquet_j, _ = await _make_service(
+                dir_j,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest_j,
+                coord=coord_j,
+                sqlite=sqlite_j,
+                parquet=parquet_j,
+            )
+            cs_j = svc_j._contracts[CID_MYM]
+            orig_up_j = parquet_j.upsert_bars
+
+            async def _inject_intent(*args: Any, **kwargs: Any) -> Any:
+                res = await orig_up_j(*args, **kwargs)
+                with svc_j._journal_io_lock:
+                    svc_j._journal_entries["race-1d"] = {
+                        "provider": "topstepx",
+                        "live_mode": False,
+                        "contract_id": CID_MYM,
+                        "timeframe": "1d",
+                        "kind": "close_intent",
+                        "interval_start": d0_s,
+                        "interval_end": d0_e,
+                        "entry_seq": 99,
+                    }
+                return res
+
+            monkeypatch.setattr(parquet_j, "upsert_bars", _inject_intent)
+            r_j = await svc_j._heal_fenced_1d_via_rest_for_contract(
+                cs_j,
+                eff_now=t_now,
+                expected_gen=svc_j._generation,
+                expected_contract_gen=cs_j.generation,
+            )
+            assert r_j.has_remaining_barriers is True
+            assert r_j.healed_buckets == 0
+            assert await sqlite_j.get_startup_pending_fences(key=key_1d)
+            assert not any(
+                iv.status == "COMPLETE" for iv in await sqlite_j.get_coverage_intervals(key_1d)
+            )
+            monkeypatch.setattr(parquet_j, "upsert_bars", orig_up_j)
+    finally:
+        sqlite_j.close()
+
+    # 2. P2-001: Cooldown uses fresh _mono_clock() after REST latency.
+    dir_cd = tmp_path / "fresh_cooldown"
+    dir_cd.mkdir()
+    coord_cd = _StoragePublicationCoordinator()
+    sqlite_cd = SqliteStore(dir_cd / "meta.db", coordinator=coord_cd)
+    sqlite_cd.initialize()
+    parquet_cd = ParquetStore(dir_cd / "data", sqlite_store=sqlite_cd, coordinator=coord_cd)
+    try:
+        await sqlite_cd.add_startup_pending_fences(key_1d, [(d0_s, d0_e, "omitted_tail")])
+        mono_val = [100.0]
+
+        def _advance_mono(_cid: str, _s: int, _e: int) -> None:
+            mono_val[0] = 140.0
+
+        rest_cd = _Configurable1dRestStub(bars_1d_by_day_open={}, on_1d_call=_advance_mono)
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_cd, sqlite_cd, _, _ = await _make_service(
+                dir_cd,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest_cd,
+                coord=coord_cd,
+                sqlite=sqlite_cd,
+                parquet=parquet_cd,
+            )
+            svc_cd._mono_clock = lambda: mono_val[0]
+            cs_cd = svc_cd._contracts[CID_MYM]
+            await svc_cd._heal_fenced_1d_via_rest_for_contract(
+                cs_cd,
+                eff_now=t_now,
+                expected_gen=svc_cd._generation,
+                expected_contract_gen=cs_cd.generation,
+            )
+            cd_exp = cs_cd.derived_15m_barrier_cooldowns[("1d", d0_s, d0_e)]
+            assert cd_exp >= 140.0 + max(60.0, float(svc_cd._degraded_retry_interval_sec))
+    finally:
+        sqlite_cd.close()
+
+    # 3. P1-004/P2-003: Extreme year-10000 timestamp hard-defers in O(1) with 0 REST calls.
+    dir_ex = tmp_path / "extreme_ts"
+    dir_ex.mkdir()
+    coord_ex = _StoragePublicationCoordinator()
+    sqlite_ex = SqliteStore(dir_ex / "meta.db", coordinator=coord_ex)
+    sqlite_ex.initialize()
+    parquet_ex = ParquetStore(dir_ex / "data", sqlite_store=sqlite_ex, coordinator=coord_ex)
+    try:
+        await sqlite_ex.add_startup_pending_fences(key_1d, [(d0_s, d0_e, "omitted_tail")])
+        rest_ex = _Configurable1dRestStub(
+            bars_1d_by_day_open={d0_s: [_wire_bar(_midnight_utc_for_globex_day(d0_s, d0_e))]}
+        )
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_ex, sqlite_ex, _, _ = await _make_service(
+                dir_ex,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest_ex,
+                coord=coord_ex,
+                sqlite=sqlite_ex,
+                parquet=parquet_ex,
+            )
+            with svc_ex._journal_io_lock:
+                svc_ex._journal_entries["extreme-1d"] = {
+                    "provider": "topstepx",
+                    "live_mode": False,
+                    "contract_id": CID_MYM,
+                    "timeframe": "1d",
+                    "kind": "close_intent",
+                    "interval_start": d0_s,
+                    "interval_end": 253402300800,
+                    "entry_seq": 1,
+                }
+            cs_ex = svc_ex._contracts[CID_MYM]
+            r_ex = await svc_ex._heal_fenced_1d_via_rest_for_contract(
+                cs_ex,
+                eff_now=t_now,
+                expected_gen=svc_ex._generation,
+                expected_contract_gen=cs_ex.generation,
+            )
+            assert r_ex.deferred_intents == 1
+            assert r_ex.healed_buckets == 0
+            assert not rest_ex.calls_1d
+            assert await sqlite_ex.get_startup_pending_fences(key=key_1d)
+    finally:
+        sqlite_ex.close()
+
+    # 4. P1-002: CORRUPTED in enclosed 17:00-18:00 ET break splits clean days into separate runs.
+    dir_br = tmp_path / "corrupted_break"
+    dir_br.mkdir()
+    coord_br = _StoragePublicationCoordinator()
+    sqlite_br = SqliteStore(dir_br / "meta.db", coordinator=coord_br)
+    sqlite_br.initialize()
+    parquet_br = ParquetStore(dir_br / "data", sqlite_store=sqlite_br, coordinator=coord_br)
+    try:
+        await sqlite_br.record_coverage(
+            key_1d, d0_e, d1_s, status="CORRUPTED", repair_reason="manual_quarantine"
+        )
+        await sqlite_br.add_startup_pending_fences(key_1d, [(d0_s, d1_e, "omitted_tail")])
+        rest_br = _Configurable1dRestStub(
+            bars_1d_by_day_open={
+                d0_s: [_wire_bar(_midnight_utc_for_globex_day(d0_s, d0_e), o=0.650, c=0.652)],
+                d1_s: [_wire_bar(_midnight_utc_for_globex_day(d1_s, d1_e), o=0.652, c=0.655)],
+            }
+        )
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_br, sqlite_br, _, _ = await _make_service(
+                dir_br,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest_br,
+                coord=coord_br,
+                sqlite=sqlite_br,
+                parquet=parquet_br,
+            )
+            cs_br = svc_br._contracts[CID_MYM]
+            r_br = await svc_br._heal_fenced_1d_via_rest_for_contract(
+                cs_br,
+                eff_now=t_now,
+                expected_gen=svc_br._generation,
+                expected_contract_gen=cs_br.generation,
+            )
+            assert r_br.healed_buckets == 2
+            rem_br = await sqlite_br.get_startup_pending_fences(key=key_1d)
+            assert [(f.start_ts, f.end_ts) for f in rem_br] == [(d0_e, d1_s)]
+    finally:
+        sqlite_br.close()
+
+    # 5. P1-003: Stale generation cannot delete a pure closed-session break fence.
+    dir_cb = tmp_path / "stale_cb"
+    dir_cb.mkdir()
+    coord_cb = _StoragePublicationCoordinator()
+    sqlite_cb = SqliteStore(dir_cb / "meta.db", coordinator=coord_cb)
+    sqlite_cb.initialize()
+    parquet_cb = ParquetStore(dir_cb / "data", sqlite_store=sqlite_cb, coordinator=coord_cb)
+    try:
+        await sqlite_cb.add_startup_pending_fences(key_1d, [(d0_e, d1_s, "omitted_tail")])
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_cb, sqlite_cb, _, _ = await _make_service(
+                dir_cb,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=_Configurable1dRestStub(),
+                coord=coord_cb,
+                sqlite=sqlite_cb,
+                parquet=parquet_cb,
+            )
+            cs_cb = svc_cb._contracts[CID_MYM]
+            orig_rm = sqlite_cb.remove_startup_pending_fence_intervals
+
+            async def _bump_before_rm(*args: Any, **kwargs: Any) -> int:
+                svc_cb._generation += 1
+                return await orig_rm(*args, **kwargs)
+
+            monkeypatch.setattr(
+                sqlite_cb, "remove_startup_pending_fence_intervals", _bump_before_rm
+            )
+            r_cb = await svc_cb._heal_fenced_1d_via_rest_for_contract(
+                cs_cb,
+                eff_now=t_now,
+                expected_gen=svc_cb._generation,
+                expected_contract_gen=cs_cb.generation,
+            )
+            assert r_cb.healed_buckets == 0
+            assert r_cb.has_remaining_barriers is True
+            assert await sqlite_cb.get_startup_pending_fences(key=key_1d)
+    finally:
+        sqlite_cb.close()

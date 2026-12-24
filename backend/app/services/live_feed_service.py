@@ -12566,9 +12566,31 @@ class LiveFeedService:
                         yield False
                         return
                     with self._journal_io_lock:  # L4
-                        if self._journal_unreadable:
+                        if self._journal_unreadable or not _unit_guard():
                             yield False
                             return
+                        exp_j_map = {str(eid): int(seq) for eid, seq in applicable_journal_seqs}
+                        for eid, exp_seq in exp_j_map.items():
+                            cur_entry = self._journal_entries.get(eid)
+                            if cur_entry is None or int(cur_entry.get("entry_seq", 0)) != exp_seq:
+                                yield False
+                                return
+                        for eid, entry in self._journal_entries.items():
+                            if eid in exp_j_map:
+                                continue
+                            if (
+                                str(entry.get("provider", "topstepx")) == key_1d.provider
+                                and bool(entry.get("live_mode")) is bool(key_1d.live_mode)
+                                and str(entry.get("contract_id", "")).upper() == key_1d.contract_id
+                                and str(entry.get("timeframe", "")) == "1d"
+                            ):
+                                if str(entry.get("kind") or "close_intent") == "unknown_floor":
+                                    continue
+                                j_s = int(entry["interval_start"])
+                                j_e = int(entry["interval_end"])
+                                if any(j_s < be and j_e > bs for bs, be in sorted_buckets):
+                                    yield False
+                                    return
                         yield True
 
             return _cm
@@ -12771,6 +12793,8 @@ class LiveFeedService:
 
         # R7-G2: Classify ALL direct 1d journal intents and exclude overlapping SQLite subranges
         # from the fence-only worklist BEFORE any REST, Parquet, or SQLite write.
+        deferred_intents = 0
+        any_remaining_barriers = has_non_finite
         excl_spans: list[tuple[int, int]] = []
         all_direct_meta: list[tuple[str, int, int, int, list[tuple[int, int]]]] = []
         for eid, entry in sorted(
@@ -12779,17 +12803,25 @@ class LiveFeedService:
             s_ts = int(entry["interval_start"])
             e_ts = int(entry["interval_end"])
             seq = int(entry.get("entry_seq", 0))
+            excl_spans.append((s_ts, e_ts))
+            # P1-004/P2-003: Hard-defer horizon-crossing or >14d intents in O(1) before
+            # calling session_calendar (avoids OSError/stalls on extreme timestamps).
+            if (
+                e_ts > closed_1d_end
+                or s_ts >= closed_1d_end
+                or (e_ts - s_ts) > 14 * 86400
+            ):
+                deferred_intents += 1
+                any_remaining_barriers = True
+                continue
             unit_buckets, _closed_br = _split_span_to_cme_buckets(
                 s_ts, e_ts, "1d", root_symbol=c_state.root_symbol
             )
             all_direct_meta.append((eid, seq, s_ts, e_ts, unit_buckets))
-            excl_spans.append((s_ts, e_ts))
             excl_spans.extend(unit_buckets)
         excl_c = _coalesce_spans(excl_spans)
         excl_ends = [e for _, e in excl_c]
 
-        deferred_intents = 0
-        any_remaining_barriers = has_non_finite
         eligible_direct_units: list[
             tuple[tuple[tuple[str, int], ...], list[tuple[int, int]], list[int]]
         ] = []
@@ -12990,6 +13022,11 @@ class LiveFeedService:
                         breaks.append((cb_s, cb_e))
             return _coalesce_spans(breaks)
 
+        def _set_cooldown(buckets: Sequence[tuple[int, int]]) -> None:
+            exp = self._mono_clock() + cooldown_sec
+            for bs, be in buckets:
+                c_state.derived_15m_barrier_cooldowns[("1d", bs, be)] = exp
+
         healed_buckets = 0
         budget_left = _MAX_1D_BARRIER_REPAIRS_PER_PASS
 
@@ -13014,10 +13051,7 @@ class LiveFeedService:
                     break
                 target_bars.append(bar)
             if not fetch_ok:
-                for b_s, b_e in comp_buckets:
-                    c_state.derived_15m_barrier_cooldowns[("1d", b_s, b_e)] = (
-                        now_mono + cooldown_sec
-                    )
+                _set_cooldown(comp_buckets)
                 any_remaining_barriers = True
                 continue
             bound_fids = await _refresh_overlapping_finite_fids(comp_buckets)
@@ -13033,10 +13067,7 @@ class LiveFeedService:
                 expected_contract_gen=expected_contract_gen,
             )
             if rc is None:
-                for b_s, b_e in comp_buckets:
-                    c_state.derived_15m_barrier_cooldowns[("1d", b_s, b_e)] = (
-                        now_mono + cooldown_sec
-                    )
+                _set_cooldown(comp_buckets)
                 any_remaining_barriers = True
                 continue
 
@@ -13052,10 +13083,7 @@ class LiveFeedService:
                     op_default_class=PriorityClass.P0,
                 )
             if not j_ok:
-                for b_s, b_e in comp_buckets:
-                    c_state.derived_15m_barrier_cooldowns[("1d", b_s, b_e)] = (
-                        now_mono + cooldown_sec
-                    )
+                _set_cooldown(comp_buckets)
                 any_remaining_barriers = True
                 continue
 
@@ -13091,10 +13119,7 @@ class LiveFeedService:
                         )
                     )
                 except PairedRepairAbortedError:
-                    for b_s, b_e in comp_buckets:
-                        c_state.derived_15m_barrier_cooldowns[("1d", b_s, b_e)] = (
-                            now_mono + cooldown_sec
-                        )
+                    _set_cooldown(comp_buckets)
                     any_remaining_barriers = True
                     continue
 
@@ -13131,9 +13156,7 @@ class LiveFeedService:
                 budget_left = max(0, budget_left - 1)
                 bar = await _fetch_1d_bucket(b_s, b_e)
                 if bar is None:
-                    c_state.derived_15m_barrier_cooldowns[("1d", b_s, b_e)] = (
-                        now_mono + cooldown_sec
-                    )
+                    _set_cooldown([(b_s, b_e)])
                     any_remaining_barriers = True
                     continue
                 valid_f_pairs.append(((b_s, b_e), bar))
@@ -13155,7 +13178,12 @@ class LiveFeedService:
                     and bool(excl_c)
                     and _any_span_overlaps_sorted(excl_c, excl_ends, prev_e, b_s)
                 )
-                if has_open_gap or has_excl_gap:
+                has_defect_gap = (
+                    prev_e < b_s
+                    and bool(hard_defect_spans)
+                    and _any_span_overlaps_sorted(hard_defect_spans, hard_defect_ends, prev_e, b_s)
+                )
+                if has_open_gap or has_excl_gap or has_defect_gap:
                     f_runs.append([pair])
                 else:
                     f_runs[-1].append(pair)
@@ -13176,10 +13204,7 @@ class LiveFeedService:
                     expected_contract_gen=expected_contract_gen,
                 )
                 if rc is None:
-                    for b_s, b_e in v_buckets:
-                        c_state.derived_15m_barrier_cooldowns[("1d", b_s, b_e)] = (
-                            now_mono + cooldown_sec
-                        )
+                    _set_cooldown(v_buckets)
                     any_remaining_barriers = True
                     continue
                 retire_ok = True
@@ -13212,10 +13237,7 @@ class LiveFeedService:
                             )
                         )
                     except PairedRepairAbortedError:
-                        for b_s, b_e in v_buckets:
-                            c_state.derived_15m_barrier_cooldowns[("1d", b_s, b_e)] = (
-                                now_mono + cooldown_sec
-                            )
+                        _set_cooldown(v_buckets)
                         any_remaining_barriers = True
                         retire_ok = False
                 if retire_ok:
@@ -13251,6 +13273,12 @@ class LiveFeedService:
                     seen_cb.add((pf_s, pf_e))
 
         # Retire pure CME closed-session break remainders with zero open buckets (0 REST calls).
+        base_cb_guard = self._make_write_fence_guard(
+            expected_gen=expected_gen,
+            c_state=c_state,
+            expected_contract_gen=expected_contract_gen,
+            allow_overflow_recovery=True,
+        )
         for _stale_fid, cb_s, cb_e in closed_break_only_fences:
             if has_open_session_in_range(cb_s, cb_e, root_symbol=c_state.root_symbol):
                 continue
@@ -13274,7 +13302,7 @@ class LiveFeedService:
                 u_s = min(int(s) for s, _ in actual_valid_spans)
                 u_e = max(int(e) for _, e in actual_valid_spans)
                 with self._journal_io_lock:
-                    if self._journal_unreadable:
+                    if self._journal_unreadable or not base_cb_guard():
                         yield False
                         return
                     for entry in self._journal_entries.values():
@@ -13302,6 +13330,7 @@ class LiveFeedService:
                         clear_unknown_floor=False,
                         allowed_fence_ids=set(cb_fids),
                         forbid_corrupted_overlap=True,
+                        commit_fence_guard=base_cb_guard,
                         commit_guard_cm=_closed_break_1d_guard_cm,
                     )
                 )
