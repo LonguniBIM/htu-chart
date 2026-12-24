@@ -1837,3 +1837,170 @@ async def test_1d_round2_guards_extreme_journal_and_defective_break(
             assert await sqlite_cb.get_startup_pending_fences(key=key_1d)
     finally:
         sqlite_cb.close()
+
+
+@pytest.mark.asyncio
+async def test_1d_round3_pre_deferred_overlap_and_stale_retire_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Covers G4 Round-3 guards:
+    - P1-001/P2-001: Eligible direct intent overlapping a pre-deferred horizon-crossing intent
+      is deferred together as one connected component (0 REST calls, 0 writes).
+    - P2-002: Generation takeover between receipt minting and Step 1 / Step 2 retirement aborts
+      retirement and preserves both journal entry and SQLite fence.
+    - P1-003/P2-003: Extreme negative int64 SQLite fence start_ts does not raise OSError or stall.
+    """
+    d0_s, d0_e = _et_ts(2026, 11, 9, 18, 0), _et_ts(2026, 11, 10, 17, 0)
+    d1_s = _et_ts(2026, 11, 10, 18, 0)
+    open_e = _et_ts(2026, 11, 11, 17, 0)
+    t_now = _et_ts(2026, 11, 10, 21, 5)
+    key_1d = StorageDatasetKey("topstepx", False, CID_MYM, "1d")
+
+    # (a) Eligible intent overlapping a horizon-crossing (pre-deferred) intent -> 0 REST, 0 writes.
+    dir_a = tmp_path / "pre_def_overlap"
+    dir_a.mkdir()
+    coord_a = _StoragePublicationCoordinator()
+    sqlite_a = SqliteStore(dir_a / "meta.db", coordinator=coord_a)
+    sqlite_a.initialize()
+    parquet_a = ParquetStore(dir_a / "data", sqlite_store=sqlite_a, coordinator=coord_a)
+    try:
+        await sqlite_a.add_startup_pending_fences(key_1d, [(d0_s, d0_e, "omitted_tail")])
+        rest_a = _Configurable1dRestStub(
+            bars_1d_by_day_open={d0_s: [_wire_bar(_midnight_utc_for_globex_day(d0_s, d0_e))]}
+        )
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_a, sqlite_a, _, _ = await _make_service(
+                dir_a,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest_a,
+                coord=coord_a,
+                sqlite=sqlite_a,
+                parquet=parquet_a,
+            )
+            with svc_a._journal_io_lock:
+                svc_a._journal_entries["j-elig"] = {
+                    "provider": "topstepx",
+                    "live_mode": False,
+                    "contract_id": CID_MYM,
+                    "timeframe": "1d",
+                    "kind": "close_intent",
+                    "interval_start": d0_s,
+                    "interval_end": d1_s + 60,
+                    "entry_seq": 1,
+                }
+                svc_a._journal_entries["j-predef"] = {
+                    "provider": "topstepx",
+                    "live_mode": False,
+                    "contract_id": CID_MYM,
+                    "timeframe": "1d",
+                    "kind": "close_intent",
+                    "interval_start": d1_s,
+                    "interval_end": open_e,
+                    "entry_seq": 2,
+                }
+            cs_a = svc_a._contracts[CID_MYM]
+            r_a = await svc_a._heal_fenced_1d_via_rest_for_contract(
+                cs_a,
+                eff_now=t_now,
+                expected_gen=svc_a._generation,
+                expected_contract_gen=cs_a.generation,
+            )
+            assert r_a.healed_buckets == 0
+            assert r_a.deferred_intents == 2
+            assert not rest_a.calls_1d
+            assert len(svc_a._journal_entries_for_stream(key_1d)) == 2
+            assert await sqlite_a.get_startup_pending_fences(key=key_1d)
+    finally:
+        sqlite_a.close()
+
+    # (b) Generation takeover between receipt minting and Step 1 / Step 2 retirement.
+    dir_b = tmp_path / "stale_retire"
+    dir_b.mkdir()
+    coord_b = _StoragePublicationCoordinator()
+    sqlite_b = SqliteStore(dir_b / "meta.db", coordinator=coord_b)
+    sqlite_b.initialize()
+    parquet_b = ParquetStore(dir_b / "data", sqlite_store=sqlite_b, coordinator=coord_b)
+    try:
+        await sqlite_b.add_startup_pending_fences(key_1d, [(d0_s, d0_e, "omitted_tail")])
+        rest_b = _Configurable1dRestStub(
+            bars_1d_by_day_open={d0_s: [_wire_bar(_midnight_utc_for_globex_day(d0_s, d0_e))]}
+        )
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_b, sqlite_b, _, _ = await _make_service(
+                dir_b,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest_b,
+                coord=coord_b,
+                sqlite=sqlite_b,
+                parquet=parquet_b,
+            )
+            cs_b = svc_b._contracts[CID_MYM]
+            with svc_b._journal_io_lock:
+                svc_b._journal_entries["j-retire"] = {
+                    "provider": "topstepx",
+                    "live_mode": False,
+                    "contract_id": CID_MYM,
+                    "timeframe": "1d",
+                    "kind": "close_intent",
+                    "interval_start": d0_s,
+                    "interval_end": d0_e,
+                    "entry_seq": 5,
+                }
+            orig_unit = svc_b._run_certified_1d_rest_unit
+
+            async def _bump_after_receipt(*args: Any, **kwargs: Any) -> Any:
+                rc = await orig_unit(*args, **kwargs)
+                svc_b._generation += 1
+                return rc
+
+            monkeypatch.setattr(svc_b, "_run_certified_1d_rest_unit", _bump_after_receipt)
+            r_b = await svc_b._heal_fenced_1d_via_rest_for_contract(
+                cs_b,
+                eff_now=t_now,
+                expected_gen=svc_b._generation,
+                expected_contract_gen=cs_b.generation,
+            )
+            assert r_b.healed_buckets == 0
+            assert r_b.has_remaining_barriers is True
+            assert len(svc_b._journal_entries_for_stream(key_1d)) == 1
+            assert await sqlite_b.get_startup_pending_fences(key=key_1d)
+    finally:
+        sqlite_b.close()
+
+    # (c) Extreme negative int64 SQLite fence start_ts does not crash or stall.
+    dir_c = tmp_path / "extreme_neg_fence"
+    dir_c.mkdir()
+    coord_c = _StoragePublicationCoordinator()
+    sqlite_c = SqliteStore(dir_c / "meta.db", coordinator=coord_c)
+    sqlite_c.initialize()
+    parquet_c = ParquetStore(dir_c / "data", sqlite_store=sqlite_c, coordinator=coord_c)
+    try:
+        await sqlite_c.add_startup_pending_fences(key_1d, [(-(2**62), d0_e, "omitted_tail")])
+        rest_c = _Configurable1dRestStub(bars_1d_by_day_open={})
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_c, sqlite_c, _, _ = await _make_service(
+                dir_c,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest_c,
+                coord=coord_c,
+                sqlite=sqlite_c,
+                parquet=parquet_c,
+            )
+            cs_c = svc_c._contracts[CID_MYM]
+            r_c = await svc_c._heal_fenced_1d_via_rest_for_contract(
+                cs_c,
+                eff_now=t_now,
+                expected_gen=svc_c._generation,
+                expected_contract_gen=cs_c.generation,
+            )
+            assert r_c.has_remaining_barriers is True
+            assert await sqlite_c.get_startup_pending_fences(key=key_1d)
+    finally:
+        sqlite_c.close()

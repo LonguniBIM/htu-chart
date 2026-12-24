@@ -1944,6 +1944,7 @@ class LiveFeedService:
         entry_ids_to_seqs: Mapping[str, int],
         required_spans: Sequence[tuple[int, int]],
         receipts: Sequence[TargetRepairReceipt],
+        base_guard: Callable[[], bool] | None = None,
     ) -> bool:
         """Step 1 retirement boundary (L1 -> L2 -> L3 -> L4, zero await)."""
         if not _receipt_union_covers_spans(key, receipts, required_spans):
@@ -1998,7 +1999,9 @@ class LiveFeedService:
                     if not stamp_ok:
                         return False
                     with self._journal_io_lock:  # L4
-                        if self._journal_unreadable:
+                        if self._journal_unreadable or (
+                            base_guard is not None and not base_guard()
+                        ):
                             return False
                         for eid, exp_seq in req_pairs:
                             cur = self._journal_entries.get(eid)
@@ -2040,6 +2043,7 @@ class LiveFeedService:
         expected_subtracted_spans: Sequence[tuple[int, int]] | None = None,
         root_symbol: str | None = None,
         ignore_closed_session_breaks: bool = False,
+        base_guard: Callable[[], bool] | None = None,
     ) -> Callable[
         [int | None, tuple[tuple[int, int], ...]], contextlib.AbstractContextManager[bool]
     ]:
@@ -2097,7 +2101,7 @@ class LiveFeedService:
                     yield False
                     return
                 with self._journal_io_lock:  # L4
-                    if self._journal_unreadable:
+                    if self._journal_unreadable or (base_guard is not None and not base_guard()):
                         yield False
                         return
                     for entry in self._journal_entries.values():
@@ -12626,7 +12630,7 @@ class LiveFeedService:
         committed = False
         cancelled_exc: asyncio.CancelledError | None = None
         try:
-            fence_seq = await self._await_shielded(
+            begin_task = asyncio.ensure_future(
                 self._sqlite.begin_paired_repair_spans(
                     key_1d,
                     sorted_buckets,
@@ -12635,35 +12639,47 @@ class LiveFeedService:
                     forbid_hard_defects=True,
                 )
             )
-            self._sqlite.register_active_repair_fence(fence_seq)
-            self._ensure_generation(
-                expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
-            )
-            if fence_seq <= 0:
-                return None
-            commit_task = asyncio.ensure_future(
-                self._sqlite.commit_paired_repair(
-                    key_1d,
-                    unit_min_s,
-                    unit_min_s,
-                    fence_seq=fence_seq,
-                    parquet_write=_write_1d_bars,
-                    extra_complete_spans=sorted_buckets,
-                    commit_fence_guard=_unit_guard,
-                    commit_guard_cm_factory=_composed_commit_guard_cm_factory,
-                    expected_target_parquet_stamp_ref=pq_stamp_out,
-                    receipt_cutoff_ts=unit_cutoff_ts,
-                    out_receipt=receipt_out,
-                    watermark_bar_time=wm_bar_time,
-                )
-            )
             try:
-                committed = await asyncio.shield(commit_task)
+                fence_seq = await asyncio.shield(begin_task)
             except asyncio.CancelledError as exc:
                 cancel_flag[0] = True
                 cancelled_exc = exc
-                await asyncio.gather(commit_task, return_exceptions=True)
+                res_list = await asyncio.gather(begin_task, return_exceptions=True)
+                if res_list and isinstance(res_list[0], int):
+                    fence_seq = res_list[0]
+                    self._sqlite.register_active_repair_fence(fence_seq)
+            if cancelled_exc is not None:
                 committed = False
+            else:
+                self._sqlite.register_active_repair_fence(fence_seq)
+                self._ensure_generation(
+                    expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+                )
+                if fence_seq <= 0:
+                    return None
+                commit_task = asyncio.ensure_future(
+                    self._sqlite.commit_paired_repair(
+                        key_1d,
+                        unit_min_s,
+                        unit_min_s,
+                        fence_seq=fence_seq,
+                        parquet_write=_write_1d_bars,
+                        extra_complete_spans=sorted_buckets,
+                        commit_fence_guard=_unit_guard,
+                        commit_guard_cm_factory=_composed_commit_guard_cm_factory,
+                        expected_target_parquet_stamp_ref=pq_stamp_out,
+                        receipt_cutoff_ts=unit_cutoff_ts,
+                        out_receipt=receipt_out,
+                        watermark_bar_time=wm_bar_time,
+                    )
+                )
+                try:
+                    committed = await asyncio.shield(commit_task)
+                except asyncio.CancelledError as exc:
+                    cancel_flag[0] = True
+                    cancelled_exc = exc
+                    await asyncio.gather(commit_task, return_exceptions=True)
+                    committed = False
         except PairedRepairAbortedError as exc:
             if not base_guard():
                 raise _StaleGenerationAbort from exc
@@ -12796,7 +12812,7 @@ class LiveFeedService:
         deferred_intents = 0
         any_remaining_barriers = has_non_finite
         excl_spans: list[tuple[int, int]] = []
-        all_direct_meta: list[tuple[str, int, int, int, list[tuple[int, int]]]] = []
+        all_direct_meta: list[tuple[str, int, int, int, list[tuple[int, int]], bool]] = []
         for eid, entry in sorted(
             direct_j, key=lambda item: (int(item[1]["interval_start"]), item[0])
         ):
@@ -12804,21 +12820,23 @@ class LiveFeedService:
             e_ts = int(entry["interval_end"])
             seq = int(entry.get("entry_seq", 0))
             excl_spans.append((s_ts, e_ts))
-            # P1-004/P2-003: Hard-defer horizon-crossing or >14d intents in O(1) before
-            # calling session_calendar (avoids OSError/stalls on extreme timestamps).
-            if (
+            # P1-004/P2-003 + P1-001/P2-001: Keep pre-deferred intents in the connected-component
+            # sweep using raw (s_ts, e_ts) so overlapping eligible intents are deferred together,
+            # while skipping session_calendar on extreme timestamps in O(1).
+            pre_deferred = (
                 e_ts > closed_1d_end
                 or s_ts >= closed_1d_end
+                or s_ts < DEFAULT_MIN_BAR_TIMESTAMP
                 or (e_ts - s_ts) > 14 * 86400
-            ):
-                deferred_intents += 1
-                any_remaining_barriers = True
-                continue
-            unit_buckets, _closed_br = _split_span_to_cme_buckets(
-                s_ts, e_ts, "1d", root_symbol=c_state.root_symbol
             )
-            all_direct_meta.append((eid, seq, s_ts, e_ts, unit_buckets))
-            excl_spans.extend(unit_buckets)
+            if pre_deferred:
+                unit_buckets = []
+            else:
+                unit_buckets, _closed_br = _split_span_to_cme_buckets(
+                    s_ts, e_ts, "1d", root_symbol=c_state.root_symbol
+                )
+                excl_spans.extend(unit_buckets)
+            all_direct_meta.append((eid, seq, s_ts, e_ts, unit_buckets, pre_deferred))
         excl_c = _coalesce_spans(excl_spans)
         excl_ends = [e for _, e in excl_c]
 
@@ -12834,8 +12852,8 @@ class LiveFeedService:
                     m[0],
                 )
             )
-            components: list[list[tuple[str, int, int, int, list[tuple[int, int]]]]] = []
-            cur_comp: list[tuple[str, int, int, int, list[tuple[int, int]]]] = []
+            components: list[list[tuple[str, int, int, int, list[tuple[int, int]], bool]]] = []
+            cur_comp: list[tuple[str, int, int, int, list[tuple[int, int]], bool]] = []
             cur_hi = -1
             for meta in all_direct_meta:
                 m_lo = min(meta[2], meta[4][0][0] if meta[4] else meta[2])
@@ -12852,18 +12870,19 @@ class LiveFeedService:
 
             for comp in components:
                 comp_buckets = sorted(
-                    {b for _, _, _, _, u_b in comp for b in u_b},
+                    {b for _, _, _, _, u_b, _ in comp for b in u_b},
                     key=lambda x: x[0],
                 )
-                if not comp_buckets:
-                    any_remaining_barriers = True
-                    continue
                 if (
-                    any(e_ts > closed_1d_end for _, _, _, e_ts, _ in comp)
+                    any(pre_def for _, _, _, _, _, pre_def in comp)
+                    or any(e_ts > closed_1d_end for _, _, _, e_ts, _, _ in comp)
                     or any(b_e > closed_1d_end for _, b_e in comp_buckets)
                     or len(comp_buckets) > _MAX_1D_BARRIER_REPAIRS_PER_PASS
                 ):
                     deferred_intents += len(comp)
+                    any_remaining_barriers = True
+                    continue
+                if not comp_buckets:
                     any_remaining_barriers = True
                     continue
                 if any(
@@ -12873,7 +12892,7 @@ class LiveFeedService:
                 ):
                     any_remaining_barriers = True
                     continue
-                comp_journal_seqs = tuple(sorted((eid, seq) for eid, seq, _, _, _ in comp))
+                comp_journal_seqs = tuple(sorted((eid, seq) for eid, seq, _, _, _, _ in comp))
                 unit_min_s = comp_buckets[0][0]
                 unit_max_e = comp_buckets[-1][1]
                 bound_fids = [
@@ -12900,6 +12919,15 @@ class LiveFeedService:
                 any_remaining_barriers = True
             remaining_parts = _subtract_spans_fast([(int(f.start_ts), clipped_e)], excl_c)
             for p_s, p_e in remaining_parts:
+                # P1-003/P2-003: Bound extreme int64 fence discovery before session_calendar.
+                if p_s < DEFAULT_MIN_BAR_TIMESTAMP:
+                    any_remaining_barriers = True
+                    p_s = DEFAULT_MIN_BAR_TIMESTAMP
+                if p_e <= p_s:
+                    continue
+                if (p_e - p_s) > 64 * 86400:
+                    any_remaining_barriers = True
+                    p_e = p_s + 64 * 86400
                 open_b, closed_b = _split_span_to_cme_buckets(
                     p_s, p_e, "1d", root_symbol=c_state.root_symbol
                 )
@@ -13027,6 +13055,12 @@ class LiveFeedService:
             for bs, be in buckets:
                 c_state.derived_15m_barrier_cooldowns[("1d", bs, be)] = exp
 
+        retire_guard = self._make_write_fence_guard(
+            expected_gen=expected_gen,
+            c_state=c_state,
+            expected_contract_gen=expected_contract_gen,
+            allow_overflow_recovery=True,
+        )
         healed_buckets = 0
         budget_left = _MAX_1D_BARRIER_REPAIRS_PER_PASS
 
@@ -13079,6 +13113,7 @@ class LiveFeedService:
                     entry_ids_to_seqs=dict(comp_journal_seqs),
                     required_spans=comp_buckets,
                     receipts=[rc],
+                    base_guard=retire_guard,
                     arbiter=self._arbiter,
                     op_default_class=PriorityClass.P0,
                 )
@@ -13100,6 +13135,7 @@ class LiveFeedService:
                         allowed_fence_ids=bound_fids,
                         root_symbol=c_state.root_symbol,
                         ignore_closed_session_breaks=bool(enclosed_breaks),
+                        base_guard=retire_guard,
                     )
                     await self._await_shielded(
                         self._sqlite.remove_startup_pending_fence_intervals(
@@ -13115,6 +13151,7 @@ class LiveFeedService:
                                 rc.coverage_snapshot[0],
                                 rc.coverage_snapshot[1],
                             ),
+                            commit_fence_guard=retire_guard,
                             commit_guard_cm=guard_cm,
                         )
                     )
@@ -13218,6 +13255,7 @@ class LiveFeedService:
                             allowed_fence_ids=sorted_fids,
                             root_symbol=c_state.root_symbol,
                             ignore_closed_session_breaks=bool(enclosed_breaks_f),
+                            base_guard=retire_guard,
                         )
                         await self._await_shielded(
                             self._sqlite.remove_startup_pending_fence_intervals(
@@ -13233,6 +13271,7 @@ class LiveFeedService:
                                     rc.coverage_snapshot[0],
                                     rc.coverage_snapshot[1],
                                 ),
+                                commit_fence_guard=retire_guard,
                                 commit_guard_cm=guard_cm,
                             )
                         )
