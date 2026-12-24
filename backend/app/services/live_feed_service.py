@@ -12525,6 +12525,7 @@ class LiveFeedService:
         eff_now: int,
         expected_gen: int,
         expected_contract_gen: int | None,
+        allow_reclaim_reasons: Collection[str] = (),
     ) -> TargetRepairReceipt | None:
         """Execute one authoritative 1d REST Rule B paired repair and mint receipt."""
         coord = self._coordinator
@@ -12653,6 +12654,7 @@ class LiveFeedService:
                     repair_reason="repair_in_progress",
                     commit_fence_guard=_unit_guard,
                     forbid_hard_defects=True,
+                    allow_reclaim_reasons=allow_reclaim_reasons,
                 )
             )
             try:
@@ -12985,6 +12987,7 @@ class LiveFeedService:
                 c_state.barrier_1d_window_cursors.pop(stale_key, None)
 
         hard_defect_spans: list[tuple[int, int]] = []
+        direct_hard_defect_spans: list[tuple[int, int]] = []
         if eligible_direct_units or fence_bucket_fids:
             cov_1d = await self._sqlite.get_coverage_intervals(key_1d)
             self._ensure_generation(
@@ -12997,7 +13000,22 @@ class LiveFeedService:
                     if iv.status in ("CORRUPTED", "TRUNCATED") and iv.start_ts < iv.end_ts
                 ]
             )
+            # P1-001/P2-001: Eligible direct 1d journal components may reclaim their own
+            # abandoned_repair_reclaimed rows while keeping TRUNCATED and all other defects blocked.
+            direct_hard_defect_spans = _coalesce_spans(
+                [
+                    (int(iv.start_ts), int(iv.end_ts))
+                    for iv in cov_1d
+                    if iv.status in ("CORRUPTED", "TRUNCATED")
+                    and iv.start_ts < iv.end_ts
+                    and not (
+                        iv.status == "CORRUPTED"
+                        and getattr(iv, "repair_reason", "") == "abandoned_repair_reclaimed"
+                    )
+                ]
+            )
         hard_defect_ends = [e for _, e in hard_defect_spans]
+        direct_hard_defect_ends = [e for _, e in direct_hard_defect_spans]
 
         async def _fetch_1d_bucket(b_s: int, b_e: int) -> OHLCVBar | None:
             fetch_end = pad_open_1d_rest_end_ts(
@@ -13105,8 +13123,10 @@ class LiveFeedService:
             if len(comp_buckets) > budget_left:
                 any_remaining_barriers = True
                 continue
-            if hard_defect_spans and any(
-                _any_span_overlaps_sorted(hard_defect_spans, hard_defect_ends, bs, be)
+            if direct_hard_defect_spans and any(
+                _any_span_overlaps_sorted(
+                    direct_hard_defect_spans, direct_hard_defect_ends, bs, be
+                )
                 for bs, be in comp_buckets
             ):
                 any_remaining_barriers = True
@@ -13135,6 +13155,7 @@ class LiveFeedService:
                 eff_now=eff_now,
                 expected_gen=expected_gen,
                 expected_contract_gen=expected_contract_gen,
+                allow_reclaim_reasons=("abandoned_repair_reclaimed",),
             )
             if rc is None:
                 _set_cooldown(comp_buckets)
@@ -13243,9 +13264,17 @@ class LiveFeedService:
                 else selected_f_buckets[-1][1]
             )
             valid_f_pairs: list[tuple[tuple[int, int], OHLCVBar]] = []
+            rate_limit_exc: UpstreamHTTPError | None = None
             for b_s, b_e in selected_f_buckets:
                 budget_left = max(0, budget_left - 1)
-                bar = await _fetch_1d_bucket(b_s, b_e)
+                try:
+                    bar = await _fetch_1d_bucket(b_s, b_e)
+                except UpstreamHTTPError as exc:
+                    if exc.status_code == 429:
+                        any_remaining_barriers = True
+                        rate_limit_exc = exc
+                        break
+                    raise
                 if bar is None:
                     _set_cooldown([(b_s, b_e)])
                     any_remaining_barriers = True
@@ -13343,6 +13372,10 @@ class LiveFeedService:
                         expected_contract_gen=expected_contract_gen,
                     )
                     healed_buckets += len(v_buckets)
+            if rate_limit_exc is not None:
+                if healed_buckets > 0:
+                    await self._refresh_dirty_startup_active()
+                raise rate_limit_exc
 
         # If this pass healed open 1d buckets, also pick up any newly isolated pure CME
         # closed-session break remainders (e.g., leading 17:00-18:00 ET break after day 3).

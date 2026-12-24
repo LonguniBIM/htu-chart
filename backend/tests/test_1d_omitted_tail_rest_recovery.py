@@ -2484,3 +2484,118 @@ async def test_1d_round4_extreme_coexist_sliding_window_and_double_cancel(
             assert not rest_i.calls_1d
     finally:
         sqlite_i.close()
+
+    # (j) Eligible direct 1d journal intent reclaims abandoned_repair_reclaimed cleanly.
+    dir_j = tmp_path / "direct_reclaim"
+    dir_j.mkdir()
+    coord_j = _StoragePublicationCoordinator()
+    sqlite_j = SqliteStore(dir_j / "meta.db", coordinator=coord_j)
+    sqlite_j.initialize()
+    parquet_j = ParquetStore(dir_j / "data", sqlite_store=sqlite_j, coordinator=coord_j)
+    try:
+        gap_s_j, gap_e_j = d0_s + 10 * 60, d0_s + 13 * 60
+        await _seed_intraday_baseline(
+            sqlite=sqlite_j,
+            parquet=parquet_j,
+            cid=CID_MYM,
+            start_ts=d0_s,
+            end_ts=_et_ts(2026, 11, 10, 21, 0, 0),
+            gap_start=gap_s_j,
+            gap_end=gap_e_j,
+            now_utc=t_now,
+        )
+        await sqlite_j.record_coverage(
+            key_1d, d0_s, d0_e, status="CORRUPTED", repair_reason="abandoned_repair_reclaimed"
+        )
+        await sqlite_j.add_startup_pending_fences(
+            key_1d, [(d0_s, d0_e, "journal_close_intent")]
+        )
+        rest_j = _Configurable1dRestStub(
+            omit_1m_minutes={gap_s_j, gap_s_j + 60, gap_s_j + 120},
+            bars_1d_by_day_open={
+                d0_s: [_wire_bar(_midnight_utc_for_globex_day(d0_s, d0_e), o=0.651, c=0.654)]
+            },
+        )
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_j, sqlite_j, _, _ = await _make_service(
+                dir_j,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest_j,
+                coord=coord_j,
+                sqlite=sqlite_j,
+                parquet=parquet_j,
+            )
+            cs_j = svc_j._contracts[CID_MYM]
+            await svc_j._journal_merge_batch_entries(
+                [(key_1d, d0_s, d0_e, _ROOT_MYM, svc_j._generation, cs_j.generation)],
+                kind="close_intent",
+            )
+            svc_j._dirty_startup_active = True
+            await _run_recovery_mode(svc_j, CID_MYM, "scoped", t_now)
+            assert not svc_j._journal_entries_for_stream(key_1d)
+            assert not await sqlite_j.get_startup_pending_fences(key=key_1d)
+            cov_j = await sqlite_j.get_coverage_intervals(key_1d)
+            assert any(
+                iv.status == "COMPLETE" and iv.start_ts <= d0_s and iv.end_ts >= d0_e
+                for iv in cov_j
+            )
+            assert cs_j.state == "LIVE"
+    finally:
+        sqlite_j.close()
+
+    # (k) Bucket 1 valid + Bucket 2 HTTP 429: commits Bucket 1 before re-raising 429.
+    dir_k = tmp_path / "partial_429"
+    dir_k.mkdir()
+    coord_k = _StoragePublicationCoordinator()
+    sqlite_k = SqliteStore(dir_k / "meta.db", coordinator=coord_k)
+    sqlite_k.initialize()
+    parquet_k = ParquetStore(dir_k / "data", sqlite_store=sqlite_k, coordinator=coord_k)
+    try:
+        k0_s, k0_e = _et_ts(2026, 11, 8, 18, 0), _et_ts(2026, 11, 9, 17, 0)
+        k1_s, k1_e = _et_ts(2026, 11, 10, 18, 0), _et_ts(2026, 11, 11, 17, 0)
+        now_k = _et_ts(2026, 11, 11, 21, 5)
+        await sqlite_k.add_startup_pending_fences(
+            key_1d, [(k0_s, k0_e, "omitted_tail"), (k1_s, k1_e, "omitted_tail")]
+        )
+
+        def _raise_429_on_second(_cid: str, s_ts: int, _e_ts: int) -> None:
+            if s_ts == k1_s:
+                raise UpstreamHTTPError("rate limited", 429)
+
+        rest_k = _Configurable1dRestStub(
+            bars_1d_by_day_open={
+                k0_s: [_wire_bar(_midnight_utc_for_globex_day(k0_s, k0_e), o=0.650, c=0.652)]
+            },
+            on_1d_call=_raise_429_on_second,
+        )
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_k, sqlite_k, _, _ = await _make_service(
+                dir_k,
+                client,
+                contracts=[CID_MYM],
+                now_utc=now_k,
+                rest=rest_k,
+                coord=coord_k,
+                sqlite=sqlite_k,
+                parquet=parquet_k,
+            )
+            cs_k = svc_k._contracts[CID_MYM]
+            with pytest.raises(UpstreamHTTPError) as exc_k:
+                await svc_k._heal_fenced_1d_via_rest_for_contract(
+                    cs_k,
+                    eff_now=now_k,
+                    expected_gen=svc_k._generation,
+                    expected_contract_gen=cs_k.generation,
+                )
+            assert exc_k.value.status_code == 429
+            cov_k = await sqlite_k.get_coverage_intervals(key_1d)
+            assert any(
+                iv.status == "COMPLETE" and iv.start_ts <= k0_s and iv.end_ts >= k0_e
+                for iv in cov_k
+            )
+            rem_k = await sqlite_k.get_startup_pending_fences(key=key_1d)
+            assert [(f.start_ts, f.end_ts) for f in rem_k] == [(k1_s, k1_e)]
+    finally:
+        sqlite_k.close()
