@@ -966,4 +966,103 @@ def test_xdist_available_matches_interpreter_and_probes_external(monkeypatch) ->
     assert build_verifier._xdist_available(["/opt/good_pytest"]) is True
 
 
+def test_build_verifier_default_timeouts_match_windows_budgets() -> None:
+    """Contract: Default timeouts are total=1200.0s, step=600.0s, slow diagnostic=180.0s."""
+    assert build_verifier.DEFAULT_TOTAL_TIMEOUT_SEC == 1200.0
+    assert build_verifier.DEFAULT_STEP_TIMEOUT_SEC == 600.0
+    assert build_verifier.BACKEND_PYTEST_SLOW_DIAGNOSTIC_SEC == 180.0
+
+    parser = build_verifier._build_parser()
+    args = parser.parse_args([])
+    assert args.step_timeout == 600.0
+    assert args.total_timeout == 1200.0
+
+    help_text = parser.format_help()
+    assert "Default: 600." in help_text
+    assert "Default: 1200." in help_text
+
+
+def test_build_verifier_slow_backend_pytest_diagnostic_preserves_schema_and_status(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Contract: Slow backend_pytest appends SLOW_STEP diagnostic without altering schema or exit status.
+
+    Defect caught: Missing slow-step warning on overloaded runs or schema drift breaking receipt.py.
+    """
+    expected_keys = {
+        "name",
+        "command",
+        "cwd",
+        "status",
+        "exit_code",
+        "duration_ms",
+        "stdout_sha256",
+        "stderr_sha256",
+        "summary",
+    }
+    slow_script = tmp_path / "fake_backend_pytest.py"
+    slow_script.write_text(
+        "import time\ntime.sleep(0.12)\nprint('12 passed in 0.12s')\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(build_verifier, "BACKEND_PYTEST_SLOW_DIAGNOSTIC_SEC", 0.05)
+    slow_step = build_verifier._run_step(
+        "backend_pytest",
+        [sys.executable, str(slow_script)],
+        cwd=tmp_path,
+        check_pytest=True,
+        step_timeout_sec=5.0,
+    )
+    assert set(slow_step.keys()) == expected_keys
+    assert slow_step["status"] == "PASSED"
+    assert slow_step["exit_code"] == 0
+    assert "SLOW_STEP:" in slow_step["summary"]
+    assert "12 passed" in slow_step["summary"]
+
+    # Non-backend_pytest steps must not emit backend_pytest slow diagnostic tag.
+    other_step = build_verifier._run_step(
+        "harness_pytest",
+        [sys.executable, str(slow_script)],
+        cwd=tmp_path,
+        check_pytest=True,
+        step_timeout_sec=5.0,
+    )
+    assert set(other_step.keys()) == expected_keys
+    assert other_step["status"] == "PASSED"
+    assert "SLOW_STEP:" not in other_step["summary"]
+
+    # Fast backend_pytest below threshold omits SLOW_STEP tag.
+    monkeypatch.setattr(build_verifier, "BACKEND_PYTEST_SLOW_DIAGNOSTIC_SEC", 180.0)
+    fast_step = build_verifier._run_step(
+        "backend_pytest",
+        [sys.executable, str(slow_script)],
+        cwd=tmp_path,
+        check_pytest=True,
+        step_timeout_sec=5.0,
+    )
+    assert fast_step["status"] == "PASSED"
+    assert "SLOW_STEP:" not in fast_step["summary"]
+
+    # Non-JSON CLI output includes concise slow-step note while returning exit code 0.
+    monkeypatch.setattr(
+        build_verifier,
+        "run_verifier",
+        lambda *_a, **_kw: {
+            "status": "VERIFIED",
+            "phase": 6,
+            "source_mode": "worktree",
+            "git_sha": "0" * 40,
+            "worktree_dirty": False,
+            "steps": [slow_step],
+        },
+    )
+    rc = build_verifier.main(["--root", str(tmp_path), "--phase", "6"])
+    assert rc == 0
+    out_text = capsys.readouterr().out
+    assert "backend_pytest: PASSED" in out_text
+    assert "[SLOW_STEP:" in out_text
+
+
+
 

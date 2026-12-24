@@ -52,8 +52,9 @@ except ImportError:
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PYTEST_PASSED_RE = re.compile(r"(\d+)\s+passed")
 PYTEST_ZERO_RE = re.compile(r"(?:collected\s+0\s+items|no\s+tests\s+ran)", re.IGNORECASE)
-DEFAULT_STEP_TIMEOUT_SEC = 240.0
-DEFAULT_TOTAL_TIMEOUT_SEC = 600.0
+DEFAULT_STEP_TIMEOUT_SEC = 600.0
+DEFAULT_TOTAL_TIMEOUT_SEC = 1200.0
+BACKEND_PYTEST_SLOW_DIAGNOSTIC_SEC = 180.0
 FULL_HARNESS_SUITE: list[str] = ["harness/tests"]
 FULL_HARNESS_WORKERS = 8
 
@@ -364,6 +365,17 @@ def _run_step(
             note = "Zero tests collected/passed (test-required.md §8 forbids empty test gate)."
             if exit_code == 0:
                 exit_code = 1
+
+    if (
+        name == "backend_pytest"
+        and not timed_out
+        and (duration_ms / 1000.0) > BACKEND_PYTEST_SLOW_DIAGNOSTIC_SEC
+    ):
+        slow_note = (
+            f"SLOW_STEP: backend_pytest took {duration_ms / 1000.0:.1f}s "
+            f"(>{BACKEND_PYTEST_SLOW_DIAGNOSTIC_SEC:.0f}s diagnostic threshold)"
+        )
+        note = f"{note} | {slow_note}" if note else slow_note
 
     if spawn_error is not None:
         summary = f"SPAWN_ERROR: {spawn_error}"
@@ -1098,8 +1110,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--phase", type=int, default=0, choices=range(0, 7))
     parser.add_argument("--strict-clean", action="store_true")
     parser.add_argument("--commit", type=str, default=None, help="Verify an immutable commit archive instead of worktree.")
-    parser.add_argument("--step-timeout", type=float, default=DEFAULT_STEP_TIMEOUT_SEC, help="Per-step timeout in seconds. Default: 240.")
-    parser.add_argument("--total-timeout", type=float, default=DEFAULT_TOTAL_TIMEOUT_SEC, help="Total verifier timeout in seconds. Default: 600.")
+    parser.add_argument("--step-timeout", type=float, default=DEFAULT_STEP_TIMEOUT_SEC, help="Per-step timeout in seconds. Default: 600.")
+    parser.add_argument("--total-timeout", type=float, default=DEFAULT_TOTAL_TIMEOUT_SEC, help="Total verifier timeout in seconds. Default: 1200.")
     parser.add_argument("--full-harness-tests", action="store_true", help="Force full harness/tests suite even when commit does not touch harness/.")
     parser.add_argument("--out", type=Path, default=None, help="Optional JSON output file.")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout.")
@@ -1143,7 +1155,10 @@ def main(argv: list[str] | None = None) -> int:
             f"mode={report['source_mode']} git_sha={report['git_sha']} dirty={report['worktree_dirty']}"
         )
         for step in report["steps"]:
-            print(f"  - {step['name']}: {step['status']} (exit={step['exit_code']}, {step['duration_ms']}ms)")
+            line = f"  - {step['name']}: {step['status']} (exit={step['exit_code']}, {step['duration_ms']}ms)"
+            if "SLOW_STEP:" in str(step.get("summary", "")):
+                line += f" [SLOW_STEP: >{BACKEND_PYTEST_SLOW_DIAGNOSTIC_SEC:.0f}s]"
+            print(line)
 
     if report["status"] == "VERIFIED":
         return 0

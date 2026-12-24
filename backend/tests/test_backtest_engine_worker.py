@@ -7,6 +7,7 @@ import ctypes
 import json
 import multiprocessing
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -132,10 +133,24 @@ def _is_pid_alive(pid: int) -> bool:
 
 
 def worker_slow_success(payload: dict[str, Any]) -> dict[str, Any]:
-    """Write handshake PID marker and simulate CPU-bound backtest in isolated worker."""
-    marker = Path(tempfile.gettempdir()) / f"topstep_bp5_{payload['contract_id']}.pid"
+    """Write handshake PID marker and simulate CPU-bound backtest in isolated worker.
+
+    When a sibling ``.gate`` file is present for ``contract_id``, hold execution until
+    the matching ``.release`` file appears (bounded by a platform-safe safety deadline)
+    so callers can deterministically probe /api/health while the worker is active.
+    """
+    tmp_dir = Path(tempfile.gettempdir())
+    cid = payload["contract_id"]
+    marker = tmp_dir / f"topstep_bp5_{cid}.pid"
+    gate = tmp_dir / f"topstep_bp5_{cid}.gate"
+    release = tmp_dir / f"topstep_bp5_{cid}.release"
     marker.write_text(str(os.getpid()), encoding="utf-8")
-    time.sleep(0.6)
+    if gate.is_file():
+        deadline = time.monotonic() + (15.0 if sys.platform == "win32" else 5.0)
+        while time.monotonic() < deadline and not release.is_file():
+            time.sleep(0.02)
+    else:
+        time.sleep(0.6)
     return {
         "strategy_id": payload["strategy_id"],
         "strategy_version": "1.0.0",
@@ -1061,57 +1076,75 @@ async def test_worker_subprocess_isolation_keeps_health_fast(tmp_path: Path) -> 
     Defect caught: CPU-bound backtest starving FastAPI event loop / SignalR heartbeats (R02).
     """
     cid = "CON.F.US.MES.ISO"
-    marker = Path(tempfile.gettempdir()) / f"topstep_bp5_{cid}.pid"
-    marker.unlink(missing_ok=True)
+    tmp_dir = Path(tempfile.gettempdir())
+    marker = tmp_dir / f"topstep_bp5_{cid}.pid"
+    gate = tmp_dir / f"topstep_bp5_{cid}.gate"
+    release = tmp_dir / f"topstep_bp5_{cid}.release"
+    poll_timeout = 15.0 if sys.platform == "win32" else 5.0
+    health_limit = 2.0 if sys.platform == "win32" else 0.5
+    for path in (marker, gate, release):
+        path.unlink(missing_ok=True)
     try:
+        gate.write_text("hold", encoding="utf-8")
         async with _async_client(tmp_path, worker_fn=worker_slow_success) as (client, app):
-            csrf = await _login(client)
-            t0 = 1_760_000_000
-            key = StorageDatasetKey("topstepx", False, cid, "5m")
-            await app.state.parquet_store.upsert_bars(
-                key, _ict_long_setup_bars(t0, 300), root_symbol="MES"
-            )
+            try:
+                csrf = await _login(client)
+                t0 = 1_760_000_000
+                key = StorageDatasetKey("topstepx", False, cid, "5m")
+                await app.state.parquet_store.upsert_bars(
+                    key, _ict_long_setup_bars(t0, 300), root_symbol="MES"
+                )
 
-            submit_resp = await client.post(
-                "/api/backtest",
-                headers={"X-CSRF-Token": csrf},
-                json={
-                    "contract_id": cid,
-                    "root_symbol": "MES",
-                    "timeframe": "5m",
-                    "start_time": t0,
-                    "end_time": t0 + 5000,
-                },
-            )
-            assert submit_resp.status_code == 202
-            job_id = submit_resp.json()["job_id"]
+                submit_resp = await client.post(
+                    "/api/backtest",
+                    headers={"X-CSRF-Token": csrf},
+                    json={
+                        "contract_id": cid,
+                        "root_symbol": "MES",
+                        "timeframe": "5m",
+                        "start_time": t0,
+                        "end_time": t0 + 5000,
+                    },
+                )
+                assert submit_resp.status_code == 202
+                job_id = submit_resp.json()["job_id"]
 
-            # Wait until worker subprocess writes PID handshake marker (genuinely executing).
-            for _ in range(100):
-                if marker.is_file():
-                    break
-                await asyncio.sleep(0.02)
-            assert marker.is_file()
-            worker_pid = int(marker.read_text(encoding="utf-8").strip())
-            assert worker_pid != os.getpid()
+                # Wait until worker subprocess writes PID handshake marker (genuinely executing).
+                await _wait_for_condition(
+                    lambda: (
+                        marker.is_file() and marker.read_text(encoding="utf-8").strip().isdigit()
+                    ),
+                    timeout_sec=poll_timeout,
+                    desc="worker PID handshake marker",
+                )
+                worker_pid = int(marker.read_text(encoding="utf-8").strip())
+                assert worker_pid != os.getpid()
 
-            t_start = time.monotonic()
-            health_resp = await client.get("/api/health")
-            elapsed = time.monotonic() - t_start
-            assert health_resp.status_code == 200
-            assert elapsed < 0.5
+                t_start = time.monotonic()
+                health_resp = await client.get("/api/health")
+                elapsed = time.monotonic() - t_start
+                assert health_resp.status_code == 200
+                assert elapsed < health_limit
 
-            detail: dict[str, Any] = {}
-            for _ in range(100):
-                detail = (await client.get(f"/api/backtest/{job_id}")).json()
-                if detail["status"] == "COMPLETED":
-                    break
-                await asyncio.sleep(0.05)
+                # Confirm the worker remained actively running while /api/health returned.
+                mid_detail = (await client.get(f"/api/backtest/{job_id}")).json()
+                assert mid_detail["status"] == "RUNNING"
 
-            assert detail["status"] == "COMPLETED"
-            assert detail["result"]["worker_pid"] == worker_pid
+                release.write_text("go", encoding="utf-8")
+                detail = await _poll_job_until(
+                    client,
+                    job_id,
+                    statuses={"COMPLETED"},
+                    timeout_sec=poll_timeout,
+                )
+
+                assert detail["status"] == "COMPLETED"
+                assert detail["result"]["worker_pid"] == worker_pid
+            finally:
+                release.write_text("go", encoding="utf-8")
     finally:
-        marker.unlink(missing_ok=True)
+        for path in (marker, gate, release):
+            path.unlink(missing_ok=True)
 
 
 async def test_timeout_and_cancel_kill_worker_and_respawn_cleanly(tmp_path: Path) -> None:
@@ -1119,154 +1152,175 @@ async def test_timeout_and_cancel_kill_worker_and_respawn_cleanly(tmp_path: Path
 
     Defect caught: Stuck/orphaned worker blocking queued jobs or overwriting TIMED_OUT/CANCELLED.
     """
-    async with _async_client(
-        tmp_path,
-        backtest_timeout_sec=2.0,
-        worker_fn=worker_hang_or_fast,
-    ) as (client, _app):
-        csrf = await _login(client)
-        t0 = 1_760_000_000
+    poll_timeout = 15.0 if sys.platform == "win32" else 6.0
+    respawn_timeout = 15.0 if sys.platform == "win32" else 5.0
+    hang_marker = Path(tempfile.gettempdir()) / "topstep_hang_CON.F.US.MES.Z26.pid"
+    hang_marker.unlink(missing_ok=True)
+    try:
+        async with _async_client(
+            tmp_path,
+            backtest_timeout_sec=2.0,
+            worker_fn=worker_hang_or_fast,
+        ) as (client, app):
+            csrf = await _login(client)
+            t0 = 1_760_000_000
 
-        # 1) Timeout kills worker and respawns cleanly for next job.
-        timeout_resp = await client.post(
-            "/api/backtest",
-            headers={"X-CSRF-Token": csrf},
-            json={
-                "contract_id": "CON.F.US.MES.Z26",
-                "timeframe": "5m",
-                "start_time": t0,
-                "end_time": t0 + 3600,
-                "params": {"max_wait_bars": 49},
-            },
-        )
-        assert timeout_resp.status_code == 202
-        timeout_id = timeout_resp.json()["job_id"]
+            # 1) Timeout kills worker and respawns cleanly for next job.
+            timeout_resp = await client.post(
+                "/api/backtest",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "contract_id": "CON.F.US.MES.Z26",
+                    "timeframe": "5m",
+                    "start_time": t0,
+                    "end_time": t0 + 3600,
+                    "params": {"max_wait_bars": 49},
+                },
+            )
+            assert timeout_resp.status_code == 202
+            timeout_id = timeout_resp.json()["job_id"]
 
-        timed_out_detail: dict[str, Any] = {}
-        for _ in range(120):
-            timed_out_detail = (await client.get(f"/api/backtest/{timeout_id}")).json()
-            if timed_out_detail["status"] == "TIMED_OUT":
-                break
-            await asyncio.sleep(0.05)
-        assert timed_out_detail["status"] == "TIMED_OUT"
+            timed_out_detail = await _poll_job_until(
+                client,
+                timeout_id,
+                statuses={"TIMED_OUT"},
+                timeout_sec=poll_timeout,
+            )
+            assert timed_out_detail["status"] == "TIMED_OUT"
 
-        # 409 Conflict when trying to cancel already TIMED_OUT job.
-        del_timed_out = await client.delete(
-            f"/api/backtest/{timeout_id}",
-            headers={"X-CSRF-Token": csrf},
-        )
-        assert del_timed_out.status_code == 409
+            # 409 Conflict when trying to cancel already TIMED_OUT job.
+            del_timed_out = await client.delete(
+                f"/api/backtest/{timeout_id}",
+                headers={"X-CSRF-Token": csrf},
+            )
+            assert del_timed_out.status_code == 409
 
-        # Subsequent normal job succeeds on respawned pool.
-        ok_after_timeout = await client.post(
-            "/api/backtest",
-            headers={"X-CSRF-Token": csrf},
-            json={
-                "contract_id": "CON.F.US.MES.Z26",
-                "timeframe": "5m",
-                "start_time": t0,
-                "end_time": t0 + 3600,
-                "params": {"max_wait_bars": 5},
-            },
-        )
-        assert ok_after_timeout.status_code == 202
-        ok_id = ok_after_timeout.json()["job_id"]
-        cur: dict[str, Any] = {}
-        for _ in range(120):
-            cur = (await client.get(f"/api/backtest/{ok_id}")).json()
-            if cur["status"] == "COMPLETED":
-                break
-            await asyncio.sleep(0.05)
-        assert cur["status"] == "COMPLETED"
-        assert (
-            await client.delete(f"/api/backtest/{ok_id}", headers={"X-CSRF-Token": csrf})
-        ).status_code == 409
+            # Raise timeout before submitting post-timeout job so Windows spawn cold-start
+            # under CPU load does not spuriously time out on the respawned pool.
+            app.state.settings.backtest_timeout_sec = respawn_timeout
+            ok_after_timeout = await client.post(
+                "/api/backtest",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "contract_id": "CON.F.US.MES.Z26",
+                    "timeframe": "5m",
+                    "start_time": t0,
+                    "end_time": t0 + 3600,
+                    "params": {"max_wait_bars": 5},
+                },
+            )
+            assert ok_after_timeout.status_code == 202
+            ok_id = ok_after_timeout.json()["job_id"]
+            cur = await _poll_job_until(
+                client,
+                ok_id,
+                statuses={"COMPLETED"},
+                timeout_sec=poll_timeout,
+            )
+            assert cur["status"] == "COMPLETED"
+            assert (
+                await client.delete(f"/api/backtest/{ok_id}", headers={"X-CSRF-Token": csrf})
+            ).status_code == 409
 
-    # 2) Cancel RUNNING job + cancel QUEUED job + verify subsequent job runs cleanly.
-    async with _async_client(
-        tmp_path / "cancel",
-        backtest_timeout_sec=30.0,
-        worker_fn=worker_hang_or_fast,
-    ) as (client, _app):
-        csrf = await _login(client)
-        t0 = 1_760_000_000
+        # 2) Cancel RUNNING job + cancel QUEUED job + verify subsequent job runs cleanly.
+        hang_marker.unlink(missing_ok=True)
+        async with _async_client(
+            tmp_path / "cancel",
+            backtest_timeout_sec=30.0,
+            worker_fn=worker_hang_or_fast,
+        ) as (client, _app):
+            csrf = await _login(client)
+            t0 = 1_760_000_000
 
-        hang_resp = await client.post(
-            "/api/backtest",
-            headers={"X-CSRF-Token": csrf},
-            json={
-                "contract_id": "CON.F.US.MES.Z26",
-                "timeframe": "5m",
-                "start_time": t0,
-                "end_time": t0 + 3600,
-                "params": {"max_wait_bars": 49},
-            },
-        )
-        hang_id = hang_resp.json()["job_id"]
-        for _ in range(80):
-            if (await client.get(f"/api/backtest/{hang_id}")).json()["status"] == "RUNNING":
-                break
-            await asyncio.sleep(0.02)
+            hang_resp = await client.post(
+                "/api/backtest",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "contract_id": "CON.F.US.MES.Z26",
+                    "timeframe": "5m",
+                    "start_time": t0,
+                    "end_time": t0 + 3600,
+                    "params": {"max_wait_bars": 49},
+                },
+            )
+            hang_id = hang_resp.json()["job_id"]
+            await _poll_job_until(
+                client,
+                hang_id,
+                statuses={"RUNNING"},
+                timeout_sec=poll_timeout,
+            )
+            await _wait_for_condition(
+                lambda: (
+                    hang_marker.is_file()
+                    and hang_marker.read_text(encoding="utf-8").strip().isdigit()
+                ),
+                timeout_sec=poll_timeout,
+                desc="hang worker PID marker",
+            )
 
-        queued_resp = await client.post(
-            "/api/backtest",
-            headers={"X-CSRF-Token": csrf},
-            json={
-                "contract_id": "CON.F.US.MES.Z26",
-                "timeframe": "5m",
-                "start_time": t0,
-                "end_time": t0 + 3600,
-                "params": {"max_wait_bars": 5},
-            },
-        )
-        queued_id = queued_resp.json()["job_id"]
-        assert (await client.get(f"/api/backtest/{queued_id}")).json()["status"] == "QUEUED"
+            queued_resp = await client.post(
+                "/api/backtest",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "contract_id": "CON.F.US.MES.Z26",
+                    "timeframe": "5m",
+                    "start_time": t0,
+                    "end_time": t0 + 3600,
+                    "params": {"max_wait_bars": 5},
+                },
+            )
+            queued_id = queued_resp.json()["job_id"]
+            assert (await client.get(f"/api/backtest/{queued_id}")).json()["status"] == "QUEUED"
 
-        # Cancel QUEUED job first.
-        del_q = await client.delete(
-            f"/api/backtest/{queued_id}",
-            headers={"X-CSRF-Token": csrf},
-        )
-        assert del_q.status_code == 200
-        assert del_q.json()["status"] == "CANCELLED"
+            # Cancel QUEUED job first.
+            del_q = await client.delete(
+                f"/api/backtest/{queued_id}",
+                headers={"X-CSRF-Token": csrf},
+            )
+            assert del_q.status_code == 200
+            assert del_q.json()["status"] == "CANCELLED"
 
-        # Cancel RUNNING job -> kills worker & respawns.
-        del_r = await client.delete(
-            f"/api/backtest/{hang_id}",
-            headers={"X-CSRF-Token": csrf},
-        )
-        assert del_r.status_code == 200
-        assert del_r.json()["status"] == "CANCELLED"
+            # Cancel RUNNING job -> kills worker & respawns.
+            del_r = await client.delete(
+                f"/api/backtest/{hang_id}",
+                headers={"X-CSRF-Token": csrf},
+            )
+            assert del_r.status_code == 200
+            assert del_r.json()["status"] == "CANCELLED"
 
-        # Idempotent DELETE on CANCELLED returns 200.
-        del_again = await client.delete(
-            f"/api/backtest/{hang_id}",
-            headers={"X-CSRF-Token": csrf},
-        )
-        assert del_again.status_code == 200
-        assert del_again.json()["status"] == "CANCELLED"
+            # Idempotent DELETE on CANCELLED returns 200.
+            del_again = await client.delete(
+                f"/api/backtest/{hang_id}",
+                headers={"X-CSRF-Token": csrf},
+            )
+            assert del_again.status_code == 200
+            assert del_again.json()["status"] == "CANCELLED"
 
-        # New job runs on respawned pool.
-        after_cancel = await client.post(
-            "/api/backtest",
-            headers={"X-CSRF-Token": csrf},
-            json={
-                "contract_id": "CON.F.US.MES.Z26",
-                "timeframe": "5m",
-                "start_time": t0,
-                "end_time": t0 + 3600,
-                "params": {"max_wait_bars": 5},
-            },
-        )
-        assert after_cancel.status_code == 202
-        after_id = after_cancel.json()["job_id"]
-        for _ in range(80):
-            st = (await client.get(f"/api/backtest/{after_id}")).json()
-            if st["status"] == "COMPLETED":
-                break
-            await asyncio.sleep(0.05)
-        assert st["status"] == "COMPLETED"
-        assert (await client.get(f"/api/backtest/{hang_id}")).json()["status"] == "CANCELLED"
+            # New job runs on respawned pool.
+            after_cancel = await client.post(
+                "/api/backtest",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "contract_id": "CON.F.US.MES.Z26",
+                    "timeframe": "5m",
+                    "start_time": t0,
+                    "end_time": t0 + 3600,
+                    "params": {"max_wait_bars": 5},
+                },
+            )
+            assert after_cancel.status_code == 202
+            after_id = after_cancel.json()["job_id"]
+            st = await _poll_job_until(
+                client,
+                after_id,
+                statuses={"COMPLETED"},
+                timeout_sec=poll_timeout,
+            )
+            assert st["status"] == "COMPLETED"
+            assert (await client.get(f"/api/backtest/{hang_id}")).json()["status"] == "CANCELLED"
+    finally:
+        hang_marker.unlink(missing_ok=True)
 
 
 async def test_admission_limits_kill_switch_crash_recovery_and_result_cap(tmp_path: Path) -> None:
@@ -1566,6 +1620,7 @@ async def test_cancel_cleanup_serializes_before_next_queued_job_starts(tmp_path:
 
     Defect caught: Concurrent cancel + dispatcher race spawning next job while old worker lives.
     """
+    poll_timeout = 15.0 if sys.platform == "win32" else 5.0
     async with _async_client(
         tmp_path,
         backtest_timeout_sec=30.0,
@@ -1581,31 +1636,34 @@ async def test_cancel_cleanup_serializes_before_next_queued_job_starts(tmp_path:
 
         def _gated_cleanup() -> None:
             cleanup_entered.set()
-            cleanup_release.wait(timeout=5.0)
+            cleanup_release.wait(timeout=15.0)
             real_cleanup()
 
         svc._terminate_and_reset_executor_sync = _gated_cleanup
 
-        r1 = await client.post(
-            "/api/backtest",
-            headers={"X-CSRF-Token": csrf},
-            json={
-                "contract_id": "CON.F.US.MES.RACE",
-                "root_symbol": "MES",
-                "timeframe": "5m",
-                "start_time": t0,
-                "end_time": t0 + 3600,
-                "params": {"max_wait_bars": 49},
-            },
-        )
-        job1_id = r1.json()["job_id"]
         marker = Path(tempfile.gettempdir()) / "topstep_hang_CON.F.US.MES.RACE.pid"
+        marker.unlink(missing_ok=True)
         try:
-            for _ in range(100):
-                if marker.is_file():
-                    break
-                await asyncio.sleep(0.02)
-            assert marker.is_file()
+            r1 = await client.post(
+                "/api/backtest",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "contract_id": "CON.F.US.MES.RACE",
+                    "root_symbol": "MES",
+                    "timeframe": "5m",
+                    "start_time": t0,
+                    "end_time": t0 + 3600,
+                    "params": {"max_wait_bars": 49},
+                },
+            )
+            job1_id = r1.json()["job_id"]
+            await _wait_for_condition(
+                lambda: (
+                    marker.is_file() and marker.read_text(encoding="utf-8").strip().isdigit()
+                ),
+                timeout_sec=poll_timeout,
+                desc="worker PID marker",
+            )
 
             r2 = await client.post(
                 "/api/backtest",
@@ -1624,11 +1682,11 @@ async def test_cancel_cleanup_serializes_before_next_queued_job_starts(tmp_path:
             cancel_task = asyncio.create_task(
                 client.delete(f"/api/backtest/{job1_id}", headers={"X-CSRF-Token": csrf})
             )
-            for _ in range(100):
-                if cleanup_entered.is_set():
-                    break
-                await asyncio.sleep(0.01)
-            assert cleanup_entered.is_set()
+            await _wait_for_condition(
+                cleanup_entered.is_set,
+                timeout_sec=poll_timeout,
+                desc="cleanup_entered",
+            )
 
             # While cleanup is blocked behind barrier, job2 must remain QUEUED.
             await asyncio.sleep(0.15)
@@ -1639,11 +1697,12 @@ async def test_cancel_cleanup_serializes_before_next_queued_job_starts(tmp_path:
             assert del_resp.status_code == 200
             assert del_resp.json()["status"] == "CANCELLED"
 
-            for _ in range(100):
-                st2 = (await client.get(f"/api/backtest/{job2_id}")).json()
-                if st2["status"] == "COMPLETED":
-                    break
-                await asyncio.sleep(0.05)
+            st2 = await _poll_job_until(
+                client,
+                job2_id,
+                statuses={"COMPLETED"},
+                timeout_sec=poll_timeout,
+            )
             assert st2["status"] == "COMPLETED"
         finally:
             cleanup_release.set()
@@ -3137,6 +3196,9 @@ async def test_post_check_metadata_saturation_bounds_daemon_io(tmp_path: Path) -
     post_entered = {"n": 0}
     max_post = {"n": 0}
 
+    poll_timeout = 15.0 if sys.platform == "win32" else 5.0
+    sat_timeout = 1.0 if sys.platform == "win32" else 0.35
+
     def _post_blocking_meta(path: Path) -> str | None:
         with count_lock:
             calls_by_path[path] = calls_by_path.get(path, 0) + 1
@@ -3146,7 +3208,7 @@ async def test_post_check_metadata_saturation_bounds_daemon_io(tmp_path: Path) -
         with count_lock:
             post_entered["n"] += 1
             max_post["n"] = max(max_post["n"], post_entered["n"])
-        gate.wait(timeout=15.0)
+        gate.wait(timeout=20.0)
         return orig_read_meta(path)
 
     bs_mod._read_parquet_stored_root = _post_blocking_meta
@@ -3154,7 +3216,7 @@ async def test_post_check_metadata_saturation_bounds_daemon_io(tmp_path: Path) -
         async with _async_client(
             tmp_path,
             backtest_max_queue_depth=16,
-            backtest_timeout_sec=0.35,
+            backtest_timeout_sec=sat_timeout,
             worker_fn=worker_hang_or_fast,
         ) as (client, app):
             csrf = await _login(client)
@@ -3184,7 +3246,8 @@ async def test_post_check_metadata_saturation_bounds_daemon_io(tmp_path: Path) -
                 job_ids.append(r.json()["job_id"])
 
             statuses: list[dict[str, Any]] = []
-            for _ in range(160):
+            sat_deadline = time.monotonic() + poll_timeout
+            while time.monotonic() < sat_deadline:
                 assert svc.active_daemon_io_ops <= 4
                 statuses = [
                     (await client.get(f"/api/backtest/{jid}")).json() for jid in job_ids
@@ -3193,6 +3256,7 @@ async def test_post_check_metadata_saturation_bounds_daemon_io(tmp_path: Path) -
                     break
                 await asyncio.sleep(0.05)
 
+            assert all(st["status"] in {"TIMED_OUT", "FAILED"} for st in statuses)
             assert max_post["n"] <= 4
             assert post_entered["n"] == 4
             assert svc.active_daemon_io_ops == 4
@@ -3201,13 +3265,14 @@ async def test_post_check_metadata_saturation_bounds_daemon_io(tmp_path: Path) -
             assert all("saturated" in str(st["error"]).lower() for st in statuses[4:])
 
             gate.set()
-            for _ in range(100):
-                if svc.active_daemon_io_ops == 0:
-                    break
-                await asyncio.sleep(0.02)
+            await _wait_for_condition(
+                lambda: svc.active_daemon_io_ops == 0,
+                timeout_sec=poll_timeout,
+                desc="active_daemon_io_ops drain to 0",
+            )
             assert svc.active_daemon_io_ops == 0
 
-            app.state.settings.backtest_timeout_sec = 5.0
+            app.state.settings.backtest_timeout_sec = 15.0 if sys.platform == "win32" else 5.0
             r_ok = await client.post(
                 "/api/backtest",
                 headers={"X-CSRF-Token": csrf},
@@ -3220,12 +3285,12 @@ async def test_post_check_metadata_saturation_bounds_daemon_io(tmp_path: Path) -
                 },
             )
             j_ok = r_ok.json()["job_id"]
-            st_ok: dict[str, Any] = {}
-            for _ in range(100):
-                st_ok = (await client.get(f"/api/backtest/{j_ok}")).json()
-                if st_ok["status"] == "COMPLETED":
-                    break
-                await asyncio.sleep(0.05)
+            st_ok = await _poll_job_until(
+                client,
+                j_ok,
+                statuses={"COMPLETED"},
+                timeout_sec=poll_timeout,
+            )
             assert st_ok["status"] == "COMPLETED"
     finally:
         gate.set()

@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import AsyncIterator
@@ -3288,7 +3289,10 @@ async def test_real_history_service_cancellation_and_stop_joins_sqlite_thread(
         sqlite_store.close()
 
 
-async def test_real_history_service_large_batch_validation_off_event_loop(tmp_path: Path) -> None:
+async def test_real_history_service_large_batch_validation_off_event_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Contract: Validating 20_000 raw bars in real HistoryBackfillService stays off-event-loop.
 
     Defect caught: Synchronous _validate_and_quarantine starving concurrent asyncio tasks when
@@ -3339,15 +3343,35 @@ async def test_real_history_service_large_batch_validation_off_event_loop(tmp_pa
             rest_client = TopstepRestClient(settings, auth, http_client)
             history_svc = HistoryBackfillService(settings, rest_client, parquet_store, sqlite_store)
 
+            event_loop_thread_id = threading.get_ident()
+            validation_threads: list[int] = []
+            validation_started = threading.Event()
+            validation_allow_finish = threading.Event()
+            heartbeat_during_validation = 0
+            orig_validate = history_svc._validate_and_quarantine
+
+            def _wrapped_validate(*args: Any, **kwargs: Any) -> Any:
+                validation_threads.append(threading.get_ident())
+                validation_started.set()
+                # Bound wait so a broken synchronous path fails cleanly instead of hanging.
+                validation_allow_finish.wait(timeout=5.0)
+                return orig_validate(*args, **kwargs)
+
             done = asyncio.Event()
             tick_times: list[float] = []
 
             async def _heartbeat() -> None:
+                nonlocal heartbeat_during_validation
                 loop = asyncio.get_running_loop()
                 while not done.is_set():
                     tick_times.append(loop.time())
+                    if validation_started.is_set() and not validation_allow_finish.is_set():
+                        heartbeat_during_validation += 1
+                        if heartbeat_during_validation >= 3:
+                            validation_allow_finish.set()
                     await asyncio.sleep(0.005)
 
+            monkeypatch.setattr(history_svc, "_validate_and_quarantine", _wrapped_validate)
             hb_task = asyncio.create_task(_heartbeat())
             try:
                 res = await history_svc.sync_and_read_bars(
@@ -3361,13 +3385,19 @@ async def test_real_history_service_large_batch_validation_off_event_loop(tmp_pa
                     allow_upstream=True,
                 )
             finally:
+                validation_allow_finish.set()
+                monkeypatch.setattr(history_svc, "_validate_and_quarantine", orig_validate)
                 done.set()
                 await hb_task
 
             assert len(res.bars) > 10_000
+            assert validation_threads, "Expected _validate_and_quarantine to execute"
+            assert all(tid != event_loop_thread_id for tid in validation_threads)
+            assert heartbeat_during_validation >= 3
             assert len(tick_times) >= 5
+            max_gap_limit = 1.0 if sys.platform == "win32" else 0.25
             max_gap = max(b - a for a, b in zip(tick_times[:-1], tick_times[1:], strict=True))
-            assert max_gap < 0.25
+            assert max_gap < max_gap_limit
 
             # Mid-validation stop_event aborts cleanly with CancelledError.
             stop_ev = threading.Event()

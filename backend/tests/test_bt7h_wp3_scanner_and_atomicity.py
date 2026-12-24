@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -128,6 +129,21 @@ def _wire_bars_for_payload(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return bars
 
 
+async def _wait_for_condition(
+    predicate: Any,
+    *,
+    timeout_sec: float,
+    interval_sec: float = 0.02,
+    desc: str,
+) -> None:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(interval_sec)
+    raise AssertionError(f"Timed out after {timeout_sec:.1f}s waiting for {desc}")
+
+
 async def test_wp3_f01_scanner_persists_without_ws_and_handles_rollover_and_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -228,11 +244,12 @@ async def test_wp3_f01_scanner_persists_without_ws_and_handles_rollover_and_fail
             await live_feed.start()
             await live_feed.on_auth_connected()
 
-            deadline_live = time.monotonic() + 15.0
-            while time.monotonic() < deadline_live:
-                if live_feed.feed_state == "LIVE":
-                    break
-                await asyncio.sleep(0.02)
+            wait_timeout = 25.0 if sys.platform == "win32" else 15.0
+            await _wait_for_condition(
+                lambda: live_feed.feed_state == "LIVE",
+                timeout_sec=wait_timeout,
+                desc=f"initial scanner LIVE state (last={live_feed.feed_state})",
+            )
             assert live_feed.feed_state == "LIVE"
 
             assert set(live_feed.active_contracts) == {
@@ -274,14 +291,18 @@ async def test_wp3_f01_scanner_persists_without_ws_and_handles_rollover_and_fail
             contract_state["fail_mgc"] = False
             await auth.login("alice", "super-secret-api-key", live=True)
             await live_feed.on_auth_connected()
-            deadline_rollover = time.monotonic() + 15.0
-            while time.monotonic() < deadline_rollover:
-                if (
+            await _wait_for_condition(
+                lambda: (
                     live_feed.feed_state == "LIVE"
                     and "CON.F.US.MGC.H27" in live_feed.active_contracts
-                ):
-                    break
-                await asyncio.sleep(0.02)
+                ),
+                timeout_sec=wait_timeout,
+                desc=(
+                    "rollover LIVE state with CON.F.US.MGC.H27 "
+                    f"(last_state={live_feed.feed_state}, "
+                    f"active={sorted(live_feed.active_contracts)})"
+                ),
+            )
             assert live_feed.feed_state == "LIVE"
 
             assert set(live_feed.active_contracts) == {
@@ -978,11 +999,12 @@ async def test_wp3_cold_start_15m_bootstrap_warms_405m_and_alerts_without_405m_p
             )
             await live_feed.start()
             await live_feed.on_auth_connected()
-            deadline_live = time.monotonic() + 15.0
-            while time.monotonic() < deadline_live:
-                if live_feed.feed_state == "LIVE":
-                    break
-                await asyncio.sleep(0.02)
+            wait_timeout = 25.0 if sys.platform == "win32" else 15.0
+            await _wait_for_condition(
+                lambda: live_feed.feed_state == "LIVE",
+                timeout_sec=wait_timeout,
+                desc=f"initial scanner LIVE state (last={live_feed.feed_state})",
+            )
             assert live_feed.feed_state == "LIVE"
 
             # While 15m bootstrap failed, scanner_ready MUST remain False.
@@ -1713,11 +1735,12 @@ async def test_wp3_on_auth_connected_mode_switch_races_stop_on_empty_and_jwt_rot
             )
             await auth.login("alice", "key-sim", live=False)
             await live_feed.on_auth_connected()
-            deadline_live = time.monotonic() + 15.0
-            while time.monotonic() < deadline_live:
-                if live_feed.feed_state == "LIVE":
-                    break
-                await asyncio.sleep(0.02)
+            wait_timeout = 25.0 if sys.platform == "win32" else 15.0
+            await _wait_for_condition(
+                lambda: live_feed.feed_state == "LIVE",
+                timeout_sec=wait_timeout,
+                desc=f"initial scanner LIVE state (last={live_feed.feed_state})",
+            )
             assert live_feed.feed_state == "LIVE"
             assert live_feed.feed_state == "LIVE"
             assert hub.live_mode is False
