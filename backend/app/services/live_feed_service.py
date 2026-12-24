@@ -12540,6 +12540,11 @@ class LiveFeedService:
             expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
         )
 
+        cancel_flag = [False]
+
+        def _unit_guard() -> bool:
+            return (not cancel_flag[0]) and base_guard()
+
         pq_stamp_out: list[ScopedStamp | None] = []
         receipt_out: list[dict[str, Any]] = []
         wm_bar_time = max(b.time for b in target_bars)
@@ -12549,7 +12554,7 @@ class LiveFeedService:
         ) -> Callable[[int | None], contextlib.AbstractContextManager[bool]]:
             @contextlib.contextmanager
             def _cm(self_min_s: int | None) -> Iterator[bool]:
-                if expected_pq_stamp is None or not base_guard():
+                if expected_pq_stamp is None or not _unit_guard():
                     yield False
                     return
                 with coord.hold_scoped_stamp_lock(
@@ -12574,7 +12579,7 @@ class LiveFeedService:
             def _composed_upsert_guard() -> bool:
                 if outer_repair_guard is not None and not outer_repair_guard():
                     return False
-                return base_guard()
+                return _unit_guard()
 
             with coord.active_fence_guard(_composed_upsert_guard):
                 res = await self._parquet.upsert_bars(
@@ -12597,13 +12602,14 @@ class LiveFeedService:
         self._sqlite.claim_active_repair(key_1d)
         fence_seq: int | None = None
         committed = False
+        cancelled_exc: asyncio.CancelledError | None = None
         try:
             fence_seq = await self._await_shielded(
                 self._sqlite.begin_paired_repair_spans(
                     key_1d,
                     sorted_buckets,
                     repair_reason="repair_in_progress",
-                    commit_fence_guard=base_guard,
+                    commit_fence_guard=_unit_guard,
                     forbid_hard_defects=True,
                 )
             )
@@ -12613,7 +12619,7 @@ class LiveFeedService:
             )
             if fence_seq <= 0:
                 return None
-            committed = await self._await_shielded(
+            commit_task = asyncio.ensure_future(
                 self._sqlite.commit_paired_repair(
                     key_1d,
                     unit_min_s,
@@ -12621,7 +12627,7 @@ class LiveFeedService:
                     fence_seq=fence_seq,
                     parquet_write=_write_1d_bars,
                     extra_complete_spans=sorted_buckets,
-                    commit_fence_guard=base_guard,
+                    commit_fence_guard=_unit_guard,
                     commit_guard_cm_factory=_composed_commit_guard_cm_factory,
                     expected_target_parquet_stamp_ref=pq_stamp_out,
                     receipt_cutoff_ts=unit_cutoff_ts,
@@ -12629,6 +12635,13 @@ class LiveFeedService:
                     watermark_bar_time=wm_bar_time,
                 )
             )
+            try:
+                committed = await asyncio.shield(commit_task)
+            except asyncio.CancelledError as exc:
+                cancel_flag[0] = True
+                cancelled_exc = exc
+                await asyncio.gather(commit_task, return_exceptions=True)
+                committed = False
         except PairedRepairAbortedError as exc:
             if not base_guard():
                 raise _StaleGenerationAbort from exc
@@ -12638,15 +12651,18 @@ class LiveFeedService:
 
         if not committed or len(receipt_out) != 1:
             if fence_seq is not None and fence_seq > 0 and base_guard():
-                try:
-                    await self._await_shielded(
-                        self._sqlite.abort_abandoned_paired_repair(
-                            key_1d, fence_seq, commit_fence_guard=base_guard
-                        )
+                abort_task = asyncio.ensure_future(
+                    self._sqlite.abort_abandoned_paired_repair(
+                        key_1d, fence_seq, commit_fence_guard=base_guard
                     )
-                except PairedRepairAbortedError:
-                    pass
+                )
+                await asyncio.gather(abort_task, return_exceptions=True)
+            if cancelled_exc is not None:
+                raise cancelled_exc
             return None
+
+        if cancelled_exc is not None:
+            raise cancelled_exc
 
         rc = receipt_out[0]
         return TargetRepairReceipt(
@@ -12991,6 +13007,7 @@ class LiveFeedService:
             target_bars: list[OHLCVBar] = []
             fetch_ok = True
             for b_s, b_e in comp_buckets:
+                budget_left = max(0, budget_left - 1)
                 bar = await _fetch_1d_bucket(b_s, b_e)
                 if bar is None:
                     fetch_ok = False
@@ -13089,23 +13106,29 @@ class LiveFeedService:
                 expected_contract_gen=expected_contract_gen,
             )
             healed_buckets += len(comp_buckets)
-            budget_left -= len(comp_buckets)
 
-        # Fence-only closed 1d buckets (batched up to budget_left with refreshed fence IDs)
+        # Fence-only closed 1d buckets: exclude hard-defect days BEFORE budget slicing (P2-002),
+        # consume budget on every REST fetch attempt (P1-003/P2-001), and batch only contiguous
+        # runs with no intervening open session or excluded direct journal intent (P1-004/P2-004).
         sorted_fence_buckets = sorted(fence_bucket_fids.keys(), key=lambda item: item[0])
-        if sorted_fence_buckets and budget_left <= 0:
+        eligible_f_buckets: list[tuple[int, int]] = []
+        for b_s, b_e in sorted_fence_buckets:
+            if hard_defect_spans and _any_span_overlaps_sorted(
+                hard_defect_spans, hard_defect_ends, b_s, b_e
+            ):
+                any_remaining_barriers = True
+                continue
+            eligible_f_buckets.append((b_s, b_e))
+
+        if eligible_f_buckets and budget_left <= 0:
             any_remaining_barriers = True
-        elif sorted_fence_buckets:
-            selected_f_buckets = sorted_fence_buckets[:budget_left]
-            if len(sorted_fence_buckets) > len(selected_f_buckets):
+        elif eligible_f_buckets:
+            selected_f_buckets = eligible_f_buckets[:budget_left]
+            if len(eligible_f_buckets) > len(selected_f_buckets):
                 any_remaining_barriers = True
             valid_f_pairs: list[tuple[tuple[int, int], OHLCVBar]] = []
             for b_s, b_e in selected_f_buckets:
-                if hard_defect_spans and _any_span_overlaps_sorted(
-                    hard_defect_spans, hard_defect_ends, b_s, b_e
-                ):
-                    any_remaining_barriers = True
-                    continue
+                budget_left = max(0, budget_left - 1)
                 bar = await _fetch_1d_bucket(b_s, b_e)
                 if bar is None:
                     c_state.derived_15m_barrier_cooldowns[("1d", b_s, b_e)] = (
@@ -13115,9 +13138,31 @@ class LiveFeedService:
                     continue
                 valid_f_pairs.append(((b_s, b_e), bar))
 
-            if valid_f_pairs:
-                v_buckets = [p[0] for p in valid_f_pairs]
-                v_bars = [p[1] for p in valid_f_pairs]
+            f_runs: list[list[tuple[tuple[int, int], OHLCVBar]]] = []
+            for pair in valid_f_pairs:
+                b_s, b_e = pair[0]
+                if not f_runs:
+                    f_runs.append([pair])
+                    continue
+                prev_e = f_runs[-1][-1][0][1]
+                has_open_gap = prev_e < b_s and bool(
+                    _subtract_closed_session_breaks(
+                        [(prev_e, b_s)], root_symbol=c_state.root_symbol
+                    )
+                )
+                has_excl_gap = (
+                    prev_e < b_s
+                    and bool(excl_c)
+                    and _any_span_overlaps_sorted(excl_c, excl_ends, prev_e, b_s)
+                )
+                if has_open_gap or has_excl_gap:
+                    f_runs.append([pair])
+                else:
+                    f_runs[-1].append(pair)
+
+            for run_pairs in f_runs:
+                v_buckets = [p[0] for p in run_pairs]
+                v_bars = [p[1] for p in run_pairs]
                 sorted_fids = tuple(await _refresh_overlapping_finite_fids(v_buckets))
                 rc = await self._run_certified_1d_rest_unit(
                     c_state=c_state,
@@ -13136,53 +13181,52 @@ class LiveFeedService:
                             now_mono + cooldown_sec
                         )
                     any_remaining_barriers = True
-                else:
-                    retire_ok = True
-                    if sorted_fids:
-                        try:
-                            enclosed_breaks_f = _enclosed_breaks_between_buckets(v_buckets)
-                            sub_spans_f = _coalesce_spans([*v_buckets, *enclosed_breaks_f])
-                            guard_cm = self._make_finite_fence_commit_guard_cm(
-                                key=key_1d,
-                                receipts=[rc],
-                                allowed_fence_ids=sorted_fids,
-                                root_symbol=c_state.root_symbol,
-                                ignore_closed_session_breaks=bool(enclosed_breaks_f),
-                            )
-                            await self._await_shielded(
-                                self._sqlite.remove_startup_pending_fence_intervals(
-                                    key_1d,
-                                    sub_spans_f,
-                                    clear_unknown_floor=False,
-                                    allowed_fence_ids=set(sorted_fids),
-                                    forbid_corrupted_overlap=True,
-                                    require_target_complete_spans=v_buckets,
-                                    require_target_coverage_snapshot=(
-                                        v_buckets[0][0],
-                                        v_buckets[-1][1],
-                                        rc.coverage_snapshot[0],
-                                        rc.coverage_snapshot[1],
-                                    ),
-                                    commit_guard_cm=guard_cm,
-                                )
-                            )
-                        except PairedRepairAbortedError:
-                            for b_s, b_e in v_buckets:
-                                c_state.derived_15m_barrier_cooldowns[("1d", b_s, b_e)] = (
-                                    now_mono + cooldown_sec
-                                )
-                            any_remaining_barriers = True
-                            retire_ok = False
-                    if retire_ok:
-                        await self._finalize_healed_1d_unit(
-                            c_state=c_state,
-                            key_1d=key_1d,
-                            unit_buckets=v_buckets,
-                            expected_gen=expected_gen,
-                            expected_contract_gen=expected_contract_gen,
+                    continue
+                retire_ok = True
+                if sorted_fids:
+                    try:
+                        enclosed_breaks_f = _enclosed_breaks_between_buckets(v_buckets)
+                        sub_spans_f = _coalesce_spans([*v_buckets, *enclosed_breaks_f])
+                        guard_cm = self._make_finite_fence_commit_guard_cm(
+                            key=key_1d,
+                            receipts=[rc],
+                            allowed_fence_ids=sorted_fids,
+                            root_symbol=c_state.root_symbol,
+                            ignore_closed_session_breaks=bool(enclosed_breaks_f),
                         )
-                        healed_buckets += len(v_buckets)
-                        budget_left -= len(v_buckets)
+                        await self._await_shielded(
+                            self._sqlite.remove_startup_pending_fence_intervals(
+                                key_1d,
+                                sub_spans_f,
+                                clear_unknown_floor=False,
+                                allowed_fence_ids=set(sorted_fids),
+                                forbid_corrupted_overlap=True,
+                                require_target_complete_spans=v_buckets,
+                                require_target_coverage_snapshot=(
+                                    v_buckets[0][0],
+                                    v_buckets[-1][1],
+                                    rc.coverage_snapshot[0],
+                                    rc.coverage_snapshot[1],
+                                ),
+                                commit_guard_cm=guard_cm,
+                            )
+                        )
+                    except PairedRepairAbortedError:
+                        for b_s, b_e in v_buckets:
+                            c_state.derived_15m_barrier_cooldowns[("1d", b_s, b_e)] = (
+                                now_mono + cooldown_sec
+                            )
+                        any_remaining_barriers = True
+                        retire_ok = False
+                if retire_ok:
+                    await self._finalize_healed_1d_unit(
+                        c_state=c_state,
+                        key_1d=key_1d,
+                        unit_buckets=v_buckets,
+                        expected_gen=expected_gen,
+                        expected_contract_gen=expected_contract_gen,
+                    )
+                    healed_buckets += len(v_buckets)
 
         # If this pass healed open 1d buckets, also pick up any newly isolated pure CME
         # closed-session break remainders (e.g., leading 17:00-18:00 ET break after day 3).
@@ -13941,13 +13985,14 @@ class LiveFeedService:
                 c_state=c_state,
                 expected_contract_gen=expected_contract_gen,
             )
-            if await self._run_bounded_abandoned_repairs_for_contract(
-                c_state,
-                eff_now=eff_now,
-                expected_gen=expected_global_gen,
-                expected_contract_gen=expected_contract_gen,
-            ):
-                contract_had_gap = True
+            if not self._is_rate_limit_cooldown_active():
+                if await self._run_bounded_abandoned_repairs_for_contract(
+                    c_state,
+                    eff_now=eff_now,
+                    expected_gen=expected_global_gen,
+                    expected_contract_gen=expected_contract_gen,
+                ):
+                    contract_had_gap = True
             self._ensure_generation(
                 expected_global_gen,
                 c_state=c_state,
@@ -14476,13 +14521,14 @@ class LiveFeedService:
                     else:
                         raise
                 self._ensure_generation(recovery_gen)
-                if await self._run_bounded_abandoned_repairs_for_contract(
-                    c_state,
-                    eff_now=eff_now,
-                    expected_gen=recovery_gen,
-                    expected_contract_gen=c_state.generation,
-                ):
-                    contract_had_gap = True
+                if not rate_limited and not self._is_rate_limit_cooldown_active():
+                    if await self._run_bounded_abandoned_repairs_for_contract(
+                        c_state,
+                        eff_now=eff_now,
+                        expected_gen=recovery_gen,
+                        expected_contract_gen=c_state.generation,
+                    ):
+                        contract_had_gap = True
                 self._ensure_generation(recovery_gen)
                 if self._recovery_overflowed or c_state.unhealed_gap_starts:
                     contract_had_gap = True

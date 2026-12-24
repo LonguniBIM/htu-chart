@@ -54,7 +54,9 @@ _SQLITE_INT64_MAX = 2**63 - 1
 _VALIDATE_STOP_CHECK_INTERVAL = 512
 
 
-_UTC_MIDNIGHT_ELIGIBLE_ROOTS: frozenset[str] = frozenset({"MES", "MNQ", "MYM"})
+_UTC_MIDNIGHT_ELIGIBLE_ROOTS: frozenset[str] = frozenset(
+    {"MES", "MNQ", "MYM", "6E", "6B", "6A"}
+)
 
 
 def _is_utc_midnight_1d_normalization_eligible(

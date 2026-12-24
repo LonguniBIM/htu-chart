@@ -6512,8 +6512,15 @@ class SqliteStore:
                                 v_s < r_e and v_e > r_s for v_s, v_e in valid_spans
                             ):
                                 continue
+                            sub_hits = [
+                                (max(r_s, v_s), min(r_e, v_e))
+                                for v_s, v_e in valid_spans
+                                if v_s < r_e and v_e > r_s
+                            ]
                             if forbid_corrupted_overlap and any(
-                                c_s < r_e and c_e > r_s for c_s, c_e in corrupted_spans
+                                c_s < h_e and c_e > h_s
+                                for c_s, c_e in corrupted_spans
+                                for h_s, h_e in sub_hits
                             ):
                                 raise PairedRepairAbortedError(
                                     "Cannot clear startup_pending_fences while overlapping "
