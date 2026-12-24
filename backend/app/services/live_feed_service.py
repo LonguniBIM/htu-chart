@@ -666,6 +666,7 @@ class ContractFeedRuntime:
     derived_15m_barrier_cooldowns: dict[tuple[str, int, int], float] = field(
         default_factory=dict
     )
+    barrier_1d_window_cursor: int = 0
 
 
 class LiveFeedService:
@@ -12629,6 +12630,15 @@ class LiveFeedService:
         fence_seq: int | None = None
         committed = False
         cancelled_exc: asyncio.CancelledError | None = None
+        async def _drain_shielded(task: asyncio.Future[Any]) -> None:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    break
+
         try:
             begin_task = asyncio.ensure_future(
                 self._sqlite.begin_paired_repair_spans(
@@ -12644,10 +12654,12 @@ class LiveFeedService:
             except asyncio.CancelledError as exc:
                 cancel_flag[0] = True
                 cancelled_exc = exc
-                res_list = await asyncio.gather(begin_task, return_exceptions=True)
-                if res_list and isinstance(res_list[0], int):
-                    fence_seq = res_list[0]
-                    self._sqlite.register_active_repair_fence(fence_seq)
+                await _drain_shielded(begin_task)
+                if not begin_task.cancelled() and begin_task.exception() is None:
+                    res_val = begin_task.result()
+                    if isinstance(res_val, int):
+                        fence_seq = res_val
+                        self._sqlite.register_active_repair_fence(fence_seq)
             if cancelled_exc is not None:
                 committed = False
             else:
@@ -12678,7 +12690,7 @@ class LiveFeedService:
                 except asyncio.CancelledError as exc:
                     cancel_flag[0] = True
                     cancelled_exc = exc
-                    await asyncio.gather(commit_task, return_exceptions=True)
+                    await _drain_shielded(commit_task)
                     committed = False
         except PairedRepairAbortedError as exc:
             if not base_guard():
@@ -12694,7 +12706,7 @@ class LiveFeedService:
                         key_1d, fence_seq, commit_fence_guard=base_guard
                     )
                 )
-                await asyncio.gather(abort_task, return_exceptions=True)
+                await _drain_shielded(abort_task)
             if cancelled_exc is not None:
                 raise cancelled_exc
             return None
@@ -12907,6 +12919,7 @@ class LiveFeedService:
         # Fence-only worklist (excluding ALL direct journal intent spans per R7-G2)
         fence_bucket_fids: dict[tuple[int, int], set[int]] = {}
         closed_break_only_fences: list[tuple[int, int, int]] = []
+        next_1d_window_cursor: int | None = None
         for f in sorted(finite_fences, key=lambda row: (int(row.start_ts), int(row.id))):
             fid = int(getattr(f, "id", 0))
             if fid <= 0:
@@ -12919,7 +12932,8 @@ class LiveFeedService:
                 any_remaining_barriers = True
             remaining_parts = _subtract_spans_fast([(int(f.start_ts), clipped_e)], excl_c)
             for p_s, p_e in remaining_parts:
-                # P1-003/P2-003: Bound extreme int64 fence discovery before session_calendar.
+                # P1-003/P2-003 + P1-001/P2-002: Bound extreme int64 discovery and advance
+                # a sliding 64-day cursor so corrupted prefixes cannot starve newer days.
                 if p_s < DEFAULT_MIN_BAR_TIMESTAMP:
                     any_remaining_barriers = True
                     p_s = DEFAULT_MIN_BAR_TIMESTAMP
@@ -12927,7 +12941,12 @@ class LiveFeedService:
                     continue
                 if (p_e - p_s) > 64 * 86400:
                     any_remaining_barriers = True
-                    p_e = p_s + 64 * 86400
+                    cur_ts = c_state.barrier_1d_window_cursor
+                    win_s = cur_ts if p_s <= cur_ts < p_e else p_s
+                    win_e = min(p_e, win_s + 64 * 86400)
+                    if next_1d_window_cursor is None:
+                        next_1d_window_cursor = win_e if win_e < p_e else 0
+                    p_s, p_e = win_s, win_e
                 open_b, closed_b = _split_span_to_cme_buckets(
                     p_s, p_e, "1d", root_symbol=c_state.root_symbol
                 )
@@ -12947,6 +12966,8 @@ class LiveFeedService:
                         any_remaining_barriers = True
                         continue
                     fence_bucket_fids.setdefault((b_s, b_e), set()).add(fid)
+        if next_1d_window_cursor is not None:
+            c_state.barrier_1d_window_cursor = next_1d_window_cursor
 
         hard_defect_spans: list[tuple[int, int]] = []
         if eligible_direct_units or fence_bucket_fids:
@@ -13302,6 +13323,8 @@ class LiveFeedService:
                 if pf_id <= 0 or pf.reason in ("unknown_floor", "unreadable_journal"):
                     continue
                 pf_s = int(pf.start_ts)
+                if pf_s < DEFAULT_MIN_BAR_TIMESTAMP:
+                    continue
                 pf_e = min(int(pf.end_ts), closed_1d_end)
                 if pf_e <= pf_s or (pf_s, pf_e) in seen_cb:
                     continue
