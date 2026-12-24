@@ -2286,7 +2286,201 @@ async def test_1d_round4_extreme_coexist_sliding_window_and_double_cancel(
                 expected_gen=svc_e._generation,
                 expected_contract_gen=cs_e.generation,
             )
-            assert cs_e.barrier_1d_window_cursors[fid1] > f1_s
-            assert cs_e.barrier_1d_window_cursors[fid2] > f2_s
+            assert cs_e.barrier_1d_window_cursors[
+                (fid1, f1_s, f1_e)
+            ] > f1_s
+            assert cs_e.barrier_1d_window_cursors[
+                (fid2, f2_s, f2_e)
+            ] > f2_s
     finally:
         sqlite_e.close()
+
+    # (f) Two >64-day pieces split from the same fid by an excluded intent keep distinct cursors.
+    dir_f = tmp_path / "split_same_fid"
+    dir_f.mkdir()
+    coord_f = _StoragePublicationCoordinator()
+    sqlite_f = SqliteStore(dir_f / "meta.db", coordinator=coord_f)
+    sqlite_f.initialize()
+    parquet_f = ParquetStore(dir_f / "data", sqlite_store=sqlite_f, coordinator=coord_f)
+    try:
+        sp_s, sp_e = _et_ts(2026, 2, 1, 18, 0), _et_ts(2026, 8, 20, 17, 0)
+        mid_j_s, mid_j_e = _et_ts(2026, 5, 1, 18, 0), _et_ts(2026, 5, 25, 17, 0)
+        now_f = _et_ts(2026, 8, 21, 21, 5)
+        await sqlite_f.record_coverage(key_1d, sp_s, sp_e, status="CORRUPTED")
+        await sqlite_f.add_startup_pending_fences(key_1d, [(sp_s, sp_e, "omitted_tail")])
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_f, sqlite_f, _, _ = await _make_service(
+                dir_f,
+                client,
+                contracts=[CID_MYM],
+                now_utc=now_f,
+                rest=_Configurable1dRestStub(bars_1d_by_day_open={}),
+                coord=coord_f,
+                sqlite=sqlite_f,
+                parquet=parquet_f,
+            )
+            cs_f = svc_f._contracts[CID_MYM]
+            with svc_f._journal_io_lock:
+                svc_f._journal_entries["mid-block"] = {
+                    "provider": "topstepx",
+                    "live_mode": False,
+                    "contract_id": CID_MYM,
+                    "timeframe": "1d",
+                    "kind": "close_intent",
+                    "interval_start": mid_j_s,
+                    "interval_end": mid_j_e,
+                    "entry_seq": 1,
+                }
+            await svc_f._heal_fenced_1d_via_rest_for_contract(
+                cs_f,
+                eff_now=now_f,
+                expected_gen=svc_f._generation,
+                expected_contract_gen=cs_f.generation,
+            )
+            assert len(cs_f.barrier_1d_window_cursors) == 2
+            vals_f = sorted(cs_f.barrier_1d_window_cursors.values())
+            assert vals_f[0] > sp_s and vals_f[1] > mid_j_e
+    finally:
+        sqlite_f.close()
+
+    # (g) Round-robin selection prevents 2 older failing days from starving a viable 3rd day.
+    dir_g = tmp_path / "rr_starvation"
+    dir_g.mkdir()
+    coord_g = _StoragePublicationCoordinator()
+    sqlite_g = SqliteStore(dir_g / "meta.db", coordinator=coord_g)
+    sqlite_g.initialize()
+    parquet_g = ParquetStore(dir_g / "data", sqlite_store=sqlite_g, coordinator=coord_g)
+    try:
+        r0_s, r0_e = _et_ts(2026, 11, 8, 18, 0), _et_ts(2026, 11, 9, 17, 0)
+        r1_s, r1_e = _et_ts(2026, 11, 9, 18, 0), _et_ts(2026, 11, 10, 17, 0)
+        r2_s, r2_e = _et_ts(2026, 11, 10, 18, 0), _et_ts(2026, 11, 11, 17, 0)
+        now_g = _et_ts(2026, 11, 11, 21, 5)
+        await sqlite_g.add_startup_pending_fences(
+            key_1d,
+            [
+                (r0_s, r0_e, "omitted_tail"),
+                (r1_s, r1_e, "omitted_tail"),
+                (r2_s, r2_e, "omitted_tail"),
+            ],
+        )
+        rest_g = _Configurable1dRestStub(
+            bars_1d_by_day_open={r2_s: [_wire_bar(_midnight_utc_for_globex_day(r2_s, r2_e))]}
+        )
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_g, sqlite_g, _, _ = await _make_service(
+                dir_g,
+                client,
+                contracts=[CID_MYM],
+                now_utc=now_g,
+                rest=rest_g,
+                coord=coord_g,
+                sqlite=sqlite_g,
+                parquet=parquet_g,
+            )
+            cs_g = svc_g._contracts[CID_MYM]
+            # Pass 1 tries r0, r1 (both fail) and advances rr_cursor past r1.
+            await svc_g._heal_fenced_1d_via_rest_for_contract(
+                cs_g,
+                eff_now=now_g,
+                expected_gen=svc_g._generation,
+                expected_contract_gen=cs_g.generation,
+            )
+            assert cs_g.barrier_1d_rr_cursor == r1_e
+            # Simulate cooldown expiry; pass 2 starts at r2 and heals it instead of starving.
+            cs_g.derived_15m_barrier_cooldowns.clear()
+            res_g2 = await svc_g._heal_fenced_1d_via_rest_for_contract(
+                cs_g,
+                eff_now=now_g,
+                expected_gen=svc_g._generation,
+                expected_contract_gen=cs_g.generation,
+            )
+            assert res_g2.healed_buckets == 1
+            cov_g = await sqlite_g.get_coverage_intervals(key_1d)
+            assert any(
+                iv.status == "COMPLETE" and iv.start_ts <= r2_s and iv.end_ts >= r2_e
+                for iv in cov_g
+            )
+    finally:
+        sqlite_g.close()
+
+    # (h) _finalize_healed_1d_unit rejects stale generation before mutating c_state.
+    dir_h = tmp_path / "stale_finalize"
+    dir_h.mkdir()
+    coord_h = _StoragePublicationCoordinator()
+    sqlite_h = SqliteStore(dir_h / "meta.db", coordinator=coord_h)
+    sqlite_h.initialize()
+    parquet_h = ParquetStore(dir_h / "data", sqlite_store=sqlite_h, coordinator=coord_h)
+    try:
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_h, sqlite_h, _, _ = await _make_service(
+                dir_h,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=_Configurable1dRestStub(),
+                coord=coord_h,
+                sqlite=sqlite_h,
+                parquet=parquet_h,
+            )
+            cs_h = svc_h._contracts[CID_MYM]
+            before_seq = cs_h.coverage_heal_seq
+            from app.services.live_feed_service import _StaleGenerationAbort
+
+            with pytest.raises(_StaleGenerationAbort):
+                await svc_h._finalize_healed_1d_unit(
+                    c_state=cs_h,
+                    key_1d=key_1d,
+                    unit_buckets=[(d0_s, d0_e)],
+                    expected_gen=svc_h._generation - 1,
+                    expected_contract_gen=cs_h.generation,
+                )
+            assert cs_h.coverage_heal_seq == before_seq
+    finally:
+        sqlite_h.close()
+
+    # (i) _run_bounded_abandoned_repairs_for_contract skips 1d rows overlapping direct journal.
+    dir_i = tmp_path / "abandoned_skip_direct"
+    dir_i.mkdir()
+    coord_i = _StoragePublicationCoordinator()
+    sqlite_i = SqliteStore(dir_i / "meta.db", coordinator=coord_i)
+    sqlite_i.initialize()
+    parquet_i = ParquetStore(dir_i / "data", sqlite_store=sqlite_i, coordinator=coord_i)
+    try:
+        await sqlite_i.record_coverage(
+            key_1d, d0_s, d0_e, status="CORRUPTED", repair_reason="quarantine"
+        )
+        rest_i = _Configurable1dRestStub(
+            bars_1d_by_day_open={d0_s: [_wire_bar(_midnight_utc_for_globex_day(d0_s, d0_e))]}
+        )
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_i, sqlite_i, _, _ = await _make_service(
+                dir_i,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest_i,
+                coord=coord_i,
+                sqlite=sqlite_i,
+                parquet=parquet_i,
+            )
+            cs_i = svc_i._contracts[CID_MYM]
+            with svc_i._journal_io_lock:
+                svc_i._journal_entries["defer-1d"] = {
+                    "provider": "topstepx",
+                    "live_mode": False,
+                    "contract_id": CID_MYM,
+                    "timeframe": "1d",
+                    "kind": "close_intent",
+                    "interval_start": d0_s,
+                    "interval_end": d0_e,
+                    "entry_seq": 1,
+                }
+            await svc_i._run_bounded_abandoned_repairs_for_contract(
+                cs_i,
+                eff_now=t_now,
+                expected_gen=svc_i._generation,
+                expected_contract_gen=cs_i.generation,
+            )
+            assert not rest_i.calls_1d
+    finally:
+        sqlite_i.close()

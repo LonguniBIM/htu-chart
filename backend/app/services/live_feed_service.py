@@ -666,7 +666,8 @@ class ContractFeedRuntime:
     derived_15m_barrier_cooldowns: dict[tuple[str, int, int], float] = field(
         default_factory=dict
     )
-    barrier_1d_window_cursors: dict[int, int] = field(default_factory=dict)
+    barrier_1d_window_cursors: dict[tuple[int, int, int], int] = field(default_factory=dict)
+    barrier_1d_rr_cursor: int = 0
 
 
 class LiveFeedService:
@@ -12743,6 +12744,9 @@ class LiveFeedService:
         expected_contract_gen: int | None,
     ) -> None:
         """Advance in-memory watermark and clear healed gap/affected state for 1d."""
+        self._ensure_generation(
+            expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+        )
         c_state.coverage_heal_seq += 1
         for b_s, b_e in unit_buckets:
             c_state.derived_15m_barrier_cooldowns.pop(("1d", b_s, b_e), None)
@@ -12926,12 +12930,7 @@ class LiveFeedService:
         # Fence-only worklist (excluding ALL direct journal intent spans per R7-G2)
         fence_bucket_fids: dict[tuple[int, int], set[int]] = {}
         closed_break_only_fences: list[tuple[int, int, int]] = []
-        active_finite_fids = {
-            int(getattr(f, "id", 0)) for f in finite_fences if int(getattr(f, "id", 0)) > 0
-        }
-        for stale_fid in list(c_state.barrier_1d_window_cursors):
-            if stale_fid not in active_finite_fids:
-                c_state.barrier_1d_window_cursors.pop(stale_fid, None)
+        active_piece_keys: set[tuple[int, int, int]] = set()
         for f in sorted(finite_fences, key=lambda row: (int(row.start_ts), int(row.id))):
             fid = int(getattr(f, "id", 0))
             if fid <= 0:
@@ -12944,8 +12943,8 @@ class LiveFeedService:
                 any_remaining_barriers = True
             remaining_parts = _subtract_spans_fast([(int(f.start_ts), clipped_e)], excl_c)
             for p_s, p_e in remaining_parts:
-                # P1-003/P2-003 + P1-002/P2-001: Bound extreme int64 discovery and advance
-                # a per-fence 64-day sliding cursor so multiple disjoint long fences progress.
+                # P1-003/P2-003 + P1-001/P2-001: Bound extreme int64 discovery and advance
+                # a per-(fid, p_s, p_e) 64-day sliding cursor so split long pieces progress.
                 if p_s < DEFAULT_MIN_BAR_TIMESTAMP:
                     any_remaining_barriers = True
                     p_s = DEFAULT_MIN_BAR_TIMESTAMP
@@ -12953,10 +12952,14 @@ class LiveFeedService:
                     continue
                 if (p_e - p_s) > 64 * 86400:
                     any_remaining_barriers = True
-                    cur_ts = c_state.barrier_1d_window_cursors.get(fid, p_s)
+                    piece_key = (fid, p_s, p_e)
+                    active_piece_keys.add(piece_key)
+                    cur_ts = c_state.barrier_1d_window_cursors.get(piece_key, p_s)
                     win_s = cur_ts if p_s <= cur_ts < p_e else p_s
                     win_e = min(p_e, win_s + 64 * 86400)
-                    c_state.barrier_1d_window_cursors[fid] = win_e if win_e < p_e else p_s
+                    c_state.barrier_1d_window_cursors[piece_key] = (
+                        win_e if win_e < p_e else p_s
+                    )
                     p_s, p_e = win_s, win_e
                 open_b, closed_b = _split_span_to_cme_buckets(
                     p_s, p_e, "1d", root_symbol=c_state.root_symbol
@@ -12977,6 +12980,9 @@ class LiveFeedService:
                         any_remaining_barriers = True
                         continue
                     fence_bucket_fids.setdefault((b_s, b_e), set()).add(fid)
+        for stale_key in list(c_state.barrier_1d_window_cursors):
+            if stale_key not in active_piece_keys:
+                c_state.barrier_1d_window_cursors.pop(stale_key, None)
 
         hard_defect_spans: list[tuple[int, int]] = []
         if eligible_direct_units or fence_bucket_fids:
@@ -13215,9 +13221,27 @@ class LiveFeedService:
         if eligible_f_buckets and budget_left <= 0:
             any_remaining_barriers = True
         elif eligible_f_buckets:
-            selected_f_buckets = eligible_f_buckets[:budget_left]
+            # P1-002: Round-robin selection across eligible_f_buckets prevents older failing
+            # days from starving viable newer days across cooldown cycles.
+            start_idx = next(
+                (
+                    idx
+                    for idx, (b_s, _b_e) in enumerate(eligible_f_buckets)
+                    if b_s >= c_state.barrier_1d_rr_cursor
+                ),
+                0,
+            )
+            rotated_f_buckets = (
+                eligible_f_buckets[start_idx:] + eligible_f_buckets[:start_idx]
+            )
+            selected_f_buckets = rotated_f_buckets[:budget_left]
             if len(eligible_f_buckets) > len(selected_f_buckets):
                 any_remaining_barriers = True
+            c_state.barrier_1d_rr_cursor = (
+                0
+                if start_idx + len(selected_f_buckets) >= len(eligible_f_buckets)
+                else selected_f_buckets[-1][1]
+            )
             valid_f_pairs: list[tuple[tuple[int, int], OHLCVBar]] = []
             for b_s, b_e in selected_f_buckets:
                 budget_left = max(0, budget_left - 1)
@@ -13227,6 +13251,7 @@ class LiveFeedService:
                     any_remaining_barriers = True
                     continue
                 valid_f_pairs.append(((b_s, b_e), bar))
+            valid_f_pairs.sort(key=lambda item: item[0][0])
 
             f_runs: list[list[tuple[tuple[int, int], OHLCVBar]]] = []
             for pair in valid_f_pairs:
@@ -13478,6 +13503,15 @@ class LiveFeedService:
                 span_e = min(iv.end_ts, closed_end_tf)
                 if span_e <= span_s:
                     continue
+                if tf == "1d":
+                    # P1-003: Exclude R7-G2 direct 1d journal intents from abandoned repairs.
+                    if any(
+                        str(e.get("kind") or "close_intent") != "unknown_floor"
+                        and int(e["interval_start"]) < span_e
+                        and int(e["interval_end"]) > span_s
+                        for e in self._journal_entries_for_stream(key)
+                    ):
+                        continue
                 cooldown_until = c_state.abandoned_repair_cooldowns.get((tf, span_s, span_e))
                 if cooldown_until is not None and now_mono < cooldown_until:
                     continue
