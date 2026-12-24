@@ -1,0 +1,1034 @@
+"""Regression tests for TP-20261224-01: 1d omitted_tail dirty-startup REST barrier recovery."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, cast
+from zoneinfo import ZoneInfo
+
+import httpx
+import pytest
+
+from app.config import Settings
+from app.engine.bar_aggregator import BarAggregator
+from app.engine.instruments import StorageDatasetKey
+from app.engine.ohlcv import OHLCVBar
+from app.engine.session_calendar import (
+    bucket_bounds,
+    latest_closed_bucket_end_utc,
+    pad_open_1d_rest_end_ts,
+)
+from app.services.live_feed_service import (
+    _INTRADAY_15M_DERIVED_HTFS,
+    LiveFeedService,
+)
+from app.storage.parquet_store import ParquetStore
+from app.storage.publication import _StoragePublicationCoordinator
+from app.storage.sqlite_store import SqliteStore
+from app.topstep.auth import TopstepAuthService
+from app.topstep.rest_client import UpstreamHTTPError
+
+_NY_TZ = ZoneInfo("America/New_York")
+CID_MYM = "CON.F.US.MYM.Z26"
+_ROOT_MYM = "MYM"
+_RECOVERY_TFS_WITH_1D = ("1m", "5m", "15m", "45m", "1h", "135m", "4h", "405m", "1d")
+
+
+def _et_ts(year: int, month: int, day: int, hour: int, minute: int, second: int = 0) -> int:
+    return int(datetime(year, month, day, hour, minute, second, tzinfo=_NY_TZ).timestamp())
+
+
+def _wire_bar(
+    ts: int,
+    *,
+    o: float = 0.6500,
+    h: float = 0.6560,
+    low: float = 0.6480,
+    c: float = 0.6542,
+    v: float = 1234.0,
+) -> dict[str, Any]:
+    return {
+        "t": datetime.fromtimestamp(ts, tz=UTC).isoformat().replace("+00:00", "Z"),
+        "o": o,
+        "h": h,
+        "l": low,
+        "c": c,
+        "v": v,
+    }
+
+
+def _midnight_utc_for_globex_day(day_open_utc: int, day_end_utc: int) -> int:
+    """Return the UTC midnight timestamp (00:00Z) strictly inside [day_open_utc, day_end_utc)."""
+    mid = day_open_utc + (86400 - (day_open_utc % 86400)) % 86400
+    assert day_open_utc < mid < day_end_utc
+    return mid
+
+
+class _ConnectedStubHub:
+    def __init__(self, contracts: list[str]) -> None:
+        self._connected = True
+        self.live_mode = False
+        self.contracts = list(contracts)
+        self.hub_paused = False
+        self.pause_reason: str | None = None
+        self.transport_unverified = False
+        self.last_disconnect_code: str | None = None
+        self.cooldown_remaining_sec = 0.0
+        self.last_event_monotonic: float | None = None
+        self.connected_token_digest: str | None = None
+        self.has_pending_subscriptions = False
+        self.pending: set[str] = set()
+        self._on_event: Any = None
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    def start(self) -> None:
+        self._connected = True
+
+    async def stop(self) -> None:
+        self._connected = False
+
+    async def update_contracts(self, contracts: list[str], *, live_mode: bool) -> None:
+        self.contracts = list(contracts)
+        self.live_mode = live_mode
+
+    def has_pending_subscription(self, cid: str) -> bool:
+        return cid in self.pending
+
+    async def trigger_reconnect(self) -> None:
+        return None
+
+
+def _make_auth_transport() -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda _req: httpx.Response(200, json={"success": True, "token": "jwt-1d-rest-test"})
+    )
+
+
+class _Configurable1dRestStub:
+    """REST stub recording all calls and serving deterministic 1m and 1d responses."""
+
+    def __init__(
+        self,
+        *,
+        omit_1m_minutes: set[int] | None = None,
+        bars_1d_by_day_open: dict[int, list[dict[str, Any]]] | None = None,
+        truncated_1d: bool = False,
+        provider_gap_1d: bool = False,
+        error_1d: BaseException | None = None,
+        on_1d_call: Any = None,
+    ) -> None:
+        self.calls: list[tuple[str, str, int, int]] = []
+        self.omit_1m_minutes = set(omit_1m_minutes or ())
+        self.bars_1d_by_day_open = dict(bars_1d_by_day_open or {})
+        self.truncated_1d = truncated_1d
+        self.provider_gap_1d = provider_gap_1d
+        self.error_1d = error_1d
+        self.on_1d_call = on_1d_call
+
+    @property
+    def calls_1d(self) -> list[tuple[str, str, int, int]]:
+        return [c for c in self.calls if c[1] == "1d"]
+
+    def redaction_scope(self) -> Any:
+        return contextlib.nullcontext()
+
+    async def retrieve_bars_paginated(self, **kw: Any) -> Any:
+        cid = str(kw.get("contract_id", ""))
+        tf = str(kw.get("timeframe", ""))
+        s_ts = int(kw.get("start_ts", 0))
+        e_ts = int(kw.get("end_ts", 0))
+        self.calls.append((cid, tf, s_ts, e_ts))
+        if tf == "1d":
+            if self.on_1d_call is not None:
+                res = self.on_1d_call(cid, s_ts, e_ts)
+                if asyncio.iscoroutine(res):
+                    await res
+            if self.error_1d is not None:
+                raise self.error_1d
+            matched: list[dict[str, Any]] = []
+            for day_open, raw_list in self.bars_1d_by_day_open.items():
+                if s_ts <= day_open < e_ts:
+                    matched.extend(raw_list)
+            return type(
+                "R",
+                (),
+                {
+                    "raw_bars": matched,
+                    "truncated": self.truncated_1d,
+                    "provider_gap": self.provider_gap_1d,
+                },
+            )()
+        if tf != "1m":
+            return type("R", (), {"raw_bars": [], "truncated": False, "provider_gap": False})()
+        bars = [
+            _wire_bar(ts, o=0.6500, h=0.6510, low=0.6495, c=0.6504, v=2.0)
+            for ts in range(s_ts - (s_ts % 60), e_ts, 60)
+            if ts not in self.omit_1m_minutes
+        ]
+        return type("R", (), {"raw_bars": bars, "truncated": False, "provider_gap": False})()
+
+
+def _make_15m_bars(start_ts: int, end_ts: int) -> list[OHLCVBar]:
+    bars: list[OHLCVBar] = []
+    ts = start_ts
+    while ts < end_ts:
+        bars.append(OHLCVBar(ts, 0.6500, 0.6510, 0.6495, 0.6504, 10.0, is_closed=True))
+        ts += 900
+    return bars
+
+
+async def _seed_intraday_baseline(
+    *,
+    sqlite: SqliteStore,
+    parquet: ParquetStore,
+    cid: str,
+    start_ts: int,
+    end_ts: int,
+    gap_start: int,
+    gap_end: int,
+    now_utc: int,
+    include_1d_complete: bool = False,
+) -> None:
+    """Seed 1m (with ancient PROVIDER_GAP), 15m COMPLETE, and clean intraday HTFs."""
+    key_1m = StorageDatasetKey("topstepx", False, cid, "1m")
+    key_15m = StorageDatasetKey("topstepx", False, cid, "15m")
+
+    bars_1m = [
+        OHLCVBar(ts, 0.6500, 0.6510, 0.6495, 0.6504, 2.0, is_closed=True)
+        for ts in range(start_ts, end_ts, 60)
+        if not (gap_start <= ts < gap_end)
+    ]
+    await parquet.upsert_bars(key_1m, bars_1m, root_symbol=_ROOT_MYM, now_utc=now_utc)
+    await sqlite.record_coverage(key_1m, start_ts, gap_start, status="COMPLETE")
+    await sqlite.record_coverage(
+        key_1m, gap_start, gap_end, status="PROVIDER_GAP", provider_gap=True, truncated=False
+    )
+    await sqlite.record_coverage(key_1m, gap_end, end_ts, status="COMPLETE")
+    await sqlite.upsert_watermark(key_1m, end_ts - 60)
+
+    bars_15m = _make_15m_bars(start_ts, end_ts)
+    await parquet.upsert_bars(key_15m, bars_15m, root_symbol=_ROOT_MYM, now_utc=now_utc)
+    await sqlite.record_coverage(key_15m, start_ts, end_ts, status="COMPLETE")
+    await sqlite.upsert_watermark(key_15m, end_ts - 900)
+
+    for clean_tf in ("5m", "45m", "1h", "135m", "4h", "405m"):
+        k_clean = StorageDatasetKey("topstepx", False, cid, clean_tf)
+        horizon = latest_closed_bucket_end_utc(now_utc, clean_tf, root_symbol=_ROOT_MYM)
+        if horizon > start_ts:
+            await sqlite.record_coverage(k_clean, start_ts, horizon, status="COMPLETE")
+
+    if include_1d_complete:
+        key_1d = StorageDatasetKey("topstepx", False, cid, "1d")
+        day_s, day_e = bucket_bounds(start_ts, "1d", root_symbol=_ROOT_MYM)
+        bar_1d = OHLCVBar(day_s, 0.6500, 0.6560, 0.6480, 0.6542, 1234.0, is_closed=True)
+        await parquet.upsert_bars(key_1d, [bar_1d], root_symbol=_ROOT_MYM, now_utc=now_utc)
+        await sqlite.record_coverage(key_1d, day_s, day_e, status="COMPLETE")
+        await sqlite.upsert_watermark(key_1d, day_s)
+
+
+async def _make_service(
+    tmp_path: Path,
+    client: httpx.AsyncClient,
+    *,
+    contracts: list[str],
+    now_utc: int,
+    recovery_tfs: tuple[str, ...] = _RECOVERY_TFS_WITH_1D,
+    scanner_enabled: bool = False,
+    rest: _Configurable1dRestStub | None = None,
+    on_bar_signal: Any = None,
+    coord: _StoragePublicationCoordinator | None = None,
+    sqlite: SqliteStore | None = None,
+    parquet: ParquetStore | None = None,
+) -> tuple[LiveFeedService, SqliteStore, ParquetStore, _StoragePublicationCoordinator]:
+    settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+    eff_coord = coord or _StoragePublicationCoordinator()
+    eff_sqlite = sqlite or SqliteStore(tmp_path / "meta.db", coordinator=eff_coord)
+    if sqlite is None:
+        eff_sqlite.initialize()
+    eff_parquet = parquet or ParquetStore(
+        settings.data_dir, sqlite_store=eff_sqlite, coordinator=eff_coord
+    )
+    auth = TopstepAuthService(settings, client)
+    await auth.login("alice", "key-1d-rest-suite")
+    hub = _ConnectedStubHub(contracts)
+    svc = LiveFeedService(
+        settings,
+        auth,
+        rest or _Configurable1dRestStub(),
+        eff_parquet,
+        eff_sqlite,
+        aggregator=BarAggregator(timeframes=recovery_tfs),
+        signalr_hub=cast(Any, hub),
+        coordinator=eff_coord,
+        recovery_timeframes=recovery_tfs,
+        scanner_symbols=(_ROOT_MYM,),
+        scanner_enabled=scanner_enabled,
+        on_bar_signal=on_bar_signal,
+        clock=lambda: now_utc,
+    )
+    await svc.set_active_contracts(contracts, live_mode=False)
+    return svc, eff_sqlite, eff_parquet, eff_coord
+
+
+async def _run_recovery_mode(svc: LiveFeedService, cid: str, mode: str, now_utc: int) -> None:
+    if mode == "scoped":
+        await svc.trigger_contract_recovery(cid, now_utc=now_utc)
+    else:
+        await svc._run_recovery(now_utc=now_utc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scanner_enabled", [True, False])
+@pytest.mark.parametrize("mode", ["scoped", "global"])
+async def test_1d_omitted_tail_with_1m_pgap_and_complete_15m_heals_via_rest(
+    tmp_path: Path,
+    scanner_enabled: bool,
+    mode: str,
+) -> None:
+    """Contract: A closed 1d omitted_tail fence with empty 1d coverage, ancient 1m PROVIDER_GAP,
+    and COMPLETE 15m heals via authoritative 1d REST (+4h UTC-midnight padding), persists the
+    normalized Globex-open 1d bar and COMPLETE coverage, retires the 1d fence via receipt,
+    advances the 1d watermark, emits zero live alerts, and releases the contract to LIVE.
+
+    Defect caught: _recover_higher_timeframes_from_1m skips 1d when 15m is COMPLETE and
+    _heal_fenced_15m_aligned_htfs_for_contract excludes 1d, leaving contracts with 1d
+    omitted_tail fences permanently deadlocked in DEGRADED.
+    """
+    day_s = _et_ts(2026, 11, 9, 18, 0, 0)  # 2026-11-09T23:00Z
+    day_e = _et_ts(2026, 11, 10, 17, 0, 0)  # 2026-11-10T22:00Z
+    t_now = _et_ts(2026, 11, 10, 21, 5, 0)  # 2026-11-11T02:05Z (allows full +4h padding)
+    gap_s = day_s + 10 * 60
+    gap_e = day_s + 13 * 60
+    mid_utc = _midnight_utc_for_globex_day(day_s, day_e)
+
+    coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "meta.db", coordinator=coord)
+    sqlite.initialize()
+    parquet = ParquetStore(tmp_path / "data", sqlite_store=sqlite, coordinator=coord)
+    key_1d = StorageDatasetKey("topstepx", False, CID_MYM, "1d")
+
+    try:
+        # Seed 1m/15m through 2026-11-10 21:00 ET (covering the closed 1d session and evening).
+        await _seed_intraday_baseline(
+            sqlite=sqlite,
+            parquet=parquet,
+            cid=CID_MYM,
+            start_ts=day_s,
+            end_ts=_et_ts(2026, 11, 10, 21, 0, 0),
+            gap_start=gap_s,
+            gap_end=gap_e,
+            now_utc=t_now,
+        )
+        await sqlite.add_startup_pending_fences(
+            key_1d, [(day_s, day_e, "omitted_tail")]
+        )
+
+        rest = _Configurable1dRestStub(
+            omit_1m_minutes={gap_s, gap_s + 60, gap_s + 120},
+            bars_1d_by_day_open={day_s: [_wire_bar(mid_utc, o=0.651, h=0.658, low=0.649, c=0.655)]},
+        )
+        live_signals: list[tuple[Any, str | None]] = []
+
+        async def _on_signal(evt: Any, tag: str | None) -> None:
+            live_signals.append((evt, tag))
+
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc, sqlite, parquet, _ = await _make_service(
+                tmp_path,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                scanner_enabled=scanner_enabled,
+                rest=rest,
+                on_bar_signal=_on_signal,
+                coord=coord,
+                sqlite=sqlite,
+                parquet=parquet,
+            )
+            await svc.run_startup_integrity_barrier(now_utc=t_now)
+            await _run_recovery_mode(svc, CID_MYM, mode, t_now)
+
+            fences_after = await sqlite.get_startup_pending_fences(key=key_1d)
+            cov_1d_after = await sqlite.get_coverage_intervals(key_1d)
+            bars_1d_after = await parquet.read_bars(
+                key_1d, start_ts=day_s, end_ts=day_e, include_provisional=False
+            )
+            wm_1d_after = await sqlite.get_watermark(key_1d)
+            c_state = svc._contracts[CID_MYM]
+
+            expected_fetch_end = pad_open_1d_rest_end_ts(
+                "1d", day_s, day_e, t_now, root_symbol=_ROOT_MYM
+            )
+            assert expected_fetch_end == day_e + 4 * 3600
+            assert not fences_after, f"1d omitted_tail fence remained: {fences_after}"
+            assert any(
+                iv.status == "COMPLETE" and iv.start_ts <= day_s and iv.end_ts >= day_e
+                for iv in cov_1d_after
+            ), f"1d COMPLETE coverage missing: {cov_1d_after}"
+            assert len(bars_1d_after) == 1
+            assert bars_1d_after[0].time == day_s
+            assert bars_1d_after[0].open == pytest.approx(0.651)
+            assert bars_1d_after[0].high == pytest.approx(0.658)
+            assert bars_1d_after[0].low == pytest.approx(0.649)
+            assert bars_1d_after[0].close == pytest.approx(0.655)
+            assert wm_1d_after is not None and wm_1d_after.last_closed_bar_time == day_s
+            assert c_state.watermarks.get("1d") == day_s
+            assert c_state.state == "LIVE", f"Contract stayed {c_state.state}"
+            assert rest.calls_1d == [(CID_MYM, "1d", day_s, expected_fetch_end)]
+            assert not any(tag in (None, "LIVE") for _, tag in live_signals)
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ["truncated", "provider_gap", "missing_bar", "validation_issue"],
+)
+async def test_1d_rest_barrier_fail_closed_on_truncated_or_missing_bar(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    """Contract: Degraded 1d REST responses (truncated, provider_gap, missing bar, validation
+    issue) fail closed: preserve 1d fences, write zero Parquet bars and zero COMPLETE/PROVIDER_GAP
+    coverage, place the bucket on cooldown, and keep the contract DEGRADED.
+
+    Defect caught: Fabricating PROVIDER_GAP or retiring fences on unproven 1d REST responses.
+    """
+    day_s = _et_ts(2026, 11, 9, 18, 0, 0)
+    day_e = _et_ts(2026, 11, 10, 17, 0, 0)
+    t_now = _et_ts(2026, 11, 10, 21, 5, 0)
+    gap_s = day_s + 10 * 60
+    gap_e = day_s + 13 * 60
+    mid_utc = _midnight_utc_for_globex_day(day_s, day_e)
+
+    coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "meta.db", coordinator=coord)
+    sqlite.initialize()
+    parquet = ParquetStore(tmp_path / "data", sqlite_store=sqlite, coordinator=coord)
+    key_1d = StorageDatasetKey("topstepx", False, CID_MYM, "1d")
+
+    bars_1d: dict[int, list[dict[str, Any]]] = {}
+    if case in ("truncated", "provider_gap"):
+        bars_1d[day_s] = [_wire_bar(mid_utc)]
+    elif case == "validation_issue":
+        # Invalid OHLC: high < low triggers strict validation issue.
+        bars_1d[day_s] = [_wire_bar(mid_utc, o=0.650, h=0.640, low=0.660, c=0.650)]
+
+    rest = _Configurable1dRestStub(
+        omit_1m_minutes={gap_s, gap_s + 60, gap_s + 120},
+        bars_1d_by_day_open=bars_1d,
+        truncated_1d=(case == "truncated"),
+        provider_gap_1d=(case == "provider_gap"),
+    )
+
+    try:
+        await _seed_intraday_baseline(
+            sqlite=sqlite,
+            parquet=parquet,
+            cid=CID_MYM,
+            start_ts=day_s,
+            end_ts=_et_ts(2026, 11, 10, 21, 0, 0),
+            gap_start=gap_s,
+            gap_end=gap_e,
+            now_utc=t_now,
+        )
+        await sqlite.add_startup_pending_fences(key_1d, [(day_s, day_e, "omitted_tail")])
+
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc, sqlite, parquet, _ = await _make_service(
+                tmp_path,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest,
+                coord=coord,
+                sqlite=sqlite,
+                parquet=parquet,
+            )
+            await svc.run_startup_integrity_barrier(now_utc=t_now)
+            await _run_recovery_mode(svc, CID_MYM, "scoped", t_now)
+
+            fences_after = await sqlite.get_startup_pending_fences(key=key_1d)
+            cov_1d_after = await sqlite.get_coverage_intervals(key_1d)
+            bars_1d_after = await parquet.read_bars(
+                key_1d, start_ts=day_s, end_ts=day_e, include_provisional=False
+            )
+            c_state = svc._contracts[CID_MYM]
+
+            assert len(rest.calls_1d) == 1
+            assert fences_after
+            assert not any(iv.status in ("COMPLETE", "PROVIDER_GAP") for iv in cov_1d_after)
+            assert not bars_1d_after
+            assert ("1d", day_s, day_e) in c_state.derived_15m_barrier_cooldowns
+            assert c_state.state == "DEGRADED"
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_1d_rest_barrier_propagates_http_429_to_circuit_breaker(tmp_path: Path) -> None:
+    """Contract: HTTP 429 from 1d REST propagates cleanly out of
+    _heal_fenced_1d_via_rest_for_contract and trips _rate_limit_cooldown_until_mono inside
+    recovery without spinning.
+
+    Defect caught: Swallowing UpstreamHTTPError(429) bypasses rate-limit circuit breaking.
+    """
+    day_s = _et_ts(2026, 11, 9, 18, 0, 0)
+    day_e = _et_ts(2026, 11, 10, 17, 0, 0)
+    t_now = _et_ts(2026, 11, 10, 21, 5, 0)
+    gap_s = day_s + 10 * 60
+    gap_e = day_s + 13 * 60
+
+    coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "meta.db", coordinator=coord)
+    sqlite.initialize()
+    parquet = ParquetStore(tmp_path / "data", sqlite_store=sqlite, coordinator=coord)
+    key_1d = StorageDatasetKey("topstepx", False, CID_MYM, "1d")
+
+    rest = _Configurable1dRestStub(
+        omit_1m_minutes={gap_s, gap_s + 60, gap_s + 120},
+        error_1d=UpstreamHTTPError("rate limited", 429),
+    )
+
+    try:
+        await _seed_intraday_baseline(
+            sqlite=sqlite,
+            parquet=parquet,
+            cid=CID_MYM,
+            start_ts=day_s,
+            end_ts=_et_ts(2026, 11, 10, 21, 0, 0),
+            gap_start=gap_s,
+            gap_end=gap_e,
+            now_utc=t_now,
+        )
+        await sqlite.add_startup_pending_fences(key_1d, [(day_s, day_e, "omitted_tail")])
+
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc, sqlite, parquet, _ = await _make_service(
+                tmp_path,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest,
+                coord=coord,
+                sqlite=sqlite,
+                parquet=parquet,
+            )
+            c_state = svc._contracts[CID_MYM]
+            await svc.run_startup_integrity_barrier(now_utc=t_now)
+
+            # Direct helper call propagates UpstreamHTTPError(429).
+            with pytest.raises(UpstreamHTTPError) as exc_info:
+                await svc._heal_fenced_1d_via_rest_for_contract(
+                    c_state,
+                    eff_now=t_now,
+                    expected_gen=svc._generation,
+                    expected_contract_gen=c_state.generation,
+                )
+            assert exc_info.value.status_code == 429
+
+            # Global recovery catches 429, activates cooldown, and leaves contract DEGRADED.
+            await svc._run_recovery(now_utc=t_now)
+            assert svc._is_rate_limit_cooldown_active()
+            assert svc._contracts[CID_MYM].state == "DEGRADED"
+            assert await sqlite.get_startup_pending_fences(key=key_1d)
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_1d_direct_journal_intent_and_r7_g2_hard_defer(tmp_path: Path) -> None:
+    """Contract: Eligible overlapping 1d direct close_intent journal entries (<= 2 closed days)
+    group as one connected component, heal via REST, retire journal before fence, and transition
+    to LIVE. Oversized (> 2 closed days) or horizon-crossing components are hard-deferred with
+    0 1d REST calls, 0 writes, and mirrored SQLite fences preserved intact (R7-G2).
+
+    Defect caught: Overlapping 1d close_intent deadlock or R7-G2 bypass via fence-only worklist.
+    """
+    # Mon->Tue, Tue->Wed, Wed->Thu closed Globex days (no weekend break in between).
+    d0_s, d0_e = _et_ts(2026, 11, 8, 18, 0), _et_ts(2026, 11, 9, 17, 0)
+    d1_s, d1_e = _et_ts(2026, 11, 9, 18, 0), _et_ts(2026, 11, 10, 17, 0)
+    d2_s, d2_e = _et_ts(2026, 11, 10, 18, 0), _et_ts(2026, 11, 11, 17, 0)
+    t_now = _et_ts(2026, 11, 11, 21, 5)
+    gap_s, gap_e = d0_s + 10 * 60, d0_s + 13 * 60
+
+    # --- Part A: Eligible 2-day overlapping component ---
+    dir_a = tmp_path / "eligible"
+    dir_a.mkdir()
+    coord_a = _StoragePublicationCoordinator()
+    sqlite_a = SqliteStore(dir_a / "meta.db", coordinator=coord_a)
+    sqlite_a.initialize()
+    parquet_a = ParquetStore(dir_a / "data", sqlite_store=sqlite_a, coordinator=coord_a)
+    key_1d = StorageDatasetKey("topstepx", False, CID_MYM, "1d")
+
+    try:
+        await _seed_intraday_baseline(
+            sqlite=sqlite_a,
+            parquet=parquet_a,
+            cid=CID_MYM,
+            start_ts=d0_s,
+            end_ts=_et_ts(2026, 11, 11, 21, 0),
+            gap_start=gap_s,
+            gap_end=gap_e,
+            now_utc=t_now,
+        )
+        await sqlite_a.add_startup_pending_fences(
+            key_1d, [(d0_s, d1_e, "journal_close_intent")]
+        )
+        rest_a = _Configurable1dRestStub(
+            omit_1m_minutes={gap_s, gap_s + 60, gap_s + 120},
+            bars_1d_by_day_open={
+                d0_s: [_wire_bar(_midnight_utc_for_globex_day(d0_s, d0_e), o=0.650, c=0.652)],
+                d1_s: [_wire_bar(_midnight_utc_for_globex_day(d1_s, d1_e), o=0.652, c=0.655)],
+            },
+        )
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_a, sqlite_a, parquet_a, _ = await _make_service(
+                dir_a,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest_a,
+                coord=coord_a,
+                sqlite=sqlite_a,
+                parquet=parquet_a,
+            )
+            g_gen = svc_a._generation
+            c_gen = svc_a._contracts[CID_MYM].generation
+            await svc_a.run_startup_integrity_barrier(now_utc=t_now)
+            await svc_a._journal_merge_batch_entries(
+                [
+                    (key_1d, d0_s, d0_e + 60, _ROOT_MYM, g_gen, c_gen),
+                    (key_1d, d0_s, d1_e, _ROOT_MYM, g_gen + 1, c_gen),
+                ],
+                kind="close_intent",
+            )
+            await _run_recovery_mode(svc_a, CID_MYM, "scoped", t_now)
+
+            assert not svc_a._journal_entries_for_stream(key_1d)
+            remaining_fences_a = await sqlite_a.get_startup_pending_fences(key=key_1d)
+            assert not [f for f in remaining_fences_a if f.reason != "unknown_floor"]
+            cov_a = await sqlite_a.get_coverage_intervals(key_1d)
+            assert any(
+                iv.status == "COMPLETE" and iv.start_ts <= d0_s and iv.end_ts >= d0_e
+                for iv in cov_a
+            )
+            assert any(
+                iv.status == "COMPLETE" and iv.start_ts <= d1_s and iv.end_ts >= d1_e
+                for iv in cov_a
+            )
+            bars_a = await parquet_a.read_bars(
+                key_1d, start_ts=d0_s, end_ts=d1_e, include_provisional=False
+            )
+            assert [b.time for b in bars_a] == [d0_s, d1_s]
+            assert len(rest_a.calls_1d) == 2
+            # If startup barrier added an unknown_floor sentinel, contract stays fail-closed.
+            expected_state_a = "DEGRADED" if remaining_fences_a else "LIVE"
+            assert svc_a._contracts[CID_MYM].state == expected_state_a
+    finally:
+        sqlite_a.close()
+
+    # --- Part B: Oversized 3-day overlapping component (hard-defer, R7-G2) ---
+    dir_b = tmp_path / "oversized"
+    dir_b.mkdir()
+    coord_b = _StoragePublicationCoordinator()
+    sqlite_b = SqliteStore(dir_b / "meta.db", coordinator=coord_b)
+    sqlite_b.initialize()
+    parquet_b = ParquetStore(dir_b / "data", sqlite_store=sqlite_b, coordinator=coord_b)
+
+    try:
+        await _seed_intraday_baseline(
+            sqlite=sqlite_b,
+            parquet=parquet_b,
+            cid=CID_MYM,
+            start_ts=d0_s,
+            end_ts=_et_ts(2026, 11, 11, 21, 0),
+            gap_start=gap_s,
+            gap_end=gap_e,
+            now_utc=t_now,
+        )
+        # Mirrored SQLite fence overlapping the oversized component MUST be excluded!
+        await sqlite_b.add_startup_pending_fences(key_1d, [(d0_s, d2_e, "omitted_tail")])
+        rest_b = _Configurable1dRestStub(
+            omit_1m_minutes={gap_s, gap_s + 60, gap_s + 120},
+            bars_1d_by_day_open={
+                d0_s: [_wire_bar(_midnight_utc_for_globex_day(d0_s, d0_e))],
+                d1_s: [_wire_bar(_midnight_utc_for_globex_day(d1_s, d1_e))],
+                d2_s: [_wire_bar(_midnight_utc_for_globex_day(d2_s, d2_e))],
+            },
+        )
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_b, sqlite_b, parquet_b, _ = await _make_service(
+                dir_b,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest_b,
+                coord=coord_b,
+                sqlite=sqlite_b,
+                parquet=parquet_b,
+            )
+            g_gen = svc_b._generation
+            c_gen = svc_b._contracts[CID_MYM].generation
+            await svc_b._journal_merge_batch_entries(
+                [
+                    (key_1d, d0_s, d1_e, _ROOT_MYM, g_gen, c_gen),
+                    (key_1d, d1_s, d2_e, _ROOT_MYM, g_gen + 1, c_gen),
+                ],
+                kind="close_intent",
+            )
+            await svc_b.run_startup_integrity_barrier(now_utc=t_now)
+            res_b = await svc_b._heal_fenced_1d_via_rest_for_contract(
+                svc_b._contracts[CID_MYM],
+                eff_now=t_now,
+                expected_gen=svc_b._generation,
+                expected_contract_gen=svc_b._contracts[CID_MYM].generation,
+            )
+            assert res_b.has_remaining_barriers is True
+            assert res_b.healed_buckets == 0
+            assert res_b.deferred_intents == 2
+            assert not rest_b.calls_1d
+            assert len(svc_b._journal_entries_for_stream(key_1d)) == 2
+            assert await sqlite_b.get_startup_pending_fences(key=key_1d)
+            assert not await parquet_b.read_bars(
+                key_1d, start_ts=d0_s, end_ts=d2_e, include_provisional=False
+            )
+    finally:
+        sqlite_b.close()
+
+    # --- Part C: Horizon-crossing 1d direct intent (hard-defer) ---
+    dir_c = tmp_path / "horizon"
+    dir_c.mkdir()
+    coord_c = _StoragePublicationCoordinator()
+    sqlite_c = SqliteStore(dir_c / "meta.db", coordinator=coord_c)
+    sqlite_c.initialize()
+    parquet_c = ParquetStore(dir_c / "data", sqlite_store=sqlite_c, coordinator=coord_c)
+    open_day_e = _et_ts(2026, 11, 12, 17, 0)
+
+    try:
+        await sqlite_c.add_startup_pending_fences(key_1d, [(d2_s, open_day_e, "omitted_tail")])
+        rest_c = _Configurable1dRestStub(
+            bars_1d_by_day_open={d2_s: [_wire_bar(_midnight_utc_for_globex_day(d2_s, d2_e))]}
+        )
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_c, sqlite_c, parquet_c, _ = await _make_service(
+                dir_c,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest_c,
+                coord=coord_c,
+                sqlite=sqlite_c,
+                parquet=parquet_c,
+            )
+            g_gen = svc_c._generation
+            c_gen = svc_c._contracts[CID_MYM].generation
+            await svc_c._journal_merge_batch_entries(
+                [(key_1d, d2_s, open_day_e, _ROOT_MYM, g_gen, c_gen)],
+                kind="close_intent",
+            )
+            res_c = await svc_c._heal_fenced_1d_via_rest_for_contract(
+                svc_c._contracts[CID_MYM],
+                eff_now=t_now,
+                expected_gen=svc_c._generation,
+                expected_contract_gen=svc_c._contracts[CID_MYM].generation,
+            )
+            assert res_c.has_remaining_barriers is True
+            assert res_c.healed_buckets == 0
+            assert res_c.deferred_intents == 1
+            assert not rest_c.calls_1d
+            assert len(svc_c._journal_entries_for_stream(key_1d)) == 1
+            assert await sqlite_c.get_startup_pending_fences(key=key_1d)
+    finally:
+        sqlite_c.close()
+
+
+@pytest.mark.asyncio
+async def test_1d_barrier_recovery_zero_overhead_when_no_fences(tmp_path: Path) -> None:
+    """Contract: Healthy contracts with zero 1d fences/intents incur zero 1d REST calls and zero
+    writes; disabling 1d returns immediately; unreadable journal fails closed with 0 REST calls.
+
+    Defect caught: Unnecessary 1d REST polling on healthy contracts or bypassing unreadable journal.
+    """
+    day_s = _et_ts(2026, 11, 9, 18, 0, 0)
+    t_now = _et_ts(2026, 11, 10, 21, 5, 0)
+    gap_s, gap_e = day_s + 10 * 60, day_s + 13 * 60
+
+    coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "meta.db", coordinator=coord)
+    sqlite.initialize()
+    parquet = ParquetStore(tmp_path / "data", sqlite_store=sqlite, coordinator=coord)
+
+    try:
+        await _seed_intraday_baseline(
+            sqlite=sqlite,
+            parquet=parquet,
+            cid=CID_MYM,
+            start_ts=day_s,
+            end_ts=_et_ts(2026, 11, 10, 21, 0, 0),
+            gap_start=gap_s,
+            gap_end=gap_e,
+            now_utc=t_now,
+            include_1d_complete=True,
+        )
+        rest = _Configurable1dRestStub(omit_1m_minutes={gap_s, gap_s + 60, gap_s + 120})
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc, sqlite, _, _ = await _make_service(
+                tmp_path,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest,
+                coord=coord,
+                sqlite=sqlite,
+                parquet=parquet,
+            )
+            c_state = svc._contracts[CID_MYM]
+
+            res = await svc._heal_fenced_1d_via_rest_for_contract(
+                c_state,
+                eff_now=t_now,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+            )
+            assert res.has_remaining_barriers is False
+            assert res.healed_buckets == 0
+            assert not rest.calls_1d
+
+            # Full recovery also issues 0 1d REST calls on healthy contract.
+            await _run_recovery_mode(svc, CID_MYM, "scoped", t_now)
+            assert not rest.calls_1d
+            assert c_state.state == "LIVE"
+
+            # Unreadable journal fast-path fails closed with 0 REST calls.
+            svc._journal_unreadable = True
+            res_uj = await svc._heal_fenced_1d_via_rest_for_contract(
+                c_state,
+                eff_now=t_now,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+            )
+            assert res_uj.has_remaining_barriers is True
+            assert res_uj.healed_buckets == 0
+            assert not rest.calls_1d
+    finally:
+        sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_1d_barrier_recovery_preserves_existing_corrupted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Existing CORRUPTED coverage on 1d is never overwritten by omitted_tail REST
+    recovery; concurrent Parquet writes or task cancellation during paired repair abort SQLite
+    commit, leave active repair refcounts at 0 (zero leak), and keep 1d fences intact.
+
+    Defect caught: Bypassing CORRUPTED defects or leaking active repair refcounts on abort/cancel.
+    """
+    day_s = _et_ts(2026, 11, 9, 18, 0, 0)
+    day_e = _et_ts(2026, 11, 10, 17, 0, 0)
+    t_now = _et_ts(2026, 11, 10, 21, 5, 0)
+    mid_utc = _midnight_utc_for_globex_day(day_s, day_e)
+    key_1d = StorageDatasetKey("topstepx", False, CID_MYM, "1d")
+
+    # --- Part A: Existing CORRUPTED row is preserved untouched ---
+    dir_a = tmp_path / "corrupted"
+    dir_a.mkdir()
+    coord_a = _StoragePublicationCoordinator()
+    sqlite_a = SqliteStore(dir_a / "meta.db", coordinator=coord_a)
+    sqlite_a.initialize()
+    parquet_a = ParquetStore(dir_a / "data", sqlite_store=sqlite_a, coordinator=coord_a)
+
+    try:
+        await sqlite_a.record_coverage(
+            key_1d,
+            day_s,
+            day_e,
+            status="CORRUPTED",
+            repair_reason="manual_quarantine",
+        )
+        await sqlite_a.add_startup_pending_fences(key_1d, [(day_s, day_e, "omitted_tail")])
+        rest_a = _Configurable1dRestStub(bars_1d_by_day_open={day_s: [_wire_bar(mid_utc)]})
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_a, sqlite_a, parquet_a, _ = await _make_service(
+                dir_a,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest_a,
+                coord=coord_a,
+                sqlite=sqlite_a,
+                parquet=parquet_a,
+            )
+            c_state_a = svc_a._contracts[CID_MYM]
+            res_a = await svc_a._heal_fenced_1d_via_rest_for_contract(
+                c_state_a,
+                eff_now=t_now,
+                expected_gen=svc_a._generation,
+                expected_contract_gen=c_state_a.generation,
+            )
+            assert res_a.has_remaining_barriers is True
+            assert res_a.healed_buckets == 0
+            cov_a = await sqlite_a.get_coverage_intervals(key_1d)
+            assert len(cov_a) == 1 and cov_a[0].status == "CORRUPTED"
+            assert cov_a[0].repair_reason == "manual_quarantine"
+            assert await sqlite_a.get_startup_pending_fences(key=key_1d)
+            assert sqlite_a._active_repair_keys.get(key_1d, 0) == 0
+    finally:
+        sqlite_a.close()
+
+    # --- Part B: Concurrent gen bump / stamp drift aborts cleanly with zero refcount leak ---
+    dir_b = tmp_path / "gen_abort"
+    dir_b.mkdir()
+    coord_b = _StoragePublicationCoordinator()
+    sqlite_b = SqliteStore(dir_b / "meta.db", coordinator=coord_b)
+    sqlite_b.initialize()
+    parquet_b = ParquetStore(dir_b / "data", sqlite_store=sqlite_b, coordinator=coord_b)
+
+    try:
+        await sqlite_b.add_startup_pending_fences(key_1d, [(day_s, day_e, "omitted_tail")])
+        svc_holder: list[LiveFeedService] = []
+
+        async def _bump_gen(_cid: str, _s: int, _e: int) -> None:
+            # Simulate concurrent generation takeover while REST is in flight.
+            svc_holder[0]._generation += 1
+
+        rest_b = _Configurable1dRestStub(
+            bars_1d_by_day_open={day_s: [_wire_bar(mid_utc)]},
+            on_1d_call=_bump_gen,
+        )
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_b, sqlite_b, parquet_b, _ = await _make_service(
+                dir_b,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest_b,
+                coord=coord_b,
+                sqlite=sqlite_b,
+                parquet=parquet_b,
+            )
+            svc_holder.append(svc_b)
+            c_state_b = svc_b._contracts[CID_MYM]
+            stale_gen = svc_b._generation
+            from app.services.live_feed_service import _StaleGenerationAbort
+
+            with pytest.raises(_StaleGenerationAbort):
+                await svc_b._heal_fenced_1d_via_rest_for_contract(
+                    c_state_b,
+                    eff_now=t_now,
+                    expected_gen=stale_gen,
+                    expected_contract_gen=c_state_b.generation,
+                )
+            assert await sqlite_b.get_startup_pending_fences(key=key_1d)
+            assert sqlite_b._active_repair_keys.get(key_1d, 0) == 0
+    finally:
+        sqlite_b.close()
+
+    # --- Part C: Cancellation during paired repair releases active repair refcount cleanly ---
+    dir_c = tmp_path / "cancel_abort"
+    dir_c.mkdir()
+    coord_c = _StoragePublicationCoordinator()
+    sqlite_c = SqliteStore(dir_c / "meta.db", coordinator=coord_c)
+    sqlite_c.initialize()
+    parquet_c = ParquetStore(dir_c / "data", sqlite_store=sqlite_c, coordinator=coord_c)
+
+    try:
+        await sqlite_c.add_startup_pending_fences(key_1d, [(day_s, day_e, "omitted_tail")])
+        rest_c = _Configurable1dRestStub(bars_1d_by_day_open={day_s: [_wire_bar(mid_utc)]})
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc_c, sqlite_c, parquet_c, _ = await _make_service(
+                dir_c,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest_c,
+                coord=coord_c,
+                sqlite=sqlite_c,
+                parquet=parquet_c,
+            )
+            entered_write = asyncio.Event()
+            release_write = asyncio.Event()
+            orig_upsert = parquet_c.upsert_bars
+
+            async def _blocked_upsert(*args: Any, **kwargs: Any) -> Any:
+                entered_write.set()
+                await release_write.wait()
+                return await orig_upsert(*args, **kwargs)
+
+            monkeypatch.setattr(parquet_c, "upsert_bars", _blocked_upsert)
+            c_state_c = svc_c._contracts[CID_MYM]
+            task = asyncio.create_task(
+                svc_c._heal_fenced_1d_via_rest_for_contract(
+                    c_state_c,
+                    eff_now=t_now,
+                    expected_gen=svc_c._generation,
+                    expected_contract_gen=c_state_c.generation,
+                )
+            )
+            await entered_write.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            release_write.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert sqlite_c._active_repair_keys.get(key_1d, 0) == 0
+            assert await sqlite_c.get_startup_pending_fences(key=key_1d)
+    finally:
+        sqlite_c.close()
+
+
+@pytest.mark.asyncio
+async def test_1d_excluded_from_15m_resampling_and_pure_break_retired(tmp_path: Path) -> None:
+    """Contract: 1d remains excluded from _INTRADAY_15M_DERIVED_HTFS, and a pure CME closed
+    daily-break fence remainder on 1d retires cleanly with 0 1d REST calls.
+
+    Defect caught: Accidentally adding 1d to 15m resampling or failing to retire closed breaks.
+    """
+    assert "1d" not in _INTRADAY_15M_DERIVED_HTFS
+
+    break_s = _et_ts(2026, 11, 10, 17, 0, 0)
+    break_e = _et_ts(2026, 11, 10, 18, 0, 0)
+    t_now = _et_ts(2026, 11, 10, 21, 5, 0)
+    key_1d = StorageDatasetKey("topstepx", False, CID_MYM, "1d")
+
+    coord = _StoragePublicationCoordinator()
+    sqlite = SqliteStore(tmp_path / "meta.db", coordinator=coord)
+    sqlite.initialize()
+    parquet = ParquetStore(tmp_path / "data", sqlite_store=sqlite, coordinator=coord)
+
+    try:
+        await sqlite.add_startup_pending_fences(key_1d, [(break_s, break_e, "omitted_tail")])
+        rest = _Configurable1dRestStub()
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            svc, sqlite, _, _ = await _make_service(
+                tmp_path,
+                client,
+                contracts=[CID_MYM],
+                now_utc=t_now,
+                rest=rest,
+                coord=coord,
+                sqlite=sqlite,
+                parquet=parquet,
+            )
+            c_state = svc._contracts[CID_MYM]
+            res = await svc._heal_fenced_1d_via_rest_for_contract(
+                c_state,
+                eff_now=t_now,
+                expected_gen=svc._generation,
+                expected_contract_gen=c_state.generation,
+            )
+            assert res.has_remaining_barriers is False
+            assert res.healed_buckets == 1
+            assert not rest.calls_1d
+            assert not await sqlite.get_startup_pending_fences(key=key_1d)
+    finally:
+        sqlite.close()

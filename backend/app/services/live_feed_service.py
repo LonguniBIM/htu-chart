@@ -133,6 +133,7 @@ _HTF_15M_ALIGNED_TFS: frozenset[str] = frozenset(
 _SCANNER_15M_DERIVED_HTFS: tuple[str, ...] = ("45m", "1h", "135m", "4h", "405m", "1d")
 _INTRADAY_15M_DERIVED_HTFS: tuple[str, ...] = ("45m", "1h", "135m", "4h", "405m")
 _MAX_15M_DERIVED_BARRIER_REPAIRS_PER_PASS = 8
+_MAX_1D_BARRIER_REPAIRS_PER_PASS = 2
 _MAX_15M_DERIVED_DISCOVERY_BUCKETS_PER_PASS = 64
 _MAX_15M_DERIVED_SOURCE_PARQUET_BYTES = 16 * 1024 * 1024
 _ACTIVE_REPAIR_REASONS: tuple[str, ...] = ("repair_in_progress", "derived_15m_barrier_repair")
@@ -12506,6 +12507,689 @@ class LiveFeedService:
             deferred_intents=deferred_intents,
         )
 
+    async def _run_certified_1d_rest_unit(
+        self,
+        *,
+        c_state: ContractFeedRuntime,
+        key_1d: StorageDatasetKey,
+        unit_buckets: Sequence[tuple[int, int]],
+        target_bars: Sequence[OHLCVBar],
+        applicable_journal_seqs: Sequence[tuple[str, int]],
+        applicable_fence_ids: Sequence[int],
+        eff_now: int,
+        expected_gen: int,
+        expected_contract_gen: int | None,
+    ) -> TargetRepairReceipt | None:
+        """Execute one authoritative 1d REST Rule B paired repair and mint receipt."""
+        coord = self._coordinator
+        if coord is None or not unit_buckets or len(target_bars) != len(unit_buckets):
+            return None
+        sorted_buckets = sorted((int(s), int(e)) for s, e in unit_buckets if int(s) < int(e))
+        if not sorted_buckets:
+            return None
+        unit_min_s = sorted_buckets[0][0]
+        unit_cutoff_ts = max(e for _, e in sorted_buckets)
+
+        base_guard = self._make_write_fence_guard(
+            expected_gen=expected_gen,
+            c_state=c_state,
+            expected_contract_gen=expected_contract_gen,
+            allow_overflow_recovery=True,
+        )
+        self._ensure_generation(
+            expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+        )
+
+        pq_stamp_out: list[ScopedStamp | None] = []
+        receipt_out: list[dict[str, Any]] = []
+        wm_bar_time = max(b.time for b in target_bars)
+
+        def _composed_commit_guard_cm_factory(
+            expected_pq_stamp: ScopedStamp | None,
+        ) -> Callable[[int | None], contextlib.AbstractContextManager[bool]]:
+            @contextlib.contextmanager
+            def _cm(self_min_s: int | None) -> Iterator[bool]:
+                if expected_pq_stamp is None or not base_guard():
+                    yield False
+                    return
+                with coord.hold_scoped_stamp_lock(
+                    [(key_1d, unit_cutoff_ts)],
+                    (expected_pq_stamp[0],),
+                    exclude_self_in_flight={key_1d: self_min_s},
+                ) as stamp_ok:  # L3
+                    if not stamp_ok:
+                        yield False
+                        return
+                    with self._journal_io_lock:  # L4
+                        if self._journal_unreadable:
+                            yield False
+                            return
+                        yield True
+
+            return _cm
+
+        async def _write_1d_bars() -> None:
+            outer_repair_guard = coord.get_active_fence_guard()
+
+            def _composed_upsert_guard() -> bool:
+                if outer_repair_guard is not None and not outer_repair_guard():
+                    return False
+                return base_guard()
+
+            with coord.active_fence_guard(_composed_upsert_guard):
+                res = await self._parquet.upsert_bars(
+                    key_1d,
+                    list(target_bars),
+                    root_symbol=c_state.root_symbol,
+                    now_utc=eff_now,
+                    _quality_lock_held=True,
+                    fence_guard=_composed_upsert_guard,
+                    post_commit_stamp_cutoff=unit_cutoff_ts,
+                    out_post_commit_stamp=pq_stamp_out,
+                )
+            if res.accepted_count != len(target_bars) or res.rejected or res.written_rows < 1:
+                raise PairedRepairAbortedError(
+                    f"Verified 1d Parquet upsert failed for {key_1d}: "
+                    f"accepted={res.accepted_count}/{len(target_bars)}, "
+                    f"rejected={len(res.rejected)}, written={res.written_rows}"
+                )
+
+        self._sqlite.claim_active_repair(key_1d)
+        fence_seq: int | None = None
+        committed = False
+        try:
+            fence_seq = await self._await_shielded(
+                self._sqlite.begin_paired_repair_spans(
+                    key_1d,
+                    sorted_buckets,
+                    repair_reason="repair_in_progress",
+                    commit_fence_guard=base_guard,
+                    forbid_hard_defects=True,
+                )
+            )
+            self._sqlite.register_active_repair_fence(fence_seq)
+            self._ensure_generation(
+                expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+            )
+            if fence_seq <= 0:
+                return None
+            committed = await self._await_shielded(
+                self._sqlite.commit_paired_repair(
+                    key_1d,
+                    unit_min_s,
+                    unit_min_s,
+                    fence_seq=fence_seq,
+                    parquet_write=_write_1d_bars,
+                    extra_complete_spans=sorted_buckets,
+                    commit_fence_guard=base_guard,
+                    commit_guard_cm_factory=_composed_commit_guard_cm_factory,
+                    expected_target_parquet_stamp_ref=pq_stamp_out,
+                    receipt_cutoff_ts=unit_cutoff_ts,
+                    out_receipt=receipt_out,
+                    watermark_bar_time=wm_bar_time,
+                )
+            )
+        except PairedRepairAbortedError as exc:
+            if not base_guard():
+                raise _StaleGenerationAbort from exc
+            committed = False
+        finally:
+            self._sqlite.release_active_repair(key_1d, fence_seq)
+
+        if not committed or len(receipt_out) != 1:
+            if fence_seq is not None and fence_seq > 0 and base_guard():
+                try:
+                    await self._await_shielded(
+                        self._sqlite.abort_abandoned_paired_repair(
+                            key_1d, fence_seq, commit_fence_guard=base_guard
+                        )
+                    )
+                except PairedRepairAbortedError:
+                    pass
+            return None
+
+        rc = receipt_out[0]
+        return TargetRepairReceipt(
+            key=key_1d,
+            committed_spans=rc["committed_spans"],
+            cutoff_ts=rc["cutoff_ts"],
+            target_scoped_stamp=rc["target_scoped_stamp"],
+            coverage_snapshot=rc["coverage_snapshot"],
+            fence_seq=rc["fence_seq"],
+            applicable_journal_seqs=tuple(sorted(applicable_journal_seqs)),
+            applicable_fence_ids=tuple(sorted(int(fid) for fid in applicable_fence_ids)),
+        )
+
+    async def _finalize_healed_1d_unit(
+        self,
+        *,
+        c_state: ContractFeedRuntime,
+        key_1d: StorageDatasetKey,
+        unit_buckets: Sequence[tuple[int, int]],
+        expected_gen: int,
+        expected_contract_gen: int | None,
+    ) -> None:
+        """Advance in-memory watermark and clear healed gap/affected state for 1d."""
+        c_state.coverage_heal_seq += 1
+        for b_s, b_e in unit_buckets:
+            c_state.derived_15m_barrier_cooldowns.pop(("1d", b_s, b_e), None)
+            self._clear_healed_gap_buckets(c_state, "1d", b_s, b_e)
+            existing_affected = c_state.affected_intervals.get("1d")
+            if existing_affected:
+                remaining_affected = set(
+                    _subtract_spans(sorted(existing_affected), [(b_s, b_e)])
+                )
+                if remaining_affected:
+                    c_state.affected_intervals["1d"] = remaining_affected
+                else:
+                    c_state.affected_intervals.pop("1d", None)
+        wm_after = await self._sqlite.get_watermark(key_1d)
+        self._ensure_generation(
+            expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+        )
+        if wm_after is not None:
+            c_state.watermarks["1d"] = wm_after.last_closed_bar_time
+            self._aggregator.set_last_closed_time(
+                key_1d.contract_id,
+                key_1d.live_mode,
+                "1d",
+                wm_after.last_closed_bar_time,
+                authoritative=True,
+            )
+
+    async def _heal_fenced_1d_via_rest_for_contract(
+        self,
+        c_state: ContractFeedRuntime,
+        *,
+        eff_now: int,
+        expected_gen: int,
+        expected_contract_gen: int | None = None,
+    ) -> _Derived15mHealResult:
+        """Scanner-independent authoritative 1d REST barrier recovery for fenced 1d days."""
+        managed = self._live_managed_timeframes()
+        if "1d" not in managed and "1d" not in self._recovery_timeframes:
+            return _Derived15mHealResult(False, 0, 0)
+        if self._journal_unreadable:
+            return _Derived15mHealResult(True, 0, 0)
+
+        cid = c_state.contract_id
+        try:
+            key_1d = StorageDatasetKey("topstepx", c_state.live_mode, cid, "1d")
+        except ValueError:
+            return _Derived15mHealResult(False, 0, 0)
+
+        direct_j: list[tuple[str, dict[str, Any]]] = []
+        has_uf_journal = False
+        with self._journal_io_lock:
+            for eid, entry in self._journal_entries.items():
+                if (
+                    str(entry.get("provider", "topstepx")) == key_1d.provider
+                    and bool(entry.get("live_mode")) is bool(key_1d.live_mode)
+                    and str(entry.get("contract_id", "")).upper() == key_1d.contract_id
+                    and str(entry.get("timeframe", "")) == "1d"
+                ):
+                    if str(entry.get("kind") or "close_intent") == "unknown_floor":
+                        has_uf_journal = True
+                    else:
+                        direct_j.append((eid, dict(entry)))
+        fences = await self._sqlite.get_startup_pending_fences(key=key_1d)
+        self._ensure_generation(
+            expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+        )
+        finite_fences = [
+            f for f in fences if f.reason not in ("unknown_floor", "unreadable_journal")
+        ]
+        has_non_finite = has_uf_journal or any(
+            f.reason in ("unknown_floor", "unreadable_journal") for f in fences
+        )
+        if not finite_fences and not direct_j:
+            return _Derived15mHealResult(has_non_finite, 0, 0)
+        if self._is_rate_limit_cooldown_active():
+            return _Derived15mHealResult(True, 0, 0)
+
+        now_mono = self._mono_clock()
+        cooldown_sec = max(60.0, float(self._degraded_retry_interval_sec))
+        closed_1d_end = latest_closed_bucket_end_utc(
+            eff_now, "1d", root_symbol=c_state.root_symbol
+        )
+
+        # R7-G2: Classify ALL direct 1d journal intents and exclude overlapping SQLite subranges
+        # from the fence-only worklist BEFORE any REST, Parquet, or SQLite write.
+        excl_spans: list[tuple[int, int]] = []
+        all_direct_meta: list[tuple[str, int, int, int, list[tuple[int, int]]]] = []
+        for eid, entry in sorted(
+            direct_j, key=lambda item: (int(item[1]["interval_start"]), item[0])
+        ):
+            s_ts = int(entry["interval_start"])
+            e_ts = int(entry["interval_end"])
+            seq = int(entry.get("entry_seq", 0))
+            unit_buckets, _closed_br = _split_span_to_cme_buckets(
+                s_ts, e_ts, "1d", root_symbol=c_state.root_symbol
+            )
+            all_direct_meta.append((eid, seq, s_ts, e_ts, unit_buckets))
+            excl_spans.append((s_ts, e_ts))
+            excl_spans.extend(unit_buckets)
+        excl_c = _coalesce_spans(excl_spans)
+        excl_ends = [e for _, e in excl_c]
+
+        deferred_intents = 0
+        any_remaining_barriers = has_non_finite
+        eligible_direct_units: list[
+            tuple[tuple[tuple[str, int], ...], list[tuple[int, int]], list[int]]
+        ] = []
+
+        if all_direct_meta:
+            all_direct_meta.sort(
+                key=lambda m: (
+                    min(m[2], m[4][0][0] if m[4] else m[2]),
+                    max(m[3], m[4][-1][1] if m[4] else m[3]),
+                    m[0],
+                )
+            )
+            components: list[list[tuple[str, int, int, int, list[tuple[int, int]]]]] = []
+            cur_comp: list[tuple[str, int, int, int, list[tuple[int, int]]]] = []
+            cur_hi = -1
+            for meta in all_direct_meta:
+                m_lo = min(meta[2], meta[4][0][0] if meta[4] else meta[2])
+                m_hi = max(meta[3], meta[4][-1][1] if meta[4] else meta[3])
+                if not cur_comp or m_lo < cur_hi:
+                    cur_comp.append(meta)
+                    cur_hi = max(cur_hi, m_hi) if len(cur_comp) > 1 else m_hi
+                else:
+                    components.append(cur_comp)
+                    cur_comp = [meta]
+                    cur_hi = m_hi
+            if cur_comp:
+                components.append(cur_comp)
+
+            for comp in components:
+                comp_buckets = sorted(
+                    {b for _, _, _, _, u_b in comp for b in u_b},
+                    key=lambda x: x[0],
+                )
+                if not comp_buckets:
+                    any_remaining_barriers = True
+                    continue
+                if (
+                    any(e_ts > closed_1d_end for _, _, _, e_ts, _ in comp)
+                    or any(b_e > closed_1d_end for _, b_e in comp_buckets)
+                    or len(comp_buckets) > _MAX_1D_BARRIER_REPAIRS_PER_PASS
+                ):
+                    deferred_intents += len(comp)
+                    any_remaining_barriers = True
+                    continue
+                if any(
+                    (cd := c_state.derived_15m_barrier_cooldowns.get(("1d", bs, be))) is not None
+                    and now_mono < cd
+                    for bs, be in comp_buckets
+                ):
+                    any_remaining_barriers = True
+                    continue
+                comp_journal_seqs = tuple(sorted((eid, seq) for eid, seq, _, _, _ in comp))
+                unit_min_s = comp_buckets[0][0]
+                unit_max_e = comp_buckets[-1][1]
+                bound_fids = [
+                    int(f.id)
+                    for f in finite_fences
+                    if int(getattr(f, "id", 0)) > 0
+                    and f.start_ts < unit_max_e
+                    and f.end_ts > unit_min_s
+                ]
+                eligible_direct_units.append((comp_journal_seqs, comp_buckets, bound_fids))
+
+        # Fence-only worklist (excluding ALL direct journal intent spans per R7-G2)
+        fence_bucket_fids: dict[tuple[int, int], set[int]] = {}
+        closed_break_only_fences: list[tuple[int, int, int]] = []
+        for f in sorted(finite_fences, key=lambda row: (int(row.start_ts), int(row.id))):
+            fid = int(getattr(f, "id", 0))
+            if fid <= 0:
+                continue
+            clipped_e = min(int(f.end_ts), closed_1d_end)
+            if clipped_e <= int(f.start_ts):
+                any_remaining_barriers = True
+                continue
+            if int(f.end_ts) > closed_1d_end:
+                any_remaining_barriers = True
+            remaining_parts = _subtract_spans_fast([(int(f.start_ts), clipped_e)], excl_c)
+            for p_s, p_e in remaining_parts:
+                open_b, closed_b = _split_span_to_cme_buckets(
+                    p_s, p_e, "1d", root_symbol=c_state.root_symbol
+                )
+                if not open_b and closed_b:
+                    if not (excl_c and _any_span_overlaps_sorted(excl_c, excl_ends, p_s, p_e)):
+                        closed_break_only_fences.append((fid, p_s, p_e))
+                    continue
+                for b_s, b_e in open_b:
+                    if b_e > closed_1d_end:
+                        any_remaining_barriers = True
+                        continue
+                    if excl_c and _any_span_overlaps_sorted(excl_c, excl_ends, b_s, b_e):
+                        any_remaining_barriers = True
+                        continue
+                    cd = c_state.derived_15m_barrier_cooldowns.get(("1d", b_s, b_e))
+                    if cd is not None and now_mono < cd:
+                        any_remaining_barriers = True
+                        continue
+                    fence_bucket_fids.setdefault((b_s, b_e), set()).add(fid)
+
+        hard_defect_spans: list[tuple[int, int]] = []
+        if eligible_direct_units or fence_bucket_fids:
+            cov_1d = await self._sqlite.get_coverage_intervals(key_1d)
+            self._ensure_generation(
+                expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+            )
+            hard_defect_spans = _coalesce_spans(
+                [
+                    (int(iv.start_ts), int(iv.end_ts))
+                    for iv in cov_1d
+                    if iv.status in ("CORRUPTED", "TRUNCATED") and iv.start_ts < iv.end_ts
+                ]
+            )
+        hard_defect_ends = [e for _, e in hard_defect_spans]
+
+        async def _fetch_1d_bucket(b_s: int, b_e: int) -> OHLCVBar | None:
+            fetch_end = pad_open_1d_rest_end_ts(
+                "1d", b_s, b_e, eff_now, root_symbol=c_state.root_symbol
+            )
+            try:
+                page_res = await asyncio.wait_for(
+                    self._rest.retrieve_bars_paginated(
+                        contract_id=cid,
+                        live=c_state.live_mode,
+                        timeframe="1d",
+                        start_ts=b_s,
+                        end_ts=fetch_end,
+                        include_partial_bar=False,
+                        root_symbol=c_state.root_symbol,
+                    ),
+                    timeout=self._settings.signalr_recovery_timeout_sec,
+                )
+            except (asyncio.CancelledError, _StaleGenerationAbort):
+                raise
+            except Exception as exc:
+                if self._is_rate_limit_error(exc):
+                    raise
+                return None
+            self._ensure_generation(
+                expected_gen, c_state=c_state, expected_contract_gen=expected_contract_gen
+            )
+            valid_bars, issues = self._validate_rest_bars(
+                page_res.raw_bars,
+                key=key_1d,
+                tf="1d",
+                eff_now=eff_now,
+                eff_root=c_state.root_symbol,
+                interval_start=b_s,
+                interval_end=fetch_end,
+                normalize_historical_1d_midnight=True,
+            )
+            if page_res.truncated or page_res.provider_gap or issues:
+                return None
+            matching = [b for b in valid_bars if b.is_closed and b_s <= b.time < b_e]
+            if len(matching) != 1:
+                return None
+            return matching[0]
+
+        healed_buckets = 0
+        budget_left = _MAX_1D_BARRIER_REPAIRS_PER_PASS
+
+        # Eligible direct 1d journal intent components
+        for comp_journal_seqs, comp_buckets, bound_fids in eligible_direct_units:
+            if len(comp_buckets) > budget_left:
+                any_remaining_barriers = True
+                continue
+            if hard_defect_spans and any(
+                _any_span_overlaps_sorted(hard_defect_spans, hard_defect_ends, bs, be)
+                for bs, be in comp_buckets
+            ):
+                any_remaining_barriers = True
+                continue
+            target_bars: list[OHLCVBar] = []
+            fetch_ok = True
+            for b_s, b_e in comp_buckets:
+                bar = await _fetch_1d_bucket(b_s, b_e)
+                if bar is None:
+                    fetch_ok = False
+                    break
+                target_bars.append(bar)
+            if not fetch_ok:
+                for b_s, b_e in comp_buckets:
+                    c_state.derived_15m_barrier_cooldowns[("1d", b_s, b_e)] = (
+                        now_mono + cooldown_sec
+                    )
+                any_remaining_barriers = True
+                continue
+            rc = await self._run_certified_1d_rest_unit(
+                c_state=c_state,
+                key_1d=key_1d,
+                unit_buckets=comp_buckets,
+                target_bars=target_bars,
+                applicable_journal_seqs=comp_journal_seqs,
+                applicable_fence_ids=tuple(bound_fids),
+                eff_now=eff_now,
+                expected_gen=expected_gen,
+                expected_contract_gen=expected_contract_gen,
+            )
+            if rc is None:
+                for b_s, b_e in comp_buckets:
+                    c_state.derived_15m_barrier_cooldowns[("1d", b_s, b_e)] = (
+                        now_mono + cooldown_sec
+                    )
+                any_remaining_barriers = True
+                continue
+
+            # DR-001 Step 1: Retire direct 1d journal entries before bound SQLite fences.
+            async with self._journal_lock:
+                j_ok = await run_in_arbiter(
+                    self._retire_finite_journal_with_receipts_sync,
+                    key=key_1d,
+                    entry_ids_to_seqs=dict(comp_journal_seqs),
+                    required_spans=comp_buckets,
+                    receipts=[rc],
+                    arbiter=self._arbiter,
+                    op_default_class=PriorityClass.P0,
+                )
+            if not j_ok:
+                for b_s, b_e in comp_buckets:
+                    c_state.derived_15m_barrier_cooldowns[("1d", b_s, b_e)] = (
+                        now_mono + cooldown_sec
+                    )
+                any_remaining_barriers = True
+                continue
+
+            # DR-001 Step 2: Retire bound SQLite finite fences via R7-G1 valid_spans guard.
+            if bound_fids:
+                try:
+                    enclosed_breaks = _collect_closed_session_spans(
+                        comp_buckets[0][0],
+                        comp_buckets[-1][1],
+                        root_symbol=c_state.root_symbol,
+                    )
+                    sub_spans = _coalesce_spans([*comp_buckets, *enclosed_breaks])
+                    guard_cm = self._make_finite_fence_commit_guard_cm(
+                        key=key_1d,
+                        receipts=[rc],
+                        allowed_fence_ids=bound_fids,
+                        root_symbol=c_state.root_symbol,
+                        ignore_closed_session_breaks=bool(enclosed_breaks),
+                    )
+                    await self._await_shielded(
+                        self._sqlite.remove_startup_pending_fence_intervals(
+                            key_1d,
+                            sub_spans,
+                            clear_unknown_floor=False,
+                            allowed_fence_ids=set(bound_fids),
+                            forbid_corrupted_overlap=True,
+                            require_target_complete_spans=comp_buckets,
+                            require_target_coverage_snapshot=(
+                                comp_buckets[0][0],
+                                comp_buckets[-1][1],
+                                rc.coverage_snapshot[0],
+                                rc.coverage_snapshot[1],
+                            ),
+                            commit_guard_cm=guard_cm,
+                        )
+                    )
+                except PairedRepairAbortedError:
+                    for b_s, b_e in comp_buckets:
+                        c_state.derived_15m_barrier_cooldowns[("1d", b_s, b_e)] = (
+                            now_mono + cooldown_sec
+                        )
+                    any_remaining_barriers = True
+                    continue
+
+            await self._finalize_healed_1d_unit(
+                c_state=c_state,
+                key_1d=key_1d,
+                unit_buckets=comp_buckets,
+                expected_gen=expected_gen,
+                expected_contract_gen=expected_contract_gen,
+            )
+            healed_buckets += len(comp_buckets)
+            budget_left -= len(comp_buckets)
+
+        # Fence-only closed 1d buckets (bounded by remaining pass budget)
+        for (b_s, b_e), fid_set in sorted(fence_bucket_fids.items(), key=lambda item: item[0][0]):
+            if budget_left <= 0:
+                any_remaining_barriers = True
+                break
+            if hard_defect_spans and _any_span_overlaps_sorted(
+                hard_defect_spans, hard_defect_ends, b_s, b_e
+            ):
+                any_remaining_barriers = True
+                continue
+            bar = await _fetch_1d_bucket(b_s, b_e)
+            if bar is None:
+                c_state.derived_15m_barrier_cooldowns[("1d", b_s, b_e)] = (
+                    now_mono + cooldown_sec
+                )
+                any_remaining_barriers = True
+                continue
+            sorted_fids = tuple(sorted(fid_set))
+            rc = await self._run_certified_1d_rest_unit(
+                c_state=c_state,
+                key_1d=key_1d,
+                unit_buckets=[(b_s, b_e)],
+                target_bars=[bar],
+                applicable_journal_seqs=(),
+                applicable_fence_ids=sorted_fids,
+                eff_now=eff_now,
+                expected_gen=expected_gen,
+                expected_contract_gen=expected_contract_gen,
+            )
+            if rc is None:
+                c_state.derived_15m_barrier_cooldowns[("1d", b_s, b_e)] = (
+                    now_mono + cooldown_sec
+                )
+                any_remaining_barriers = True
+                continue
+            if sorted_fids:
+                try:
+                    guard_cm = self._make_finite_fence_commit_guard_cm(
+                        key=key_1d,
+                        receipts=[rc],
+                        allowed_fence_ids=sorted_fids,
+                        root_symbol=c_state.root_symbol,
+                    )
+                    await self._await_shielded(
+                        self._sqlite.remove_startup_pending_fence_intervals(
+                            key_1d,
+                            [(b_s, b_e)],
+                            clear_unknown_floor=False,
+                            allowed_fence_ids=set(sorted_fids),
+                            forbid_corrupted_overlap=True,
+                            require_target_complete_spans=[(b_s, b_e)],
+                            require_target_coverage_snapshot=(
+                                b_s,
+                                b_e,
+                                rc.coverage_snapshot[0],
+                                rc.coverage_snapshot[1],
+                            ),
+                            commit_guard_cm=guard_cm,
+                        )
+                    )
+                except PairedRepairAbortedError:
+                    c_state.derived_15m_barrier_cooldowns[("1d", b_s, b_e)] = (
+                        now_mono + cooldown_sec
+                    )
+                    any_remaining_barriers = True
+                    continue
+            await self._finalize_healed_1d_unit(
+                c_state=c_state,
+                key_1d=key_1d,
+                unit_buckets=[(b_s, b_e)],
+                expected_gen=expected_gen,
+                expected_contract_gen=expected_contract_gen,
+            )
+            healed_buckets += 1
+            budget_left -= 1
+
+        # Retire pure CME closed-session break remainders with zero open buckets (0 REST calls).
+        for fid, cb_s, cb_e in closed_break_only_fences:
+            if has_open_session_in_range(cb_s, cb_e, root_symbol=c_state.root_symbol):
+                continue
+
+            @contextlib.contextmanager
+            def _closed_break_1d_guard_cm(
+                _self_min_s: int | None,
+                actual_valid_spans: tuple[tuple[int, int], ...],
+                _k: StorageDatasetKey = key_1d,
+                _root: str | None = c_state.root_symbol,
+            ) -> Iterator[bool]:
+                if not actual_valid_spans or any(
+                    has_open_session_in_range(int(s), int(e), root_symbol=_root)
+                    for s, e in actual_valid_spans
+                ):
+                    yield False
+                    return
+                u_s = min(int(s) for s, _ in actual_valid_spans)
+                u_e = max(int(e) for _, e in actual_valid_spans)
+                with self._journal_io_lock:
+                    if self._journal_unreadable:
+                        yield False
+                        return
+                    for entry in self._journal_entries.values():
+                        if (
+                            str(entry.get("provider", "topstepx")) == _k.provider
+                            and bool(entry.get("live_mode")) is bool(_k.live_mode)
+                            and str(entry.get("contract_id", "")).upper() == _k.contract_id
+                            and str(entry.get("timeframe", "")) == "1d"
+                        ):
+                            if str(entry.get("kind") or "close_intent") == "unknown_floor":
+                                continue
+                            if (
+                                int(entry["interval_start"]) < u_e
+                                and int(entry["interval_end"]) > u_s
+                            ):
+                                yield False
+                                return
+                    yield True
+
+            try:
+                removed_cb = await self._await_shielded(
+                    self._sqlite.remove_startup_pending_fence_intervals(
+                        key_1d,
+                        [(cb_s, cb_e)],
+                        clear_unknown_floor=False,
+                        allowed_fence_ids={fid},
+                        forbid_corrupted_overlap=True,
+                        commit_guard_cm=_closed_break_1d_guard_cm,
+                    )
+                )
+                if removed_cb > 0:
+                    healed_buckets += 1
+            except PairedRepairAbortedError:
+                any_remaining_barriers = True
+
+        if healed_buckets > 0:
+            await self._refresh_dirty_startup_active()
+
+        return _Derived15mHealResult(
+            has_remaining_barriers=any_remaining_barriers,
+            healed_buckets=healed_buckets,
+            deferred_intents=deferred_intents,
+        )
+
     async def _run_bounded_abandoned_repairs_for_contract(
         self,
         c_state: ContractFeedRuntime,
@@ -13145,6 +13829,33 @@ class LiveFeedService:
                 c_state=c_state,
                 expected_contract_gen=expected_contract_gen,
             )
+            try:
+                one_d_res = await self._heal_fenced_1d_via_rest_for_contract(
+                    c_state,
+                    eff_now=eff_now,
+                    expected_gen=expected_global_gen,
+                    expected_contract_gen=expected_contract_gen,
+                )
+                if one_d_res.has_remaining_barriers:
+                    contract_had_gap = True
+            except (asyncio.CancelledError, _StaleGenerationAbort):
+                raise
+            except Exception as exc:
+                if self._is_rate_limit_error(exc):
+                    contract_had_gap = True
+                    c_state.unresolved_gaps += 1
+                    c_state.last_error = self._redact(str(exc) or type(exc).__name__)
+                    self._last_error = c_state.last_error
+                    self._rate_limit_cooldown_until_mono = (
+                        self._mono_clock() + self._rate_limit_cooldown_sec
+                    )
+                else:
+                    raise
+            self._ensure_generation(
+                expected_global_gen,
+                c_state=c_state,
+                expected_contract_gen=expected_contract_gen,
+            )
             if await self._run_bounded_abandoned_repairs_for_contract(
                 c_state,
                 eff_now=eff_now,
@@ -13655,6 +14366,30 @@ class LiveFeedService:
                 )
                 if derived_res.has_remaining_barriers:
                     contract_had_gap = True
+                self._ensure_generation(recovery_gen)
+                try:
+                    one_d_res = await self._heal_fenced_1d_via_rest_for_contract(
+                        c_state,
+                        eff_now=eff_now,
+                        expected_gen=recovery_gen,
+                        expected_contract_gen=c_state.generation,
+                    )
+                    if one_d_res.has_remaining_barriers:
+                        contract_had_gap = True
+                except (asyncio.CancelledError, _StaleGenerationAbort):
+                    raise
+                except Exception as exc:
+                    if self._is_rate_limit_error(exc):
+                        rate_limited = True
+                        contract_had_gap = True
+                        c_state.unresolved_gaps += 1
+                        c_state.last_error = self._redact(str(exc) or type(exc).__name__)
+                        self._last_error = c_state.last_error
+                        self._rate_limit_cooldown_until_mono = (
+                            self._mono_clock() + self._rate_limit_cooldown_sec
+                        )
+                    else:
+                        raise
                 self._ensure_generation(recovery_gen)
                 if await self._run_bounded_abandoned_repairs_for_contract(
                     c_state,
