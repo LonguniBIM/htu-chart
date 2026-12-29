@@ -1,0 +1,381 @@
+"""Unit tests for harness/scripts/codex_launch.py (Slice 1: T1-T17, T22, T23, T27)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from harness.scripts.codex_box import file_sha256
+from harness.scripts.codex_launch import (
+    DISABLED_FEATURES,
+    LaunchError,
+    build_child_env,
+    build_codex_exec_command,
+    check_effective_locks,
+    check_first_read,
+    check_managed_context,
+    classify_account,
+    find_forbidden_items,
+    lock_profile,
+    lock_profile_sha256,
+    resolve_codex_route,
+    verify_codex_command,
+    write_first_read,
+)
+
+
+def _mk_exe(path: Path, content: bytes = b"fake-codex") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return path
+
+
+class TestResolveCodexRoute:
+    """T1, T2, T4, T7, T12."""
+
+    def test_t1_ai_quota_enabled_on_user_path(self, tmp_path: Path) -> None:
+        local_app = tmp_path / "LocalAppData"
+        aiq_exe = _mk_exe(local_app / "AI-Quota" / "bin" / "codex.exe")
+        native_dir = tmp_path / "native"
+        _mk_exe(native_dir / "codex.exe")
+
+        route = resolve_codex_route(
+            "auto",
+            platform_name="win32",
+            local_appdata=str(local_app),
+            user_path=f"{aiq_exe.parent};{native_dir}",
+            path=str(native_dir),
+        )
+        assert route.route == "ai_quota"
+        assert route.command == [str(aiq_exe)]
+        assert route.strip_codex_home_for_preflight is True
+        assert route.blocked_status is None
+
+    def test_t2_ai_quota_not_installed_uses_native(self, tmp_path: Path) -> None:
+        native_dir = tmp_path / "native"
+        nat_exe = _mk_exe(native_dir / "codex.cmd")
+        route = resolve_codex_route(
+            "auto",
+            platform_name="win32",
+            local_appdata=str(tmp_path / "empty"),
+            user_path="",
+            path=str(native_dir),
+        )
+        assert route.route == "native"
+        assert route.command == [str(nat_exe)]
+        assert route.strip_codex_home_for_preflight is False
+
+    def test_t4_shim_installed_but_off_in_user_path(self, tmp_path: Path) -> None:
+        local_app = tmp_path / "LocalAppData"
+        aiq_exe = _mk_exe(local_app / "AI-Quota" / "bin" / "codex.exe")
+        native_dir = tmp_path / "native"
+        nat_exe = _mk_exe(native_dir / "codex.exe")
+
+        # File exists, but AI-Quota\bin is NOT in User PATH -> native, ignoring AI-Quota even if in process PATH
+        route = resolve_codex_route(
+            "auto",
+            platform_name="win32",
+            local_appdata=str(local_app),
+            user_path=str(native_dir),
+            path=f"{aiq_exe.parent};{native_dir}",
+        )
+        assert route.route == "native"
+        assert route.command == [str(nat_exe)]
+
+    def test_forced_ai_quota_unavailable_blocks_infra(self, tmp_path: Path) -> None:
+        route = resolve_codex_route(
+            "ai_quota",
+            platform_name="win32",
+            local_appdata=str(tmp_path),
+            user_path="",
+            path="",
+        )
+        assert route.blocked_status == "BLOCKED_INFRA"
+        assert route.blocked_reason == "ai_quota_unavailable"
+
+    def test_t12_non_windows_blocks_with_agy_hint(self) -> None:
+        for plat in ("linux", "darwin"):
+            route = resolve_codex_route("auto", platform_name=plat)
+            assert route.blocked_status == "BLOCKED_INFRA"
+            assert route.blocked_reason == "platform_not_supported"
+            assert "--backend agy" in route.message
+
+
+class TestBuildChildEnv:
+    """T6, T15."""
+
+    def test_t15_strips_login_vars_and_windowsapps_and_pins_home(self, tmp_path: Path) -> None:
+        base = {
+            "PATH": r"C:\Windows\System32;C:\Users\u\AppData\Local\Microsoft\WindowsApps;C:\Git\cmd",
+            "CODEX_API_KEY": "sk-secret",
+            "CODEX_ACCESS_TOKEN": "tok-secret",
+            "CODEX_HOME": str(tmp_path / "old"),
+            "KEEP": "1",
+        }
+        pinned = tmp_path / "pinned"
+        env, removed = build_child_env(base, pinned_home=pinned)
+        assert "CODEX_API_KEY" not in env
+        assert "CODEX_ACCESS_TOKEN" not in env
+        assert set(removed) == {"CODEX_API_KEY", "CODEX_ACCESS_TOKEN"}
+        assert "WindowsApps" not in env["PATH"]
+        assert r"C:\Windows\System32" in env["PATH"]
+        assert env["CODEX_HOME"] == str(pinned)
+
+    def test_t6_strip_codex_home_for_ai_quota_preflight(self, tmp_path: Path) -> None:
+        env, _ = build_child_env({"CODEX_HOME": str(tmp_path), "PATH": ""}, strip_codex_home=True)
+        assert "CODEX_HOME" not in env
+
+
+class TestCommandBuildAndVerify:
+    """T10, T13, B4, D11."""
+
+    def test_build_refuses_unverified_box(self, tmp_path: Path) -> None:
+        exe = _mk_exe(tmp_path / "codex.exe")
+        with pytest.raises(LaunchError) as exc_info:
+            build_codex_exec_command(
+                exe,
+                openai_base_url="http://127.0.0.1:9999/abc",
+                cwd=tmp_path,
+                box_verified=False,
+            )
+        assert exc_info.value.status == "BLOCKED"
+
+    def test_build_and_verify_roundtrip(self, tmp_path: Path) -> None:
+        exe = _mk_exe(tmp_path / "codex.exe", b"codex-binary-bytes")
+        sha = file_sha256(exe)
+        cmd = build_codex_exec_command(
+            exe,
+            openai_base_url="http://127.0.0.1:12345/deadbeef",
+            cwd=tmp_path,
+            box_verified=True,
+        )
+        ok, errs = verify_codex_command(
+            cmd, {"PATH": ""}, box_verified=True, expected_program_sha256=sha
+        )
+        assert ok, errs
+
+        # Without verified box, danger-full-access must be refused (D11)
+        ok_unv, errs_unv = verify_codex_command(cmd, {"PATH": ""}, box_verified=False)
+        assert not ok_unv
+        assert any("danger-full-access" in e for e in errs_unv)
+
+        # With CODEX_API_KEY in env -> refused
+        ok_env, _ = verify_codex_command(cmd, {"CODEX_API_KEY": "sk-1"}, box_verified=True)
+        assert not ok_env
+
+        # Mutated binary hash -> refused
+        exe.write_bytes(b"tampered")
+        ok_hash, errs_hash = verify_codex_command(
+            cmd, {"PATH": ""}, box_verified=True, expected_program_sha256=sha
+        )
+        assert not ok_hash
+        assert any("program_changed" in e for e in errs_hash)
+
+    def test_verify_refuses_forced_login_method_and_missing_locks(self, tmp_path: Path) -> None:
+        exe = _mk_exe(tmp_path / "codex.exe")
+        cmd = build_codex_exec_command(
+            exe,
+            openai_base_url="http://127.0.0.1:12345/key",
+            cwd=tmp_path,
+            box_verified=True,
+        )
+        bad_forced = [*cmd[:-2], "-c", 'forced_login_method="chatgpt"', "--json", "-"]
+        ok, errs = verify_codex_command(bad_forced, {}, box_verified=True)
+        assert not ok
+        assert any("forced_login_method" in e for e in errs)
+
+        bad_no_agents = [x for x in cmd if x != "agents.enabled=false"]
+        ok2, _ = verify_codex_command(bad_no_agents, {}, box_verified=True)
+        assert not ok2
+
+    def test_lock_profile_hash_is_deterministic(self) -> None:
+        p1 = lock_profile("win32")
+        assert p1["sandbox_mode"] == "danger-full-access"
+        assert len(lock_profile_sha256("win32")) == 64
+
+
+class TestClassifiers:
+    """T16, T17, T22, T27."""
+
+    def test_classify_account_variants(self) -> None:
+        assert classify_account(None) == ("none", {})
+        assert classify_account({"account": None}) == ("none", {})
+        assert classify_account({"account": {"type": "chatgpt", "planType": "plus"}}) == (
+            "chatgpt",
+            {"plan_type": "plus"},
+        )
+        assert classify_account({"account": {"type": "apiKey"}}) == ("api_key", {})
+        kind, _ = classify_account({"account": {"type": "enterprise_sso"}})
+        assert kind == "unknown"
+
+    def test_t27_check_managed_context(self) -> None:
+        ok, why = check_managed_context({"requirements": None}, [{"name": "user"}], "plus")
+        assert ok and why is None
+
+        ok_team, _ = check_managed_context({}, [{"name": {"type": "sessionFlags"}}], "team")
+        assert ok_team
+
+        ok_req, why_req = check_managed_context({"requirements": {"foo": 1}}, [], "plus")
+        assert not ok_req and why_req
+
+        ok_layer, why_layer = check_managed_context({}, [{"name": "mdm"}], "plus")
+        assert not ok_layer and why_layer
+
+        ok_ent, why_ent = check_managed_context({}, [], "enterprise")
+        assert not ok_ent and why_ent
+
+        ok_biz, why_biz = check_managed_context({}, [], "business")
+        assert not ok_biz and why_biz
+
+    def test_check_effective_locks(self) -> None:
+        good = {
+            "config": {
+                "approval_policy": "never",
+                "web_search": "disabled",
+                "project_doc_max_bytes": 0,
+                "project_root_markers": [],
+                "agents": {"enabled": False},
+                "model": "gpt-6.2-sol",
+                "model_reasoning_effort": "medium",
+                "features": {f: False for f in DISABLED_FEATURES},
+            }
+        }
+        assert check_effective_locks(good) == (True, [])
+
+        bad = {"config": {**good["config"], "agents": {"enabled": True}}}
+        ok, errs = check_effective_locks(bad)
+        assert not ok and any("agents.enabled" in e for e in errs)
+
+
+class TestGate1AndGate2:
+    """T9 and T14 pure gate tests."""
+
+    def _event(self, item: dict) -> str:
+        return json.dumps({"type": "item.completed", "item": item})
+
+    def test_t9_first_read_positive_and_negative_cases(self, tmp_path: Path) -> None:
+        patch = "diff --git a/x.py b/x.py\n+print('tiếng Việt')\n"
+        spec = write_first_read(tmp_path, candidate_patch_text=patch)
+        assert spec is not None
+        assert spec.path.is_file()
+        assert spec.expected_content.startswith(f"READ-PROOF {spec.secret}\n")
+
+        # Valid cmd.exe prefix alongside a failed command
+        log_ok = "\n".join(
+            [
+                self._event(
+                    {
+                        "type": "command_execution",
+                        "command": "dir",
+                        "exit_code": 1,
+                        "aggregated_output": "err",
+                    }
+                ),
+                self._event(
+                    {
+                        "type": "command_execution",
+                        "command": f'"C:\\Windows\\System32\\cmd.exe" /c \'{spec.command}\'',
+                        "exit_code": 0,
+                        "aggregated_output": spec.expected_content.replace("\n", "\r\n"),
+                    }
+                ),
+            ]
+        )
+        assert check_first_read(log_ok, spec.command, spec.expected_content) == (True, None)
+
+        # Valid PowerShell prefix
+        log_ps = self._event(
+            {
+                "type": "command_execution",
+                "command": f"powershell.exe -Command 'cmd /d /c {spec.command}'",
+                "exit_code": 0,
+                "aggregated_output": spec.expected_content,
+            }
+        )
+        assert check_first_read(log_ps, spec.command, spec.expected_content) == (True, None)
+
+        # Negative: mixed command
+        log_mixed = self._event(
+            {
+                "type": "command_execution",
+                "command": f"{spec.command} && dir",
+                "exit_code": 0,
+                "aggregated_output": spec.expected_content,
+            }
+        )
+        assert check_first_read(log_mixed, spec.command, spec.expected_content)[0] is False
+
+        # Negative: unique name mentioned, lines from another file (no secret)
+        log_no_secret = self._event(
+            {
+                "type": "command_execution",
+                "command": spec.command,
+                "exit_code": 0,
+                "aggregated_output": patch,
+            }
+        )
+        assert check_first_read(log_no_secret, spec.command, spec.expected_content)[0] is False
+
+        # Negative: truncated output
+        log_cut = self._event(
+            {
+                "type": "command_execution",
+                "command": spec.command,
+                "exit_code": 0,
+                "aggregated_output": spec.expected_content[:-5],
+            }
+        )
+        assert check_first_read(log_cut, spec.command, spec.expected_content)[0] is False
+
+        # Negative: failed exit code
+        log_fail = self._event(
+            {
+                "type": "command_execution",
+                "command": spec.command,
+                "exit_code": 1,
+                "aggregated_output": spec.expected_content,
+            }
+        )
+        assert check_first_read(log_fail, spec.command, spec.expected_content)[0] is False
+
+        # Binary-only / empty -> None
+        assert write_first_read(tmp_path, candidate_patch_text="") is None
+
+        # 8 KB truncation at line boundary
+        big = ("line-1234567890\n") * 1000
+        spec_big = write_first_read(tmp_path, candidate_patch_text=big)
+        assert spec_big is not None
+        assert len(spec_big.expected_content.encode("utf-8")) <= 8192 + 64
+
+    def test_t14_find_forbidden_and_unclassified_items(self) -> None:
+        ok_log = "\n".join(
+            [
+                self._event({"type": "command_execution", "command": "type x"}),
+                self._event({"type": "agent_message", "text": "hi"}),
+                self._event({"type": "reasoning", "text": "hmm"}),
+                self._event({"type": "tool_call", "tool": "exec"}),
+            ]
+        )
+        assert find_forbidden_items(ok_log) == (True, None, None)
+
+        for bad_type in (
+            "collab_tool_call",
+            "sub_agent_activity",
+            "mcp_tool_call",
+            "web_search",
+            "file_change",
+        ):
+            ok, status, reason = find_forbidden_items(self._event({"type": bad_type}))
+            assert not ok and status == "BLOCKED" and "forbidden_tool_used" in str(reason)
+
+        ok_tc, status_tc, _ = find_forbidden_items(
+            self._event({"type": "tool_call", "tool": "spawn_agent"})
+        )
+        assert not ok_tc and status_tc == "BLOCKED"
+
+        ok_unk, status_unk, reason_unk = find_forbidden_items(
+            self._event({"type": "mystery_future_tool"})
+        )
+        assert not ok_unk and status_unk == "BLOCKED_INFRA" and "unclassified_item" in str(reason_unk)
