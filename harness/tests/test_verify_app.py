@@ -487,20 +487,13 @@ def test_policy_consumers_fail_closed_on_excluded_models_and_corrupt_policy(
         )
         assert rec["conclusion"] == "BLOCKED"
 
-    base_home = tmp_path / "base_codex"
-    rt = tmp_path / "rt"
-    base_home.mkdir()
-    codex_room_sync.sync_role(
-        "pass1",
-        base_home=base_home,
-        runtime_root=rt,
-        overlays_dir=OVERLAYS_DIR,
-        repo_root=repo_path,
-    )
-    assert codex_room_sync.verify_role("pass1", rt, repo_root=repo_path)["ok"] is True
+    # Policy loader succeeds on valid policy and fails closed on corrupt policy
+    pol_ok, _, pol_err = codex_room_sync.load_model_policy(repo_path, require_exists=True)
+    assert pol_ok is not None and pol_err is None
 
     (repo_path / "harness" / "model-policy.json").write_text("{corrupt", encoding="utf-8")
-    assert codex_room_sync.verify_role("pass1", rt, repo_root=repo_path)["ok"] is False
+    pol_bad, _, pol_bad_err = codex_room_sync.load_model_policy(repo_path, require_exists=True)
+    assert pol_bad is None and pol_bad_err is not None
 
 
 

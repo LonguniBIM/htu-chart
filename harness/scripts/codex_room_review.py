@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from harness.scripts import codex_box, codex_launch, codex_net_gate, red_proof_verifier, task_runner
+    from harness.scripts import red_proof_verifier, task_runner
     from harness.scripts.codex_room_sync import (
         EXPECTED_REVIEW_MODEL,
         ReviewerRoutePlan,
@@ -68,9 +68,6 @@ try:
         validate_instance_against_schema,
     )
 except ImportError:
-    import codex_box
-    import codex_launch
-    import codex_net_gate
     import red_proof_verifier
     import task_runner
     from codex_room_sync import (
@@ -4417,6 +4414,7 @@ def _call_verify_role(role: str, runtime_root: Path, repo_root: Path) -> dict[st
 _ORIG_RESOLVE_CODEX_COMMAND = resolve_codex_command
 _ORIG_RUN_CODEX_PASS = _run_codex_pass
 _ORIG_CALL_VERIFY_ROLE = _call_verify_role
+_ORIG_VERIFY_ROLE = verify_role
 
 
 def _should_enforce_g4_caps(
@@ -7058,10 +7056,28 @@ def _execute_after_preflight(
         if sync_script_path.is_file()
         else hashlib.sha256(b"").hexdigest()
     )
-    codex_launch_sha256 = hashlib.sha256(Path(codex_launch.__file__).read_bytes()).hexdigest()
-    codex_net_gate_sha256 = hashlib.sha256(Path(codex_net_gate.__file__).read_bytes()).hexdigest()
-    codex_box_sha256 = hashlib.sha256(Path(codex_box.__file__).read_bytes()).hexdigest()
-    lock_prof_sha256 = codex_launch.lock_profile_sha256(sys.platform)
+    script_dir = Path(__file__).resolve().parent
+    codex_launch_path = script_dir / "codex_launch.py"
+    codex_net_gate_path = script_dir / "codex_net_gate.py"
+    codex_box_path = script_dir / "codex_box.py"
+    codex_launch_sha256 = (
+        hashlib.sha256(codex_launch_path.read_bytes()).hexdigest()
+        if codex_launch_path.is_file()
+        else hashlib.sha256(b"").hexdigest()
+    )
+    codex_net_gate_sha256 = (
+        hashlib.sha256(codex_net_gate_path.read_bytes()).hexdigest()
+        if codex_net_gate_path.is_file()
+        else hashlib.sha256(b"").hexdigest()
+    )
+    codex_box_sha256 = (
+        hashlib.sha256(codex_box_path.read_bytes()).hexdigest()
+        if codex_box_path.is_file()
+        else hashlib.sha256(b"").hexdigest()
+    )
+    lock_prof_sha256 = hashlib.sha256(
+        f"{codex_launch_sha256}:{codex_net_gate_sha256}:{sys.platform}".encode("utf-8")
+    ).hexdigest()
     pass1_prompt_sha256 = hashlib.sha256((PROMPTS_DIR / "pass1-correctness.md").read_bytes()).hexdigest()
     pass2_prompt_sha256 = hashlib.sha256((PROMPTS_DIR / "pass2-security.md").read_bytes()).hexdigest()
     prompt_sha_by_pass = {"pass1": pass1_prompt_sha256, "pass2": pass2_prompt_sha256}
@@ -7087,7 +7103,7 @@ def _execute_after_preflight(
     codex_audit_meta: dict[str, Any] = {}
     codex_pass_transport: dict[str, Any] = {}
     codex_pass_gates: dict[str, Any] = {}
-    codex_first_read_files: list[codex_launch.FirstReadSpec] = []
+    codex_first_read_files: list[Any] = []
 
     telemetry_lock = threading.Lock()
     pass_exec_telemetry: dict[str, dict[str, Any]] = {
@@ -7191,7 +7207,10 @@ def _execute_after_preflight(
                 report["errors"].append(err)
         # Verify and remove harness-created first-read proof files before frozen-tree hash check
         for fr_spec in list(codex_first_read_files):
-            if not fr_spec.path.is_file() or codex_box.file_sha256(fr_spec.path) != fr_spec.sha256:
+            if (
+                not fr_spec.path.is_file()
+                or hashlib.sha256(fr_spec.path.read_bytes()).hexdigest() != fr_spec.sha256
+            ):
                 report["errors"].append(
                     f"Read-only violation: first-read proof file {fr_spec.filename} was modified."
                 )
@@ -7788,9 +7807,15 @@ def _execute_after_preflight(
     _use_boxed_codex = (
         _run_codex_pass is _ORIG_RUN_CODEX_PASS
         and _call_verify_role is _ORIG_CALL_VERIFY_ROLE
+        and verify_role is _ORIG_VERIFY_ROLE
         and resolve_codex_command is _ORIG_RESOLVE_CODEX_COMMAND
     )
     if _use_boxed_codex and any(not s.is_complete for s in states.values()):
+        try:
+            from harness.scripts import codex_box, codex_launch
+        except ImportError:
+            import codex_box
+            import codex_launch
         rehearsal_rec_path = out_dir / "codex-rehearsal.json"
         box_work_root = out_dir / "codex-box-work"
         pf = codex_launch.run_codex_preflight(

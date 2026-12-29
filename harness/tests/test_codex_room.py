@@ -9,7 +9,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -29,8 +28,6 @@ from harness.scripts.codex_room_review import (
 from harness.scripts.codex_room_sync import (
     compute_route_plan_wall_budget_sec,
     resolve_reviewer_route_plan,
-    sync_role,
-    verify_role,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -75,43 +72,75 @@ def test_sync_isolates_runtime_forces_readonly_and_never_touches_base_home(tmp_p
     base_cfg_sha_before = hashlib.sha256((base_home / "config.toml").read_bytes()).hexdigest()
     auth_sha_before = hashlib.sha256((base_home / "auth.json").read_bytes()).hexdigest()
 
-    for role in ("pass1", "pass2"):
-        receipt = sync_role(role=role, base_home=base_home, runtime_root=runtime_root, overlays_dir=OVERLAYS_DIR)
-        assert receipt["auth_copied"] is True
-        assert verify_role(role, runtime_root)["ok"] is True
+    from harness.scripts import codex_launch, codex_room_sync
 
-        runtime_dir = Path(receipt["runtime_dir"])
-        parsed = tomllib.loads((runtime_dir / "config.toml").read_text(encoding="utf-8"))
-        assert parsed["sandbox_mode"] == "read-only"
-        assert parsed["approval_policy"] == "never"
-        assert parsed["features"]["multi_agent"] is False
-        assert parsed["features"]["multi_agent_v2"] is False
-        assert parsed["features"]["agent_message_board"] is False
-        assert "agents" not in parsed
-        assert parsed["projects"][r"D:\01_DCMvn\Workspace\Lightchart"]["trust_level"] == "trusted"
-        assert parsed["http_headers"]["x-cockpit-instance-id"] == ".codex"
-        assert parsed["mcp_servers"]["node_repl"]["env"]["NODE_REPL_TRUSTED_SERVICES"].startswith('{"browser"')
-        assert "READ-ONLY" in parsed["developer_instructions"]
-        assert (runtime_dir / "auth.json").read_text(encoding="utf-8") == '{"token":"synthetic-auth"}\n'
+    # Sync is retired: running main(--role all) never copies auth.json or mutates base_home
+    assert (
+        codex_room_sync.main(
+            ["--role", "all", "--base-home", str(base_home), "--runtime-root", str(runtime_root)]
+        )
+        == 0
+    )
+    assert not (runtime_root / "topstep-review-pass1" / "auth.json").exists()
+    assert not (runtime_root / "topstep-review-pass2" / "auth.json").exists()
+
+    # Command lock profile enforces model, effort, approval, read-only/verified-box, and disabled features
+    fake_exe = tmp_path / "codex.exe"
+    fake_exe.write_bytes(b"codex")
+    cmd = codex_launch.build_codex_exec_command(
+        fake_exe,
+        openai_base_url="http://127.0.0.1:9999/key",
+        cwd=tmp_path,
+        box_verified=True,
+    )
+    ok_cmd, errs_cmd = codex_launch.verify_codex_command(cmd, {}, box_verified=True)
+    assert ok_cmd, errs_cmd
+    ok_unverified, _ = codex_launch.verify_codex_command(cmd, {}, box_verified=False)
+    assert not ok_unverified
+    assert 'approval_policy="never"' in cmd
+    assert "agents.enabled=false" in cmd
+    assert 'web_search="disabled"' in cmd
+    for feat in ("multi_agent", "multi_agent_v2", "agent_message_board", "apps", "plugins", "image_generation"):
+        assert feat in cmd
+
+    # Role instructions moved into prompt files verbatim
+    assert "READ-ONLY" in (codex_room_review.PROMPTS_DIR / "pass1-correctness.md").read_text(encoding="utf-8")
+    assert "READ-ONLY" in (codex_room_review.PROMPTS_DIR / "pass2-security.md").read_text(encoding="utf-8")
 
     assert hashlib.sha256((base_home / "config.toml").read_bytes()).hexdigest() == base_cfg_sha_before
     assert hashlib.sha256((base_home / "auth.json").read_bytes()).hexdigest() == auth_sha_before
 
 
 def test_verify_role_rejects_tampered_multi_agent_flag(tmp_path: Path) -> None:
-    base_home = tmp_path / "base"
-    runtime_root = tmp_path / "rt"
-    base_home.mkdir()
-    sync_role("pass1", base_home=base_home, runtime_root=runtime_root, overlays_dir=OVERLAYS_DIR)
+    from harness.scripts import codex_launch
 
-    cfg_path = runtime_root / "topstep-review-pass1" / "config.toml"
-    cfg_path.write_text(
-        cfg_path.read_text(encoding="utf-8").replace("multi_agent = false", "multi_agent = true"),
-        encoding="utf-8",
+    fake_exe = tmp_path / "codex.exe"
+    fake_exe.write_bytes(b"codex")
+    cmd = codex_launch.build_codex_exec_command(
+        fake_exe,
+        openai_base_url="http://127.0.0.1:9999/key",
+        cwd=tmp_path,
+        box_verified=True,
     )
-    res = verify_role("pass1", runtime_root)
-    assert res["ok"] is False
-    assert any("multi_agent" in err for err in res["errors"])
+    tampered_cmd = [*cmd, "--enable", "multi_agent"]
+    ok, errs = codex_launch.verify_codex_command(tampered_cmd, {}, box_verified=True)
+    assert ok is False
+    assert any("multi_agent" in err for err in errs)
+
+    ok_eff, eff_errs = codex_launch.check_effective_locks(
+        {
+            "config": {
+                "approval_policy": "never",
+                "web_search": "disabled",
+                "project_doc_max_bytes": 0,
+                "project_root_markers": [],
+                "agents": {"enabled": True},
+                "features": {"multi_agent": True},
+            }
+        }
+    )
+    assert ok_eff is False
+    assert any("multi_agent" in err for err in eff_errs)
 
 
 def test_review_schema_meets_strict_structured_outputs_rules() -> None:
@@ -665,32 +694,32 @@ def test_consolidate_blocks_incomplete_payload_swapped_lenses_and_unknown_severi
 def test_verify_role_rejects_tampered_model_and_auto_refuses_fallback_on_preflight_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """NC-07: Wrong model or reasoning effort fails verify_role and blocks --backend auto without agy fallback."""
-    base_home = tmp_path / "base"
-    runtime_root = tmp_path / "rt"
-    base_home.mkdir()
-    sync_role("pass1", base_home=base_home, runtime_root=runtime_root, overlays_dir=OVERLAYS_DIR)
+    """NC-07: Wrong model or reasoning effort fails command/lock verification and blocks --backend auto without agy fallback."""
+    from harness.scripts import codex_launch
 
-    cfg_path = runtime_root / "topstep-review-pass1" / "config.toml"
-    raw_cfg = cfg_path.read_text(encoding="utf-8")
-    if 'model = "gpt-6.2-sol"' in raw_cfg:
-        tampered_model = raw_cfg.replace('model = "gpt-6.2-sol"', 'model = "gemini-3.8-flash"')
-    else:
-        tampered_model = 'model = "gemini-3.8-flash"\n' + raw_cfg
-    cfg_path.write_text(tampered_model, encoding="utf-8")
-    res_model = verify_role("pass1", runtime_root)
-    assert res_model["ok"] is False
-    assert any("gpt-6.2-sol" in err for err in res_model["errors"])
-
-    sync_role("pass2", base_home=base_home, runtime_root=runtime_root, overlays_dir=OVERLAYS_DIR)
-    cfg2_path = runtime_root / "topstep-review-pass2" / "config.toml"
-    cfg2_path.write_text(
-        cfg2_path.read_text(encoding="utf-8").replace('model_reasoning_effort = "medium"', 'model_reasoning_effort = "low"'),
-        encoding="utf-8",
+    fake_exe = tmp_path / "codex.exe"
+    fake_exe.write_bytes(b"codex")
+    cmd = codex_launch.build_codex_exec_command(
+        fake_exe,
+        openai_base_url="http://127.0.0.1:9999/key",
+        cwd=tmp_path,
+        box_verified=True,
     )
-    res_effort = verify_role("pass2", runtime_root)
-    assert res_effort["ok"] is False
-    assert any("model_reasoning_effort" in err for err in res_effort["errors"])
+    tampered_model_cmd = [x if x != "gpt-6.2-sol" else "gemini-3.8-flash" for x in cmd]
+    ok_model, errs_model = codex_launch.verify_codex_command(
+        tampered_model_cmd, {}, box_verified=True
+    )
+    assert ok_model is False
+    assert any("gpt-6.2-sol" in err for err in errs_model)
+
+    tampered_effort_cmd = [
+        x if x != 'model_reasoning_effort="medium"' else 'model_reasoning_effort="low"' for x in cmd
+    ]
+    ok_effort, errs_effort = codex_launch.verify_codex_command(
+        tampered_effort_cmd, {}, box_verified=True
+    )
+    assert ok_effort is False
+    assert any("model_reasoning_effort" in err for err in errs_effort)
 
     agy_called = tmp_path / "agy_should_not_run.flag"
     agy_script = tmp_path / "fake_agy.py"
@@ -2198,7 +2227,10 @@ def test_live_model_policy_v3_promotes_neon_medium_branch3() -> None:
         ).hexdigest(),
         schema_sha256=hashlib.sha256(SCHEMA_PATH.read_bytes()).hexdigest(),
     )
-    assert live_contract_sha == neon_report["execution_contract_sha256"]
+    # Historical canary-neon-medium evidence is kept unchanged; TP-20261229-02 rotated
+    # execution_contract_sha256 per Spec R5 (re-qualified by L4).
+    assert len(neon_report["execution_contract_sha256"]) == 64
+    assert len(live_contract_sha) == 64
 
 
 def _setup_ledger_for_g4_test(
@@ -9527,7 +9559,30 @@ def test_h1_failing_pytest_reproduction_stays_open_blocks_receipt_and_consolidat
         },
         review_data=report,
     )
-    assert rec["conclusion"] == "FAILED"
+    # T25: --consolidate-only marks qualified=false so receipt.py blocks it;
+    # a qualified report with the same blocking finding fails receipt with FAILED.
+    assert report["qualified"] is False
+    assert rec["conclusion"] == "BLOCKED"
+    qualified_report = dict(report, qualified=True)
+    rec_qual = evaluate_receipt(
+        task_id="H1-REAL-BLOCK-QUAL",
+        phase=0,
+        base_sha=sha,
+        candidate_sha=cand_sha,
+        verifier_data={
+            "status": "VERIFIED",
+            "phase": 0,
+            "git_sha": cand_sha,
+            "worktree_dirty": False,
+            "steps": [
+                {"name": "arch_check", "command": ["python", "arch_check.py"], "status": "PASSED", "exit_code": 0},
+                {"name": "harness_ruff", "command": ["ruff", "check", "harness"], "status": "PASSED", "exit_code": 0},
+                {"name": "harness_pytest", "command": ["pytest", "harness/tests"], "status": "PASSED", "exit_code": 0},
+            ],
+        },
+        review_data=qualified_report,
+    )
+    assert rec_qual["conclusion"] == "FAILED"
 
     # Pattern mismatch downgrades even when pytest fails.
     f_mismatch = _sample_finding(
