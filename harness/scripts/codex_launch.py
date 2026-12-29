@@ -952,6 +952,7 @@ class LoginHelper:
         self._req_id = 0
         self._call_lock = threading.RLock()
         self.renew_calls = 0
+        self.pinned_home: str | None = None
 
     def start(self, *, use_gate_base_url: bool = True) -> dict[str, Any]:
         gate_base = f"http://127.0.0.1:{self.gate.port}/backend-api"
@@ -1032,7 +1033,27 @@ class LoginHelper:
     def renew_auth_header(self) -> tuple[str, str] | None:
         with self._call_lock:
             self.renew_calls += 1
-            self.call("account/read", {"refreshToken": True})
+            acct_res = self.call("account/read", {"refreshToken": True})
+            if isinstance(acct_res, dict) and "_error" in acct_res:
+                err_msg = str((acct_res.get("_error") or {}).get("message", ""))
+                if "HTTPS origin" in err_msg:
+                    meta_env, _ = build_child_env(self.env, pinned_home=self.pinned_home)
+                    meta_helper = LoginHelper(
+                        self.command_prefix,
+                        env=meta_env,
+                        credentials_store=self.credentials_store,
+                        extra_lock_args=self.extra_lock_args,
+                        timeout_sec=self.timeout_sec,
+                    )
+                    try:
+                        meta_helper.start(use_gate_base_url=False)
+                        retry_res = meta_helper.call("account/read", {"refreshToken": True})
+                        if isinstance(retry_res, dict) and "_error" in retry_res:
+                            return None
+                    finally:
+                        meta_helper.close()
+                else:
+                    return None
             return self.capture_auth_header()
 
     def close(self) -> None:
@@ -1553,6 +1574,9 @@ def run_codex_preflight(
         )
         try:
             init_res = helper.start()
+            helper.pinned_home = (
+                str(init_res.get("codexHome") or init_res.get("codex_home") or "").strip() or None
+            )
             acct_res = helper.call("account/read")
             if (
                 isinstance(acct_res, dict)

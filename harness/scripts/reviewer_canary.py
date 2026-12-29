@@ -668,6 +668,16 @@ def _evaluate_case(
                 g = pg.get(pn) if isinstance(pg, dict) else None
                 if not isinstance(g, dict) or g.get("gate1_ok") is not True or g.get("gate2_ok") is not True:
                     failure_reasons.append(f"Codex pass {pn} failed Gate 1 or Gate 2: {g!r}")
+            raw_overlap = (
+                pass_telemetry.get("pass_overlap_observed")
+                if isinstance(pass_telemetry, dict)
+                else None
+            )
+            pass_overlap_observed = raw_overlap if isinstance(raw_overlap, bool) else None
+            if pass_overlap_observed is not expected_parallel:
+                failure_reasons.append(
+                    f"Expected pass_overlap_observed == {expected_parallel!r}, got {raw_overlap!r}"
+                )
         else:
             if p1_wire_model != candidate_model:
                 failure_reasons.append(

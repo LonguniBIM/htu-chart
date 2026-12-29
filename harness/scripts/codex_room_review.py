@@ -7890,6 +7890,7 @@ def _execute_after_preflight(
                     _mark_pool_exhausted(primary_route.model, backend_name="codex")
                     if args.backend == "codex":
                         return _release_pre_dispatch_and_exit("BLOCKED_INFRA", "quota_exhausted", rl_reason)
+                    _flush_pending_reused_writes()
                     fallback_reason = rl_reason
                     codex_prefix = None
                     if login_helper is not None:
@@ -7945,6 +7946,8 @@ def _execute_after_preflight(
                     if not real_exe_path.is_file() or codex_box.file_sha256(real_exe_path) != prog_sha:
                         return pn, None, "BLOCKED_INFRA", "program_changed"
 
+                    t_start_utc = datetime.now(timezone.utc).isoformat()
+                    t_start_mono = time.monotonic()
                     launch_res = codex_launch.run_boxed_codex_launch(
                         work_root=box_work_root / pn,
                         codex_dir=real_exe_path.parent,
@@ -7964,6 +7967,16 @@ def _execute_after_preflight(
                         python_copy_exe=shared_py,
                         timeout_sec=float(args.timeout or DEFAULT_PASS_TIMEOUT_SEC),
                     )
+                    t_end_mono = time.monotonic()
+                    t_end_utc = datetime.now(timezone.utc).isoformat()
+                    with telemetry_lock:
+                        t_entry = pass_exec_telemetry[pn]
+                        t_entry["attempt_count"] += 1
+                        t_entry["start_ts_utc"] = t_start_utc
+                        t_entry["end_ts_utc"] = t_end_utc
+                        t_entry["duration_seconds"] = round(max(0.0, t_end_mono - t_start_mono), 6)
+                        t_entry["wire_model"] = primary_route.model
+                        t_entry["_intervals"].append((t_start_mono, t_end_mono))
                     raw_jsonl.write_text(launch_res.raw_output, encoding="utf-8")
                     stderr_log.write_text("", encoding="utf-8")
                     codex_pass_transport[pn] = launch_res.transport

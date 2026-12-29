@@ -692,7 +692,10 @@ def test_p1006_run_canary_codex_expected_parallel_uses_primary(
             {
                 "excluded_model_prefixes": list(codex_room_sync.MANDATORY_EXCLUDED_MODEL_PREFIXES),
                 "roles": {
-                    "independent_reviewer": {"primary": "gpt-6.2-sol", "parallel_passes": True},
+                    "independent_reviewer_primary": {
+                        "model": "gpt-6.2-sol",
+                        "parallel_passes": True,
+                    },
                     "independent_reviewer_fallbacks": {
                         "qualified_routes": ["gemini-4-neon-medium"],
                         "route_settings": {
@@ -726,3 +729,105 @@ def test_p1006_run_canary_codex_expected_parallel_uses_primary(
     assert rc == 0
     assert summary["expected_parallel"] is True
     assert summary["pass_overlap_observed"] is True
+
+
+def test_p103_evaluate_case_codex_sets_pass_overlap_observed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-03: real _evaluate_case populates pass_overlap_observed for backend='codex'."""
+    import subprocess
+
+    from harness.scripts import codex_room_sync, reviewer_canary
+
+    pol = tmp_path / "policy.json"
+    pol.write_text(
+        json.dumps(
+            {
+                "excluded_model_prefixes": list(codex_room_sync.MANDATORY_EXCLUDED_MODEL_PREFIXES),
+                "roles": {
+                    "independent_reviewer_primary": {
+                        "model": "gpt-6.2-sol",
+                        "parallel_passes": True,
+                    },
+                    "independent_reviewer_fallbacks": {
+                        "qualified_routes": ["gemini-4-neon-medium"],
+                        "route_settings": {
+                            "gemini-4-neon-medium": {"parallel_passes": False}
+                        },
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    overlap_state = {"val": True}
+    orig_run_managed = reviewer_canary.run_managed_cmd
+    dummy_script = tmp_path / "dummy.py"
+
+    def _fake_cmd(cmd, **kw):
+        if str(dummy_script) not in cmd:
+            return orig_run_managed(cmd, **kw)
+        out_idx = cmd.index("--out-dir") + 1
+        out_dir = Path(cmd[out_idx])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "pass1.json").write_text(json.dumps({"findings": []}), encoding="utf-8")
+        (out_dir / "pass2.json").write_text(json.dumps({"findings": []}), encoding="utf-8")
+        (out_dir / "consolidated-review.json").write_text(
+            json.dumps(
+                {
+                    "review_backend": "codex",
+                    "qualified": True,
+                    "passes_completed": 2,
+                    "independent_contexts": True,
+                    "errors": [],
+                    "frozen_tree_sha256": "b" * 64,
+                    "execution_contract_sha256": "c" * 64,
+                    "consolidated_findings": [],
+                    "unsupported_count": 0,
+                    "review_gate_status": "PASSED",
+                    "blocking_open_count": 0,
+                    "pass_gates": {
+                        "pass1": {"gate1_ok": True, "gate2_ok": True},
+                        "pass2": {"gate1_ok": True, "gate2_ok": True},
+                    },
+                    "pass_telemetry": {
+                        "pass_overlap_observed": overlap_state["val"],
+                        "pass1": {"wire_model": "gpt-6.2-sol"},
+                        "pass2": {"wire_model": "gpt-6.2-sol"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(reviewer_canary, "run_managed_cmd", _fake_cmd)
+    case1 = next(c for c in reviewer_canary.CANARY_CASES if c.expected_status == "PASSED")
+    res_ok = reviewer_canary._evaluate_case(
+        case1,
+        candidate_model="gpt-6.2-sol",
+        out_dir=tmp_path / "ok",
+        review_script=tmp_path / "dummy.py",
+        timeout_sec=30,
+        idle_timeout_sec=10,
+        candidate_policy=pol,
+        backend="codex",
+    )
+    assert res_ok["passed"] is True
+    assert res_ok["pass_overlap_observed"] is True
+
+    overlap_state["val"] = False
+    res_bad = reviewer_canary._evaluate_case(
+        case1,
+        candidate_model="gpt-6.2-sol",
+        out_dir=tmp_path / "bad",
+        review_script=tmp_path / "dummy.py",
+        timeout_sec=30,
+        idle_timeout_sec=10,
+        candidate_policy=pol,
+        backend="codex",
+    )
+    assert res_bad["passed"] is False
+    assert res_bad["pass_overlap_observed"] is False
+    assert any("pass_overlap_observed" in r for r in res_bad["failure_reasons"])

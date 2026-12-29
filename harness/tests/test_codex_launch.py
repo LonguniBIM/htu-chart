@@ -524,3 +524,78 @@ def test_checked_home_label_extracts_ai_quota_account_folder_with_generation_sub
     )
     assert _checked_home_label(r"C:\Users\u\.codex") == "default"
     assert _checked_home_label(None) == "default"
+
+
+def test_p101_login_helper_renew_handles_https_origin_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-01: renew_auth_header retries on HTTPS origin error via use_gate_base_url=False and returns None on other errors."""
+    from harness.scripts import codex_launch
+
+    calls: list[tuple[bool, str]] = []
+
+    class _FakeGate:
+        def __init__(self, *a, **kw) -> None:
+            self.port = 12345
+            self.captured_auth_header = None
+
+        def close(self) -> None:
+            return None
+
+    orig_init = codex_launch.LoginHelper.__init__
+
+    def _fake_init(self, command_prefix, **kw) -> None:
+        self.command_prefix = list(command_prefix)
+        self.env = dict(kw.get("env") or {})
+        self.credentials_store = kw.get("credentials_store")
+        self.extra_lock_args = list(kw.get("extra_lock_args") or [])
+        self.timeout_sec = kw.get("timeout_sec", 20.0)
+        self.gate = _FakeGate()
+        self.proc = None
+        self._call_lock = __import__("threading").RLock()
+        self.renew_calls = 0
+        self.pinned_home = None
+        self._use_gate = True
+
+    def _fake_start(self, *, use_gate_base_url: bool = True):
+        self._use_gate = use_gate_base_url
+        calls.append((use_gate_base_url, "start"))
+        return {}
+
+    mode = {"case": "https"}
+
+    def _fake_call(self, method: str, params=None, *, timeout=None):
+        calls.append((self._use_gate, method))
+        if method == "account/read":
+            if mode["case"] == "https" and self._use_gate:
+                return {
+                    "_error": {
+                        "code": -32603,
+                        "message": "workspace backend must use an HTTPS origin without credentials",
+                    }
+                }
+            if mode["case"] == "other_err":
+                return {"_error": {"code": -32600, "message": "refresh token was revoked"}}
+            return {"account": {"type": "chatgpt"}}
+        if method == "account/rateLimits/read" and self._use_gate:
+            self.gate.captured_auth_header = ("Bearer NEW-TOK", "acct-1")
+        return {}
+
+    monkeypatch.setattr(codex_launch.LoginHelper, "__init__", _fake_init)
+    monkeypatch.setattr(codex_launch.LoginHelper, "start", _fake_start)
+    monkeypatch.setattr(codex_launch.LoginHelper, "call", _fake_call)
+    monkeypatch.setattr(codex_launch.LoginHelper, "close", lambda self: None)
+
+    h = codex_launch.LoginHelper(["codex.exe"], env={"PATH": ""})
+    h.pinned_home = str(tmp_path)
+    hdr = h.renew_auth_header()
+    assert hdr == ("Bearer NEW-TOK", "acct-1")
+    assert (False, "start") in calls
+    assert (False, "account/read") in calls
+    assert (True, "account/rateLimits/read") in calls
+
+    mode["case"] = "other_err"
+    calls.clear()
+    assert h.renew_auth_header() is None
+    assert (False, "start") not in calls
+    _ = orig_init

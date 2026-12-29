@@ -371,8 +371,12 @@ def cleanup_stale_containers(*, exclude_names: set[str] | None = None) -> dict[s
                     continue
             finally:
                 _advapi32.FreeSid(sid_ptr)
-        if _userenv.DeleteAppContainerProfile(name) == 0:
-            removed += 1
+        with _ACTIVE_BOX_LOCK:
+            if name in _ACTIVE_BOX_NAMES:
+                skipped += 1
+                continue
+            if _userenv.DeleteAppContainerProfile(name) == 0:
+                removed += 1
     return {"removed": removed, "skipped_active": skipped}
 
 
