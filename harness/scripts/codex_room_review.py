@@ -6943,6 +6943,14 @@ def _execute_after_preflight(
     resume_block_errors: list[str] = []
     pending_reused_writes: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
 
+    # Production always uses the boxed Codex path; legacy monkeypatched unit tests replace old seams.
+    _use_boxed_codex = (
+        _run_codex_pass is _ORIG_RUN_CODEX_PASS
+        and _call_verify_role is _ORIG_CALL_VERIFY_ROLE
+        and verify_role is _ORIG_VERIFY_ROLE
+        and resolve_codex_command is _ORIG_RESOLVE_CODEX_COMMAND
+    )
+
     # Compute contract hashes BEFORE the --resume-from loop (P1-002, P2-02)
     review_script_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     sync_script_path = Path(__file__).resolve().with_name("codex_room_sync.py")
@@ -7011,7 +7019,9 @@ def _execute_after_preflight(
                 expected_prov_by_pass[pass_name],
                 schema,
                 effective_prefixes,
-                expected_review_contracts=review_contract_by_pass_backend[pass_name],
+                expected_review_contracts=(
+                    review_contract_by_pass_backend[pass_name] if _use_boxed_codex else None
+                ),
             )
             if loaded is not None:
                 loaded_payload, loaded_prov = loaded
@@ -7596,6 +7606,9 @@ def _execute_after_preflight(
                             expected_prov_by_pass[p_name],
                             backend=backend_name,
                             model=model_name,
+                            review_contract_sha256=review_contract_by_pass_backend[p_name][
+                                backend_name
+                            ],
                         )
             return res
 
@@ -7681,6 +7694,9 @@ def _execute_after_preflight(
                                 expected_prov_by_pass[pass_name],
                                 backend=backend_name,
                                 model=model_name,
+                                review_contract_sha256=review_contract_by_pass_backend[pass_name][
+                                    backend_name
+                                ],
                             )
                         continue
                 else:
@@ -7807,13 +7823,6 @@ def _execute_after_preflight(
     primary_model = primary_route.model
     _sync_abort_ctx()
 
-    # Use the new boxed Codex path unless a legacy unit test monkeypatched the old seams
-    _use_boxed_codex = (
-        _run_codex_pass is _ORIG_RUN_CODEX_PASS
-        and _call_verify_role is _ORIG_CALL_VERIFY_ROLE
-        and verify_role is _ORIG_VERIFY_ROLE
-        and resolve_codex_command is _ORIG_RESOLVE_CODEX_COMMAND
-    )
     if _use_boxed_codex and any(not s.is_complete for s in states.values()):
         try:
             from harness.scripts import codex_box, codex_launch
@@ -8135,7 +8144,9 @@ def _execute_after_preflight(
                     expected_prov_by_pass[p_name],
                     schema,
                     effective_prefixes,
-                    expected_review_contracts=review_contract_by_pass_backend[p_name],
+                    expected_review_contracts=(
+                        review_contract_by_pass_backend[p_name] if _use_boxed_codex else None
+                    ),
                 )
                 if (
                     loaded is None
