@@ -132,7 +132,9 @@ def format_sse(event: dict[str, Any]) -> bytes:
 
 def guard_script(script: str, mark: str) -> str:
     """Wrap a model exec script with the S4 AsyncFunction-isolated capability guard."""
-    pragma_match = re.match(r"[ \t]*// @exec:[^\r\n]*\n", script)
+    # Exclude all ECMA-262 LineTerminator chars (\r, \n, U+2028, U+2029) so a
+    # single-line // @exec: pragma can never terminate early and run code before the guard.
+    pragma_match = re.match(r"[ \t]*// @exec:[^\r\n\u2028\u2029]*\n", script)
     pragma = pragma_match.group(0) if pragma_match else ""
     body_json = json.dumps('"use strict";\n' + script[len(pragma) :])
     return (

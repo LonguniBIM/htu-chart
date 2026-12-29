@@ -401,6 +401,14 @@ class TestNetGateEnforcement:
         assert "shell:'cmd.exe'" in out
         assert "G4-MARK" in out
 
+    @pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\r"])
+    def test_guard_script_rejects_line_terminator_pragma_injection(self, sep: str) -> None:
+        """P2-01: ECMA-262 line terminators in // @exec: pragma must not escape before the guard."""
+        script = f'// @exec: {{"timeout":5}}{sep}evilCall();\nconst x = 1;'
+        out = guard_script(script, "G4-MARK")
+        assert out.startswith("{const K="), f"Unguarded prefix leaked: {out[:80]!r}"
+        assert "evilCall()" not in out.split("AsyncFunction", 1)[0].split("await new", 1)[0]
+
     def test_check_request_pure_checks(self) -> None:
         req = _sample_request()
         th = compute_declared_tool_hash(req)
