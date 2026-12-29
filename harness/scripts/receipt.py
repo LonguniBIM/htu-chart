@@ -297,6 +297,8 @@ def _is_valid_prior_review(
     if isinstance(rev_model, str) and rev_model.strip() and is_excluded_model(rev_model, excluded_prefixes):
         return False
     passes = review_obj.get("passes_completed")
+    if review_obj.get("qualified") is False:
+        return False
     if not is_strict_int(passes) or passes < 2:
         return False
     independent = review_obj.get("independent_contexts")
@@ -483,6 +485,15 @@ def _evaluate_review_gate(
     rev_sha = review_data.get("revision_sha")
     gate_status = review_data.get("review_gate_status")
 
+    if review_data.get("qualified") is False:
+        return (
+            "BLOCKED",
+            [
+                "Review report is marked qualified=false (e.g. --consolidate-only or unqualified "
+                "codex pass) and cannot satisfy G4."
+            ],
+            {"passes_completed": passes, "revision_sha": rev_sha, "qualified": False},
+        )
     if not is_strict_int(passes) or passes < 2:
         return "BLOCKED", [f"Review gate requires integer passes_completed >= 2, got {passes!r}."], {"passes_completed": passes}
     if not is_strict_bool(independent) or independent is not True:

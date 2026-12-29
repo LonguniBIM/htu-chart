@@ -7290,3 +7290,25 @@ def test_h2_round2_receipt_blocks_missing_repro_empty_events_and_csrf_secret_lea
 
 
 
+
+
+
+def test_t25_receipt_refuses_qualified_false_and_accepts_legacy_report(tmp_path: Path) -> None:
+    """Slice 3 (T25): receipt.py refuses qualified=false reports (e.g. --consolidate-only) while accepting legacy reports."""
+    from harness.scripts import receipt
+
+    sha = "a" * 40
+    legacy_report = {
+        "revision_sha": sha,
+        "passes_completed": 2,
+        "independent_contexts": True,
+        "review_gate_status": "PASSED",
+        "consolidated_findings": [],
+    }
+    st_legacy, errs_legacy, _ = receipt._evaluate_review_gate(legacy_report, sha, None, tmp_path)
+    assert st_legacy == "PASSED", errs_legacy
+
+    unqualified = dict(legacy_report, qualified=False)
+    st_unq, errs_unq, _ = receipt._evaluate_review_gate(unqualified, sha, None, tmp_path)
+    assert st_unq == "BLOCKED"
+    assert any("qualified=false" in e for e in errs_unq)

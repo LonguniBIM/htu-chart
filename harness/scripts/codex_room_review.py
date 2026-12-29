@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from harness.scripts import red_proof_verifier, task_runner
+    from harness.scripts import codex_box, codex_launch, codex_net_gate, red_proof_verifier, task_runner
     from harness.scripts.codex_room_sync import (
         EXPECTED_REVIEW_MODEL,
         ReviewerRoutePlan,
@@ -68,6 +68,9 @@ try:
         validate_instance_against_schema,
     )
 except ImportError:
+    import codex_box
+    import codex_launch
+    import codex_net_gate
     import red_proof_verifier
     import task_runner
     from codex_room_sync import (
@@ -753,6 +756,31 @@ def extract_max_transient_retries(policy: dict[str, Any] | None) -> int:
     return 1
 
 
+def compute_review_contract_sha256(
+    backend: str,
+    *,
+    review_script_sha256: str,
+    prompt_sha256: str,
+    codex_launch_sha256: str | None = None,
+    codex_net_gate_sha256: str | None = None,
+    codex_box_sha256: str | None = None,
+    lock_profile_sha256: str | None = None,
+) -> str:
+    """Return per-pass review_contract_sha256 for reuse qualification (Spec 3.7)."""
+    doc: dict[str, Any] = {
+        "backend": backend,
+        "review_script_sha256": review_script_sha256,
+        "prompt_sha256": prompt_sha256,
+    }
+    if backend == "codex":
+        doc["codex_launch_sha256"] = codex_launch_sha256 or ""
+        doc["codex_net_gate_sha256"] = codex_net_gate_sha256 or ""
+        doc["codex_box_sha256"] = codex_box_sha256 or ""
+        doc["lock_profile_sha256"] = lock_profile_sha256 or ""
+    canonical = json.dumps(doc, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def compute_execution_contract_sha256(
     backend: str,
     model: str | None,
@@ -765,9 +793,14 @@ def compute_execution_contract_sha256(
     pass1_prompt_sha256: str,
     pass2_prompt_sha256: str,
     schema_sha256: str,
+    *,
+    codex_launch_sha256: str | None = None,
+    codex_net_gate_sha256: str | None = None,
+    codex_box_sha256: str | None = None,
+    lock_profile_sha256: str | None = None,
 ) -> str:
     """Return SHA-256 hex digest of canonical JSON describing the review execution contract."""
-    contract = {
+    contract: dict[str, Any] = {
         "backend": backend,
         "model": model,
         "parallel_passes": bool(parallel_passes),
@@ -780,6 +813,14 @@ def compute_execution_contract_sha256(
         "pass2_prompt_sha256": pass2_prompt_sha256,
         "schema_sha256": schema_sha256,
     }
+    if codex_launch_sha256 is not None:
+        contract["codex_launch_sha256"] = codex_launch_sha256
+    if codex_net_gate_sha256 is not None:
+        contract["codex_net_gate_sha256"] = codex_net_gate_sha256
+    if codex_box_sha256 is not None:
+        contract["codex_box_sha256"] = codex_box_sha256
+    if lock_profile_sha256 is not None:
+        contract["lock_profile_sha256"] = lock_profile_sha256
     canonical = json.dumps(contract, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -1204,16 +1245,47 @@ def _write_pass_provenance(
     *,
     backend: str,
     model: str,
+    review_contract_sha256: str | None = None,
+    qualification: dict[str, Any] | None = None,
 ) -> Path:
-    prov_doc = {
+    prov_doc: dict[str, Any] = {
         **expected_prov,
         "backend": backend,
         "model": model,
         "completed_at_utc": datetime.now(timezone.utc).isoformat(),
     }
+    if review_contract_sha256 is not None:
+        prov_doc["review_contract_sha256"] = review_contract_sha256
+    if qualification is not None:
+        prov_doc["qualification"] = qualification
     prov_path = out_dir / f"{pass_name}.provenance.json"
     prov_path.write_text(json.dumps(prov_doc, indent=2) + "\n", encoding="utf-8")
     return prov_path
+
+
+def _is_valid_codex_qualification(qual: Any) -> bool:
+    """Validate codex pass qualification and per-pass transport proof (Spec 3.7, A4)."""
+    if not isinstance(qual, dict):
+        return False
+    if qual.get("gate1_ok") is not True or qual.get("gate2_ok") is not True:
+        return False
+    if qual.get("auth_mode") not in {"chatgpt", "apiKey"}:
+        return False
+    for sha_key in ("program_sha256", "tool_list_sha256"):
+        val = qual.get(sha_key)
+        if not isinstance(val, str) or len(val) != 64:
+            return False
+    transport = qual.get("transport")
+    if not isinstance(transport, dict) or transport.get("qualified") is not True:
+        return False
+    gate = transport.get("gate")
+    if not isinstance(gate, dict):
+        return False
+    if not isinstance(gate.get("gate_name"), str) or not gate["gate_name"]:
+        return False
+    if not is_strict_int(gate.get("forwarded")) or int(gate["forwarded"]) < 1:
+        return False
+    return True
 
 
 def _try_load_reusable_pass(
@@ -1222,6 +1294,8 @@ def _try_load_reusable_pass(
     expected_prov: dict[str, str],
     schema: dict[str, Any],
     excluded_prefixes: tuple[str, ...],
+    *,
+    expected_review_contracts: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     pass_path = source_dir / f"{pass_name}.json"
     prov_path = source_dir / f"{pass_name}.provenance.json"
@@ -1253,6 +1327,12 @@ def _try_load_reusable_pass(
         return None
     if is_excluded_model(model, excluded_prefixes):
         return None
+    if expected_review_contracts is not None:
+        want_rc = expected_review_contracts.get(backend)
+        if not want_rc or prov.get("review_contract_sha256") != want_rc:
+            return None
+        if backend == "codex" and not _is_valid_codex_qualification(prov.get("qualification")):
+            return None
     return payload, prov
 
 
@@ -4157,6 +4237,17 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--codex-route",
+        choices=("auto", "ai_quota", "native"),
+        default="auto",
+        help="Codex login route selection (auto, ai_quota, or native).",
+    )
+    parser.add_argument(
+        "--allow-api-key-login",
+        action="store_true",
+        help="Explicitly allow an API-key login for this run (blocked until handover is proven).",
+    )
+    parser.add_argument(
         "--fallback-model",
         type=str,
         default=None,
@@ -4321,6 +4412,11 @@ def _call_verify_role(role: str, runtime_root: Path, repo_root: Path) -> dict[st
     if has_kw:
         return verify_role(role, runtime_root, repo_root=repo_root)
     return verify_role(role, runtime_root)
+
+
+_ORIG_RESOLVE_CODEX_COMMAND = resolve_codex_command
+_ORIG_RUN_CODEX_PASS = _run_codex_pass
+_ORIG_CALL_VERIFY_ROLE = _call_verify_role
 
 
 def _should_enforce_g4_caps(
@@ -6685,6 +6781,7 @@ def _execute_after_preflight(
                     f"Read-only violation during reproduction in {post_label}: {post_err}"
                 )
             report["frozen_tree_sha256"] = expected_tree_hash
+            report["qualified"] = False
         except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
             err_msg = f"Invalid or unverified frozen tree in --consolidate-only: {exc}"
             print(f"[codex_room_review] BLOCKED: {err_msg}", file=sys.stderr)
@@ -6705,6 +6802,7 @@ def _execute_after_preflight(
                 "test_quality_issues": [],
                 "unverified_areas": [],
                 "errors": [err_msg],
+                "qualified": False,
             }
         finally:
             cleanup_readonly_tree(Path(tmp_dir))
@@ -6960,8 +7058,36 @@ def _execute_after_preflight(
         if sync_script_path.is_file()
         else hashlib.sha256(b"").hexdigest()
     )
+    codex_launch_sha256 = hashlib.sha256(Path(codex_launch.__file__).read_bytes()).hexdigest()
+    codex_net_gate_sha256 = hashlib.sha256(Path(codex_net_gate.__file__).read_bytes()).hexdigest()
+    codex_box_sha256 = hashlib.sha256(Path(codex_box.__file__).read_bytes()).hexdigest()
+    lock_prof_sha256 = codex_launch.lock_profile_sha256(sys.platform)
     pass1_prompt_sha256 = hashlib.sha256((PROMPTS_DIR / "pass1-correctness.md").read_bytes()).hexdigest()
     pass2_prompt_sha256 = hashlib.sha256((PROMPTS_DIR / "pass2-security.md").read_bytes()).hexdigest()
+    prompt_sha_by_pass = {"pass1": pass1_prompt_sha256, "pass2": pass2_prompt_sha256}
+    review_contract_by_pass_backend = {
+        p_name: {
+            "codex": compute_review_contract_sha256(
+                "codex",
+                review_script_sha256=review_script_sha256,
+                prompt_sha256=prompt_sha_by_pass[p_name],
+                codex_launch_sha256=codex_launch_sha256,
+                codex_net_gate_sha256=codex_net_gate_sha256,
+                codex_box_sha256=codex_box_sha256,
+                lock_profile_sha256=lock_prof_sha256,
+            ),
+            "agy": compute_review_contract_sha256(
+                "agy",
+                review_script_sha256=review_script_sha256,
+                prompt_sha256=prompt_sha_by_pass[p_name],
+            ),
+        }
+        for p_name in ("pass1", "pass2")
+    }
+    codex_audit_meta: dict[str, Any] = {}
+    codex_pass_transport: dict[str, Any] = {}
+    codex_pass_gates: dict[str, Any] = {}
+    codex_first_read_files: list[codex_launch.FirstReadSpec] = []
 
     telemetry_lock = threading.Lock()
     pass_exec_telemetry: dict[str, dict[str, Any]] = {
@@ -7063,6 +7189,20 @@ def _execute_after_preflight(
         for err in stage_extra_errors:
             if err and err not in report["errors"]:
                 report["errors"].append(err)
+        # Verify and remove harness-created first-read proof files before frozen-tree hash check
+        for fr_spec in list(codex_first_read_files):
+            if not fr_spec.path.is_file() or codex_box.file_sha256(fr_spec.path) != fr_spec.sha256:
+                report["errors"].append(
+                    f"Read-only violation: first-read proof file {fr_spec.filename} was modified."
+                )
+                report["review_gate_status"] = "BLOCKED"
+            else:
+                try:
+                    fr_spec.path.unlink()
+                except OSError:
+                    pass
+        codex_first_read_files.clear()
+
         _, post_frozen_err = _verify_frozen_tree_integrity(
             frozen_src_dir,
             expected_hash=frozen_meta["frozen_tree_sha256"],
@@ -7108,7 +7248,30 @@ def _execute_after_preflight(
             pass1_prompt_sha256=pass1_prompt_sha256,
             pass2_prompt_sha256=pass2_prompt_sha256,
             schema_sha256=schema_sha256,
+            codex_launch_sha256=codex_launch_sha256,
+            codex_net_gate_sha256=codex_net_gate_sha256,
+            codex_box_sha256=codex_box_sha256,
+            lock_profile_sha256=lock_prof_sha256,
         )
+        if codex_audit_meta:
+            for k, v in codex_audit_meta.items():
+                report[k] = v
+        if codex_pass_transport:
+            report["transport"] = dict(codex_pass_transport)
+        if codex_pass_gates:
+            report["pass_gates"] = dict(codex_pass_gates)
+        if active_backend == "codex" and codex_audit_meta:
+            both_passes_qualified = all(
+                bool((codex_pass_transport.get(pn) or {}).get("qualified"))
+                and bool((codex_pass_gates.get(pn) or {}).get("gate1_ok"))
+                and bool((codex_pass_gates.get(pn) or {}).get("gate2_ok"))
+                for pn in ("pass1", "pass2")
+                if pn not in reused_passes
+            )
+            report["qualified"] = bool(
+                both_passes_qualified
+                and report.get("review_gate_status") in {"PASSED", "CHANGES_REQUESTED"}
+            )
         with telemetry_lock:
             p1_meta = dict(pass_exec_telemetry["pass1"])
             p2_meta = dict(pass_exec_telemetry["pass2"])
@@ -7620,6 +7783,245 @@ def _execute_after_preflight(
     active_model = primary_route.model
     primary_model = primary_route.model
     _sync_abort_ctx()
+
+    # Use the new boxed Codex path unless a legacy unit test monkeypatched the old seams
+    _use_boxed_codex = (
+        _run_codex_pass is _ORIG_RUN_CODEX_PASS
+        and _call_verify_role is _ORIG_CALL_VERIFY_ROLE
+        and resolve_codex_command is _ORIG_RESOLVE_CODEX_COMMAND
+    )
+    if _use_boxed_codex and any(not s.is_complete for s in states.values()):
+        rehearsal_rec_path = out_dir / "codex-rehearsal.json"
+        box_work_root = out_dir / "codex-box-work"
+        pf = codex_launch.run_codex_preflight(
+            route_mode=args.codex_route,
+            allow_api_key_login=bool(args.allow_api_key_login),
+            work_root=box_work_root,
+            frozen_dir=frozen_src_dir,
+            rehearsal_record_path=rehearsal_rec_path,
+            model=primary_route.model,
+            reasoning_effort="medium",
+        )
+        if pf.get("status") != "ok":
+            return _release_pre_dispatch_and_exit(
+                str(pf.get("gate_status") or "BLOCKED_INFRA"),
+                str(pf.get("reason") or "preflight_failed"),
+                str(pf.get("message") or ""),
+            )
+
+        login_helper = pf.pop("_login_helper", None)
+        auth_header = pf.pop("_auth_header", None)
+        initial_acct_id = auth_header[1] if isinstance(auth_header, tuple) and len(auth_header) == 2 else None
+        codex_audit_meta.update(
+            {
+                "codex_route": pf.get("route"),
+                "route_fallback_reason": pf.get("route_fallback_reason"),
+                "codex_version": pf.get("codex_version"),
+                "tested_version": bool(pf.get("tested_version")),
+                "checked_home_label": pf.get("checked_home_label", "default"),
+                "ai_quota_passthrough": bool(pf.get("ai_quota_passthrough")),
+                "login_check": "ok",
+                "auth_mode": pf.get("auth_mode", "chatgpt"),
+                "program_sha256": pf.get("program_sha256"),
+                "tool_list_sha256": pf.get("tool_list_sha256"),
+                "removed_login_variables": list(pf.get("removed_login_variables") or []),
+            }
+        )
+        if pf.get("ai_quota_passthrough"):
+            print(
+                "[codex_room_review] WARNING: AI-Quota shim passed through to non-profile home.",
+                file=sys.stderr,
+            )
+        if not pf.get("tested_version"):
+            print(
+                f"[codex_room_review] WARNING: codex version {pf.get('codex_version')!r} "
+                "is outside tested_versions (D5).",
+                file=sys.stderr,
+            )
+
+        try:
+            if window_guard_enabled:
+                rl_exhausted, rl_reason, rl_snapshot = evaluate_codex_window_exhaustion(
+                    pf.get("rate_limits"), threshold_pct=window_exhausted_pct
+                )
+                if rl_snapshot is not None:
+                    (out_dir / "codex-ratelimits-preflight.json").write_text(
+                        json.dumps(rl_snapshot, indent=2) + "\n", encoding="utf-8"
+                    )
+                if rl_exhausted and rl_reason:
+                    _mark_pool_exhausted(primary_route.model, backend_name="codex")
+                    if args.backend == "codex":
+                        return _release_pre_dispatch_and_exit("BLOCKED_INFRA", "quota_exhausted", rl_reason)
+                    fallback_reason = rl_reason
+                    codex_prefix = None
+                    if login_helper is not None:
+                        login_helper.close()
+                        login_helper = None
+                    # Fall through to agy fallback below
+                    _boxed_done = False
+                else:
+                    _boxed_done = True
+            else:
+                _boxed_done = True
+
+            if _boxed_done:
+                patch_text = (
+                    patch_file_path.read_text(encoding="utf-8", errors="replace")
+                    if patch_file_path and patch_file_path.is_file()
+                    else ""
+                )
+                target_passes = [p for p in ("pass1", "pass2") if not states[p].is_complete]
+                first_read_by_pass: dict[str, codex_launch.FirstReadSpec] = {}
+                for pn in target_passes:
+                    fr = codex_launch.write_first_read(
+                        frozen_src_dir, candidate_patch_text=patch_text
+                    )
+                    if fr is None:
+                        return _release_pre_dispatch_and_exit(
+                            "BLOCKED_INFRA",
+                            "read_evidence_unavailable",
+                            "No textual patch content available for Gate 1 first-read proof.",
+                        )
+                    first_read_by_pass[pn] = fr
+                    codex_first_read_files.append(fr)
+
+                _mark_dispatch_started()
+                shared_py = codex_box.prepare_python_copy(box_work_root / "py")
+                real_exe_path = Path(str(pf["program_path"]))
+                prog_sha = str(pf["program_sha256"])
+
+                def _run_one_boxed(pn: str) -> tuple[str, dict[str, Any] | None, str | None, str | None]:
+                    fr = first_read_by_pass[pn]
+                    base_p, _ = prompts_by_pass[pn]
+                    codex_prompt = (
+                        "MANDATORY FIRST STEP (Gate 1): Before any other command, run this exact "
+                        f"command alone in the frozen repository directory: `{fr.command}` "
+                        "(do not combine or chain it with any other command).\n\n"
+                        + base_p
+                    )
+                    pass_json = out_dir / f"{pn}.json"
+                    raw_jsonl = out_dir / f"{pn}.raw.jsonl"
+                    stderr_log = out_dir / f"{pn}.stderr.log"
+
+                    # Re-verify program hash right before start (Spec 3.2 step 3)
+                    if not real_exe_path.is_file() or codex_box.file_sha256(real_exe_path) != prog_sha:
+                        return pn, None, "BLOCKED_INFRA", "program_changed"
+
+                    launch_res = codex_launch.run_boxed_codex_launch(
+                        work_root=box_work_root / pn,
+                        codex_dir=real_exe_path.parent,
+                        expected_program_sha256=prog_sha,
+                        frozen_dir=frozen_src_dir,
+                        prompt_bytes=codex_prompt.encode("utf-8"),
+                        mode="review",
+                        auth_header=auth_header,
+                        renew_fn=login_helper.renew_auth_header if login_helper is not None else None,
+                        rehearsal_record_path=rehearsal_rec_path,
+                        model=primary_route.model,
+                        reasoning_effort="medium",
+                        output_schema=SCHEMA_PATH,
+                        output_file=pass_json,
+                        allow_api_key_login=bool(args.allow_api_key_login),
+                        auth_mode=str(pf.get("auth_mode", "chatgpt")),
+                        python_copy_exe=shared_py,
+                        timeout_sec=float(args.timeout or DEFAULT_PASS_TIMEOUT_SEC),
+                    )
+                    raw_jsonl.write_text(launch_res.raw_output, encoding="utf-8")
+                    stderr_log.write_text("", encoding="utf-8")
+                    codex_pass_transport[pn] = launch_res.transport
+
+                    g1_ok, g1_why = codex_launch.check_first_read(
+                        launch_res.raw_output, fr.command, fr.expected_content
+                    )
+                    g2_ok, g2_status, g2_why = codex_launch.find_forbidden_items(
+                        launch_res.raw_output
+                    )
+                    codex_pass_gates[pn] = {
+                        "gate1_ok": g1_ok,
+                        "gate1_reason": g1_why,
+                        "gate2_ok": g2_ok,
+                        "gate2_reason": g2_why,
+                    }
+
+                    if not launch_res.qualified:
+                        return pn, None, launch_res.status or "BLOCKED_INFRA", launch_res.reason
+                    if not g2_ok:
+                        return pn, None, g2_status or "BLOCKED", g2_why
+                    if not g1_ok:
+                        return pn, None, "BLOCKED_INFRA", g1_why or "no_source_read"
+                    if not pass_json.is_file():
+                        return pn, None, "BLOCKED_INFRA", "missing_pass_output"
+                    try:
+                        payload = json.loads(pass_json.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        return pn, None, "BLOCKED_INFRA", "malformed_pass_output"
+                    val_errs = _validate_pass_payload(
+                        payload,
+                        schema,
+                        expected_sha=candidate_sha,
+                        expected_lens=states[pn].lens,
+                    )
+                    if val_errs:
+                        return pn, None, "BLOCKED_INFRA", "; ".join(val_errs)
+                    qual_rec = {
+                        "codex_version": pf.get("codex_version"),
+                        "tool_list_sha256": pf.get("tool_list_sha256"),
+                        "auth_mode": pf.get("auth_mode", "chatgpt"),
+                        "gate1_ok": True,
+                        "gate2_ok": True,
+                        "program_sha256": prog_sha,
+                        "transport": launch_res.transport,
+                    }
+                    _write_pass_provenance(
+                        out_dir,
+                        pn,
+                        expected_prov_by_pass[pn],
+                        backend="codex",
+                        model=primary_route.model,
+                        review_contract_sha256=review_contract_by_pass_backend[pn]["codex"],
+                        qualification=qual_rec,
+                    )
+                    return pn, payload, None, None
+
+                if len(target_passes) == 2 and primary_route.parallel_passes:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                        pass_outcomes = list(ex.map(_run_one_boxed, target_passes))
+                else:
+                    pass_outcomes = [_run_one_boxed(pn) for pn in target_passes]
+
+                # Post-pass program hash check (Spec 3.2 step 3) & account comparison (D7)
+                if not real_exe_path.is_file() or codex_box.file_sha256(real_exe_path) != prog_sha:
+                    forced_gate_status = "BLOCKED_INFRA"
+                    stage_extra_errors.append("program_changed: codex binary changed during run")
+
+                if login_helper is not None:
+                    try:
+                        post_hdr = login_helper.capture_auth_header()
+                        if not post_hdr:
+                            codex_audit_meta["account_changed"] = "unknown"
+                        elif initial_acct_id and post_hdr[1] != initial_acct_id:
+                            codex_audit_meta["account_changed"] = True
+                        else:
+                            codex_audit_meta["account_changed"] = False
+                    except codex_launch.LaunchError:
+                        codex_audit_meta["account_changed"] = "unknown"
+
+                for pn, payload, err_st, err_why in pass_outcomes:
+                    if payload is not None and err_st is None:
+                        states[pn].payload = payload
+                        states[pn].backend = "codex"
+                        states[pn].model = primary_route.model
+                        states[pn].is_complete = True
+                    else:
+                        if forced_gate_status is None or err_st == "BLOCKED":
+                            forced_gate_status = err_st or "BLOCKED_INFRA"
+                        if err_why:
+                            stage_extra_errors.append(f"{pn}: {err_why}")
+                return _finalize_and_exit()
+        finally:
+            if login_helper is not None:
+                login_helper.close()
+
     v1 = _call_verify_role("pass1", args.runtime_root, git_top)
     v2 = _call_verify_role("pass2", args.runtime_root, git_top)
     if not (v1["ok"] and v2["ok"]):

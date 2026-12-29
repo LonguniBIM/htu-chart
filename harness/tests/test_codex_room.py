@@ -14559,3 +14559,56 @@ def test_rc8_codex_auth_re_matches_not_logged_in_and_api_key_not_supported() -> 
         "refresh token was revoked",
     ):
         assert crr.CODEX_AUTH_RE.search(sample) is not None, f"Failed to match: {sample}"
+
+
+
+def test_t19_review_contract_and_codex_qualification_reuse_rules(tmp_path: Path) -> None:
+    """Slice 3 (T19): review_contract_sha256 invalidates on module/lock/prompt change and requires complete codex qualification."""
+    from harness.scripts import codex_room_review as crr
+
+    rc1 = crr.compute_review_contract_sha256(
+        "codex",
+        review_script_sha256="1" * 64,
+        prompt_sha256="2" * 64,
+        codex_launch_sha256="3" * 64,
+        codex_net_gate_sha256="4" * 64,
+        codex_box_sha256="5" * 64,
+        lock_profile_sha256="6" * 64,
+    )
+    rc_diff_lock = crr.compute_review_contract_sha256(
+        "codex",
+        review_script_sha256="1" * 64,
+        prompt_sha256="2" * 64,
+        codex_launch_sha256="3" * 64,
+        codex_net_gate_sha256="4" * 64,
+        codex_box_sha256="5" * 64,
+        lock_profile_sha256="9" * 64,
+    )
+    assert rc1 != rc_diff_lock
+
+    good_qual = {
+        "codex_version": "0.179.0",
+        "tool_list_sha256": "a" * 64,
+        "auth_mode": "chatgpt",
+        "gate1_ok": True,
+        "gate2_ok": True,
+        "program_sha256": "b" * 64,
+        "transport": {
+            "qualified": True,
+            "gate": {"gate_name": "deadbeef12345678", "forwarded": 2},
+        },
+    }
+    assert crr._is_valid_codex_qualification(good_qual) is True
+    assert crr._is_valid_codex_qualification({**good_qual, "gate1_ok": False}) is False
+    assert (
+        crr._is_valid_codex_qualification(
+            {**good_qual, "transport": {"qualified": False, "gate": {"gate_name": "x", "forwarded": 2}}}
+        )
+        is False
+    )
+    assert (
+        crr._is_valid_codex_qualification(
+            {**good_qual, "transport": {"qualified": True, "gate": {"gate_name": "x", "forwarded": 0}}}
+        )
+        is False
+    )
