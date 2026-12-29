@@ -418,9 +418,17 @@ class NetGate:
         fwd_headers: dict[str, str] = {}
         for k, v in handler.headers.items():
             kl = k.lower()
-            if kl in ("host", "connection", "proxy-connection", "content-length"):
+            if kl in (
+                "host",
+                "connection",
+                "proxy-connection",
+                "content-length",
+                "accept-encoding",
+            ):
                 continue
             fwd_headers[k] = v
+        # Request uncompressed JSON because this proxy strips content-encoding on reply.
+        fwd_headers["accept-encoding"] = "identity"
         try:
             conn, up_path = _open_upstream_connection(
                 upstream_url, timeout=30.0, ssl_context=self._ssl_context
@@ -430,11 +438,17 @@ class NetGate:
                 resp = conn.getresponse()
                 resp_body = resp.read()
                 ctype = resp.getheader("content-type") or "application/json"
-                handler._reply(resp.status, resp_body, ctype)
+                try:
+                    handler._reply(resp.status, resp_body, ctype)
+                except OSError:
+                    pass
             finally:
                 conn.close()
         except (OSError, ssl.SSLError, GateRefused) as exc:
-            handler._reply(502, json.dumps({"error": type(exc).__name__}).encode("utf-8"))
+            try:
+                handler._reply(502, json.dumps({"error": type(exc).__name__}).encode("utf-8"))
+            except OSError:
+                pass
 
     def handle_responses_request(self, handler: _GateHTTPHandler, body: Any) -> None:
         with self._lock:

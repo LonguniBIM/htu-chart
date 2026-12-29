@@ -509,3 +509,18 @@ class TestG4Round1Fixes:
         assert pf["gate_status"] == "BLOCKED_AUTH"
         assert pf["reason"] == "no_login_header"
         assert not (tmp_path / "reh.json").exists()
+
+
+def test_checked_home_label_extracts_ai_quota_account_folder_with_generation_subdir() -> None:
+    from harness.scripts.codex_launch import _checked_home_label
+
+    assert (
+        _checked_home_label(r"C:\Users\u\AppData\Local\AI-Quota\profiles\codex\codex-acc4\g1")
+        == "codex-acc4"
+    )
+    assert (
+        _checked_home_label(r"C:\Users\u\AppData\Local\AI-Quota\profiles\codex\codex-acc2")
+        == "codex-acc2"
+    )
+    assert _checked_home_label(r"C:\Users\u\.codex") == "default"
+    assert _checked_home_label(None) == "default"

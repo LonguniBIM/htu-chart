@@ -721,7 +721,7 @@ def find_real_program(app_server_pid: int) -> tuple[Path, str]:
             if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
                 p = Path(buf.value)
                 low = str(p).replace("/", "\\").lower()
-                if p.name.lower() == "codex.exe" and "\\ai-quota\\bin\\codex.exe" not in low:
+                if p.name.lower() == "codex.exe" and "\\ai-quota\\" not in low:
                     if p not in codex_paths:
                         codex_paths.append(p)
         finally:
@@ -953,13 +953,15 @@ class LoginHelper:
         self._call_lock = threading.RLock()
         self.renew_calls = 0
 
-    def start(self) -> dict[str, Any]:
+    def start(self, *, use_gate_base_url: bool = True) -> dict[str, Any]:
         gate_base = f"http://127.0.0.1:{self.gate.port}/backend-api"
         cmd = [*self.command_prefix]
         if self.credentials_store:
             cmd.extend(["-c", f'cli_auth_credentials_store="{self.credentials_store}"'])
         cmd.extend(self.extra_lock_args)
-        cmd.extend(["-c", f'chatgpt_base_url="{gate_base}"', "app-server"])
+        if use_gate_base_url:
+            cmd.extend(["-c", f'chatgpt_base_url="{gate_base}"'])
+        cmd.append("app-server")
         self.proc = subprocess.Popen(
             cmd,
             env=self.env,
@@ -1460,10 +1462,14 @@ def _parse_codex_version(codex_exe: Path, env: dict[str, str]) -> str | None:
 def _checked_home_label(checked_home: str | None) -> str:
     if not checked_home:
         return "default"
-    p = Path(checked_home)
-    norm = str(p).replace("/", "\\").lower()
-    if "\\ai-quota\\profiles\\codex\\" in norm:
-        return p.name
+    norm = str(checked_home).replace("/", "\\")
+    marker = "\\ai-quota\\profiles\\codex\\"
+    idx = norm.lower().find(marker)
+    if idx >= 0:
+        rest = norm[idx + len(marker) :].lstrip("\\")
+        acct_folder = rest.split("\\", 1)[0]
+        if acct_folder:
+            return acct_folder
     return "default"
 
 
@@ -1548,6 +1554,31 @@ def run_codex_preflight(
         try:
             init_res = helper.start()
             acct_res = helper.call("account/read")
+            if (
+                isinstance(acct_res, dict)
+                and "_error" in acct_res
+                and "HTTPS origin" in str((acct_res.get("_error") or {}).get("message", ""))
+            ):
+                # codex 0.179.0 rejects http://127.0.0.1 chatgpt_base_url during account/read
+                # workspace routing discovery; query account metadata via a separate app-server
+                # pinned to the exact same codexHome without chatgpt_base_url override while
+                # keeping LoginHelper for header capture.
+                pinned_init = str(
+                    init_res.get("codexHome") or init_res.get("codex_home") or ""
+                ).strip() or None
+                meta_env, _ = build_child_env(child_env, pinned_home=pinned_init)
+                meta_helper = LoginHelper(
+                    rt.command,
+                    env=meta_env,
+                    target_backend_base=target_backend_base,
+                    extra_lock_args=lock_args,
+                    timeout_sec=20.0,
+                )
+                try:
+                    meta_helper.start(use_gate_base_url=False)
+                    acct_res = meta_helper.call("account/read")
+                finally:
+                    meta_helper.close()
             req_res = helper.call("configRequirements/read")
             cfg_res = helper.call("config/read", {"includeLayers": True})
             rl_res = helper.call("account/rateLimits/read")
