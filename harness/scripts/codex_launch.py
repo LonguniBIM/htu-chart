@@ -1399,3 +1399,404 @@ def run_boxed_codex_launch(
         res.seconds = round(time.time() - t0, 2)
 
     return res
+
+
+def _parse_codex_version(codex_exe: Path, env: dict[str, str]) -> str | None:
+    try:
+        r = subprocess.run(
+            [str(codex_exe), "--version"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        tokens = (r.stdout or "").strip().split()
+        return tokens[-1] if tokens else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _checked_home_label(checked_home: str | None) -> str:
+    if not checked_home:
+        return "default"
+    p = Path(checked_home)
+    norm = str(p).replace("/", "\\").lower()
+    if "\\ai-quota\\profiles\\codex\\" in norm:
+        return p.name
+    return "default"
+
+
+def run_codex_preflight(
+    *,
+    route_mode: str = "auto",
+    allow_api_key_login: bool = False,
+    base_env: dict[str, str] | None = None,
+    work_root: Path,
+    frozen_dir: Path,
+    rehearsal_record_path: Path,
+    model: str = "gpt-6.2-sol",
+    reasoning_effort: str = "medium",
+    platform_name: str | None = None,
+    local_appdata: str | None = None,
+    user_path: str | None = None,
+    path: str | None = None,
+    native_resolver: Callable[[], list[str] | None] | None = None,
+    target_backend_base: str | None = None,
+    skip_rehearsal: bool = False,
+    python_copy_exe: Path | None = None,
+) -> dict[str, Any]:
+    """Run the full Spec 3.2 + Amendment 1 + Addendum 3 preflight sequence.
+
+    Never writes secrets to disk or returned dicts. The live ``auth_header`` is
+    returned in-memory only under ``_auth_header`` (and ``_login_helper``) so the
+    caller can hand it to per-pass ``NetGate`` instances and close the helper.
+    """
+    eff_env = dict(os.environ if base_env is None else base_env)
+    route = resolve_codex_route(
+        route_mode,
+        platform_name=platform_name,
+        local_appdata=local_appdata,
+        user_path=user_path,
+        path=path,
+        native_resolver=native_resolver,
+    )
+    if route.blocked_status:
+        return {
+            "status": route.blocked_reason or "preflight_failed",
+            "gate_status": route.blocked_status,
+            "reason": route.blocked_reason or "preflight_failed",
+            "message": route.message,
+            "route": route.route,
+            "route_fallback_reason": None,
+        }
+
+    route_fallback_reason: str | None = None
+    active_route = route
+
+    def _run_helper_once(
+        rt: CodexRoute,
+    ) -> tuple[LoginHelper | None, dict[str, Any] | None, int | None, list[str]]:
+        child_env, removed_vars = build_child_env(
+            eff_env,
+            pinned_home=None,
+            strip_codex_home=rt.strip_codex_home_for_preflight,
+        )
+        lock_args = [
+            "-c",
+            f'model="{model}"',
+            "-c",
+            f'model_reasoning_effort="{reasoning_effort}"',
+            "-c",
+            'approval_policy="never"',
+            "-c",
+            "agents.enabled=false",
+            *[x for feat in DISABLED_FEATURES for x in ("--disable", feat)],
+            "-c",
+            'web_search="disabled"',
+            "-c",
+            "project_doc_max_bytes=0",
+            "-c",
+            "project_root_markers=[]",
+        ]
+        helper = LoginHelper(
+            rt.command,
+            env=child_env,
+            target_backend_base=target_backend_base,
+            extra_lock_args=lock_args,
+        )
+        try:
+            init_res = helper.start()
+            acct_res = helper.call("account/read")
+            req_res = helper.call("configRequirements/read")
+            cfg_res = helper.call("config/read", {"includeLayers": True})
+            rl_res = helper.call("account/rateLimits/read")
+            auth_hdr = helper.gate.captured_auth_header
+            real_exe, real_sha = find_real_program(helper.proc.pid) if helper.proc else (None, "")
+            return (
+                helper,
+                {
+                    "initialize": init_res,
+                    "account": acct_res,
+                    "requirements": req_res,
+                    "config": cfg_res,
+                    "rate_limits": rl_res,
+                    "auth_header": auth_hdr,
+                    "real_exe": real_exe,
+                    "real_sha": real_sha,
+                },
+                None,
+                removed_vars,
+            )
+        except (LaunchError, OSError):
+            rc = helper.proc.poll() if helper.proc is not None else None
+            helper.close()
+            return None, None, rc, removed_vars
+
+    helper, data, rc, removed_vars = _run_helper_once(active_route)
+    if helper is None and rc == 127 and active_route.route == "ai_quota" and route_mode == "auto":
+        native_rt = resolve_codex_route(
+            "native",
+            platform_name=platform_name,
+            local_appdata=local_appdata,
+            user_path=user_path,
+            path=path,
+            native_resolver=native_resolver,
+        )
+        if native_rt.blocked_status:
+            return {
+                "status": "preflight_failed",
+                "gate_status": "BLOCKED_INFRA",
+                "reason": "shim_exit_127_no_native",
+                "message": native_rt.message,
+                "route": "native",
+                "route_fallback_reason": "shim_exit_127",
+            }
+        active_route = native_rt
+        route_fallback_reason = "shim_exit_127"
+        helper, data, rc, removed_vars = _run_helper_once(active_route)
+
+    if helper is None:
+        helper, data, rc, removed_vars = _run_helper_once(active_route)
+
+    if helper is None or data is None:
+        return {
+            "status": "preflight_failed",
+            "gate_status": "BLOCKED_INFRA",
+            "reason": "preflight_failed",
+            "message": (
+                "Codex login preflight failed after one retry; you may rerun with --backend agy."
+            ),
+            "route": active_route.route,
+            "route_fallback_reason": route_fallback_reason,
+            "removed_login_variables": removed_vars,
+        }
+
+    init_res = data["initialize"]
+    checked_home = str(init_res.get("codexHome") or init_res.get("codex_home") or "").strip() or None
+    home_label = _checked_home_label(checked_home)
+    ai_quota_passthrough = bool(
+        active_route.route == "ai_quota"
+        and checked_home
+        and "\\ai-quota\\profiles\\codex\\" not in checked_home.replace("/", "\\").lower()
+    )
+
+    acct_kind, acct_meta = classify_account(data["account"])
+    if acct_kind == "none":
+        helper.close()
+        hint = (
+            "Open AI Quota and verify the target or sign in again."
+            if active_route.route == "ai_quota"
+            else "Run `codex login` and retry."
+        )
+        return {
+            "status": "login_required",
+            "gate_status": "BLOCKED_AUTH",
+            "reason": "login_required",
+            "message": f"Codex login required ({active_route.route}). {hint}",
+            "route": active_route.route,
+            "route_fallback_reason": route_fallback_reason,
+            "checked_home_label": home_label,
+            "ai_quota_passthrough": ai_quota_passthrough,
+            "removed_login_variables": removed_vars,
+        }
+
+    if acct_kind == "api_key":
+        helper.close()
+        if allow_api_key_login:
+            return {
+                "status": "api_key_handover_unproven",
+                "gate_status": "BLOCKED_INFRA",
+                "reason": "api_key_handover_unproven",
+                "message": (
+                    "--allow-api-key-login is blocked with api_key_handover_unproven until "
+                    "synthetic API-key handover is qualified (A3)."
+                ),
+                "route": active_route.route,
+                "route_fallback_reason": route_fallback_reason,
+                "checked_home_label": home_label,
+                "auth_mode": "apiKey",
+                "removed_login_variables": removed_vars,
+            }
+        return {
+            "status": "api_key_login",
+            "gate_status": "BLOCKED_AUTH",
+            "reason": "api_key_login",
+            "message": (
+                "Codex account is an API key (billed per use). Refused by default (D4); "
+                "use a ChatGPT login or pass --allow-api-key-login."
+            ),
+            "route": active_route.route,
+            "route_fallback_reason": route_fallback_reason,
+            "checked_home_label": home_label,
+            "auth_mode": "apiKey",
+            "removed_login_variables": removed_vars,
+        }
+
+    if acct_kind != "chatgpt":
+        helper.close()
+        return {
+            "status": "auth_unknown",
+            "gate_status": "BLOCKED_INFRA",
+            "reason": "auth_unknown",
+            "message": f"Unsupported or malformed Codex account type: {acct_meta}",
+            "route": active_route.route,
+            "route_fallback_reason": route_fallback_reason,
+            "checked_home_label": home_label,
+            "removed_login_variables": removed_vars,
+        }
+
+    cfg_res = data["config"]
+    layers = cfg_res.get("layers") if isinstance(cfg_res, dict) else None
+    ok_mgmt, mgmt_why = check_managed_context(
+        data["requirements"],
+        layers if isinstance(layers, list) else None,
+        acct_meta.get("plan_type"),
+    )
+    if not ok_mgmt:
+        helper.close()
+        return {
+            "status": "managed_context",
+            "gate_status": "BLOCKED_INFRA",
+            "reason": "managed_context",
+            "message": f"Company-managed or unsupported Codex plan refused: {mgmt_why}",
+            "route": active_route.route,
+            "route_fallback_reason": route_fallback_reason,
+            "checked_home_label": home_label,
+            "auth_mode": "chatgpt",
+            "removed_login_variables": removed_vars,
+        }
+
+    ok_locks, lock_errs = check_effective_locks(
+        cfg_res, expected_model=model, expected_effort=reasoning_effort
+    )
+    if not ok_locks:
+        helper.close()
+        return {
+            "status": "locks_not_effective",
+            "gate_status": "BLOCKED",
+            "reason": "locks_not_effective",
+            "message": "Effective Codex locks failed: " + "; ".join(lock_errs),
+            "route": active_route.route,
+            "route_fallback_reason": route_fallback_reason,
+            "checked_home_label": home_label,
+            "auth_mode": "chatgpt",
+            "removed_login_variables": removed_vars,
+        }
+
+    real_exe: Path | None = data.get("real_exe")
+    real_sha: str = data.get("real_sha") or ""
+    if real_exe is None or not real_sha:
+        helper.close()
+        return {
+            "status": "preflight_failed",
+            "gate_status": "BLOCKED_INFRA",
+            "reason": "preflight_failed",
+            "message": "Could not identify the single real codex.exe in app-server process tree.",
+            "route": active_route.route,
+            "route_fallback_reason": route_fallback_reason,
+            "checked_home_label": home_label,
+            "auth_mode": "chatgpt",
+            "removed_login_variables": removed_vars,
+        }
+
+    ver_env, _ = build_child_env(eff_env, pinned_home=checked_home)
+    codex_version = _parse_codex_version(real_exe, ver_env)
+    if codex_version and codex_version in DISQUALIFIED_VERSIONS:
+        helper.close()
+        return {
+            "status": "locks_not_effective",
+            "gate_status": "BLOCKED",
+            "reason": "disqualified_codex_version",
+            "message": f"Codex version {codex_version} is disqualified.",
+            "route": active_route.route,
+            "route_fallback_reason": route_fallback_reason,
+            "codex_version": codex_version,
+            "tested_version": False,
+        }
+
+    qualified_bins, bin_hashes, _bin_note = verify_companion_binaries(real_exe, codex_version)
+    tested_version = bool(codex_version in TESTED_CODEX_VERSIONS and qualified_bins)
+
+    cfg_inner = cfg_res.get("config") if isinstance(cfg_res, dict) else None
+    cred_store = (
+        cfg_inner.get("cli_auth_credentials_store") if isinstance(cfg_inner, dict) else None
+    )
+
+    tool_list_sha256: str | None = None
+    rehearsal_result: dict[str, Any] | None = None
+    if not skip_rehearsal:
+        reh = run_boxed_codex_launch(
+            work_root=work_root / "rehearsal",
+            codex_dir=real_exe.parent,
+            expected_program_sha256=real_sha,
+            frozen_dir=frozen_dir,
+            prompt_bytes=b"rehearsal",
+            mode="rehearsal",
+            rehearse_to=rehearsal_record_path,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            python_copy_exe=python_copy_exe,
+            timeout_sec=60.0,
+        )
+        rehearsal_result = {
+            "launch_id": reh.launch_id,
+            "record_published": reh.record_published,
+            "status": reh.status,
+            "reason": reh.reason,
+            "cleanup": reh.cleanup,
+            "command_line_scan": reh.command_line_scan,
+        }
+        if not reh.record_published:
+            helper.close()
+            st = (
+                reh.status
+                if reh.status in ("BLOCKED", "BLOCKED_INFRA", "BLOCKED_AUTH")
+                else "BLOCKED_INFRA"
+            )
+            return {
+                "status": reh.reason or "preflight_failed",
+                "gate_status": st,
+                "reason": reh.reason or "rehearsal_failed",
+                "message": f"Codex boxed rehearsal failed: {reh.reason}",
+                "route": active_route.route,
+                "route_fallback_reason": route_fallback_reason,
+                "codex_version": codex_version,
+                "tested_version": tested_version,
+                "checked_home_label": home_label,
+                "auth_mode": "chatgpt",
+                "program_sha256": real_sha,
+                "rehearsal": rehearsal_result,
+                "removed_login_variables": removed_vars,
+            }
+        rec_obj = validate_rehearsal_record(rehearsal_record_path, real_sha)
+        tool_list_sha256 = rec_obj["declared_tools"]
+
+    rl_res = data.get("rate_limits")
+    rate_limits_clean = rl_res if isinstance(rl_res, dict) and "_error" not in rl_res else None
+
+    return {
+        "status": "ok",
+        "gate_status": None,
+        "reason": None,
+        "message": "Codex preflight passed.",
+        "route": active_route.route,
+        "route_fallback_reason": route_fallback_reason,
+        "codex_version": codex_version,
+        "tested_version": tested_version,
+        "checked_home": checked_home,
+        "checked_home_label": home_label,
+        "ai_quota_passthrough": ai_quota_passthrough,
+        "auth_mode": "chatgpt",
+        "credentials_store": cred_store,
+        "program_path": str(real_exe),
+        "program_sha256": real_sha,
+        "companion_hashes": bin_hashes,
+        "tool_list_sha256": tool_list_sha256,
+        "rehearsal_record_path": str(rehearsal_record_path) if not skip_rehearsal else None,
+        "rehearsal": rehearsal_result,
+        "rate_limits": rate_limits_clean,
+        "removed_login_variables": removed_vars,
+        "_auth_header": data.get("auth_header"),
+        "_login_helper": helper,
+    }

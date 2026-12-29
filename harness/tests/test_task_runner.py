@@ -6847,3 +6847,109 @@ def test_unified_harness_suite_rule_across_verifier_and_runner(
 
 
 
+
+
+
+def test_release_pre_dispatch_reservation_idempotent_owner_and_state_preserved(
+    tmp_path: Path,
+) -> None:
+    """Slice 2 (T18, T20, RC-9): release_pre_dispatch_reservation refunds once, preserves ledger state, enforces owner PID."""
+    import os
+    from datetime import datetime, timedelta, timezone
+
+    base_sha, _, _ = _setup_repo_with_valid_packet(tmp_path, packet_version=1, budget_usd=10.0)
+    now_dt = datetime.now(timezone.utc)
+    future_iso = (now_dt + timedelta(hours=1)).isoformat()
+
+    for initial_state in ("REVIEW_FROZEN_G4", "BLOCKED_INFRA"):
+        task_id = f"T-REL-{initial_state}"
+        ledger_path = tmp_path / "harness" / "runs" / task_id / "ledger.json"
+        led = task_runner.init_or_load_ledger(
+            ledger_path, root_task_id=task_id, base_sha=base_sha, budget_usd=10.0
+        )
+        att_dir = tmp_path / "harness" / "runs" / task_id / "attempts" / f"att-{base_sha[:12]}"
+        att_dir.mkdir(parents=True, exist_ok=True)
+        res_id = f"{os.getpid()}-preflight-rel-{initial_state}"
+
+        led["state"] = initial_state
+        led["candidate_sha"] = base_sha
+        led["g4_invocations_by_sha"] = {base_sha: 1}
+        led["active_g4_reservations"] = {
+            res_id: {
+                "candidate_sha": base_sha,
+                "out_dir": task_runner._norm_attempt_dir(att_dir),
+                "packet_version": 1,
+                "task_id": task_id,
+                "base_sha": base_sha,
+                "pid": os.getpid(),
+                "reserved_at_utc": now_dt.isoformat(),
+                "hard_deadline_utc": future_iso,
+            }
+        }
+        task_runner.save_ledger(ledger_path, led)
+
+        t_path = task_runner.default_g4_tracker_path(task_id, repo_root=tmp_path)
+        t_data = task_runner.load_g4_tracker(t_path, task_id=task_id)
+        t_data["sha_invocations"] = {base_sha: 1}
+        t_data["in_flight"][res_id] = {
+            "candidate_sha": base_sha,
+            "out_dir": task_runner._norm_attempt_dir(att_dir),
+            "pid": os.getpid(),
+            "reserved_at_utc": now_dt.isoformat(),
+            "hard_deadline_utc": future_iso,
+        }
+        task_runner.save_g4_tracker(t_path, t_data)
+
+        # Wrong owner PID must be refused
+        wrong = task_runner.release_pre_dispatch_reservation(
+            res_id,
+            tracker_path=t_path,
+            ledger_path=ledger_path,
+            out_dir=att_dir,
+            candidate_sha=base_sha,
+            reason="BLOCKED_AUTH:login_required",
+            owner_pid=os.getpid() + 99999,
+            repo_root=tmp_path,
+        )
+        assert wrong["released"] is False
+        assert wrong.get("owner_mismatch") is True
+
+        # Owning PID releases cleanly
+        rel1 = task_runner.release_pre_dispatch_reservation(
+            res_id,
+            tracker_path=t_path,
+            ledger_path=ledger_path,
+            out_dir=att_dir,
+            candidate_sha=base_sha,
+            reason="BLOCKED_AUTH:login_required",
+            owner_pid=os.getpid(),
+            repo_root=tmp_path,
+        )
+        assert rel1["released"] is True
+
+        led_after = task_runner.load_ledger(ledger_path, repo_root=tmp_path)
+        t_after = task_runner.load_g4_tracker(t_path, task_id=task_id)
+        assert led_after["state"] == initial_state
+        assert led_after["g4_invocations_by_sha"][base_sha] == 0
+        assert res_id not in led_after["active_g4_reservations"]
+        assert t_after["sha_invocations"][base_sha] == 0
+        assert res_id not in t_after["in_flight"]
+        marker = json.loads((att_dir / ".reclaimed.json").read_text(encoding="utf-8"))
+        assert marker["stage"] == "PRE_DISPATCH"
+        assert marker["reason"] == "BLOCKED_AUTH:login_required"
+        assert not (att_dir / "consolidated-review.json").exists()
+
+        # Duplicate call is idempotent and does not underflow or double-refund
+        rel2 = task_runner.release_pre_dispatch_reservation(
+            res_id,
+            tracker_path=t_path,
+            ledger_path=ledger_path,
+            out_dir=att_dir,
+            candidate_sha=base_sha,
+            reason="BLOCKED_AUTH:login_required",
+            owner_pid=os.getpid(),
+            repo_root=tmp_path,
+        )
+        assert rel2["released"] is False
+        assert rel2["already_released"] is True
+        assert task_runner.load_ledger(ledger_path)["g4_invocations_by_sha"][base_sha] == 0

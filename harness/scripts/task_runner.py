@@ -3365,6 +3365,222 @@ def _is_sha_superseded_or_active(
     return False
 
 
+def _apply_stage_a_pre_dispatch_mutation(
+    *,
+    res_id: str | None,
+    r_sha: str,
+    reclaim_reason: str,
+    pid: int | None,
+    pkt_epoch: Any,
+    norm_r_out: str,
+    out_dir: Path | None,
+    now_iso: str,
+    owner_t: dict[str, Any] | None,
+    owner_t_path: Path | None,
+    ledger: dict[str, Any] | None,
+    mutated_trackers: set[Path],
+    pending_reclaimed_markers: list[tuple[Path, dict[str, Any]]],
+    mutated_ledger_box: list[bool],
+    include_reason_in_marker: bool = False,
+) -> dict[str, Any]:
+    """Shared Stage A pre-dispatch reservation refund and marker staging (Spec 3.8)."""
+    t_already_reclaimed = (
+        owner_t is not None
+        and res_id is not None
+        and (owner_t.get("attempts") or {}).get(res_id, {}).get("status")
+        == "RECLAIMED_PRE_DISPATCH"
+    )
+    popped_t = None
+    if owner_t is not None and res_id:
+        popped_t = (owner_t.get("in_flight") or {}).pop(res_id, None)
+        if popped_t is not None and owner_t_path is not None:
+            mutated_trackers.add(owner_t_path)
+    popped_l = None
+    if ledger is not None and res_id:
+        popped_l = (ledger.get("active_g4_reservations") or {}).pop(res_id, None)
+        if popped_l is not None:
+            mutated_ledger_box[0] = True
+
+    if out_dir is not None and out_dir.exists() and not (out_dir / ".reclaimed.json").is_file():
+        marker_payload: dict[str, Any] = {
+            "stage": "PRE_DISPATCH",
+            "reclaimed_at_utc": now_iso,
+            "reservation_id": res_id,
+        }
+        if include_reason_in_marker:
+            marker_payload["reason"] = reclaim_reason
+        pending_reclaimed_markers.append((out_dir / ".reclaimed.json", marker_payload))
+
+    refund_t = (popped_t is not None) and not t_already_reclaimed
+    if owner_t is not None and owner_t_path is not None:
+        _materialize_tracker_legacy_counts(owner_t)
+        if res_id and not t_already_reclaimed:
+            att_ent: dict[str, Any] = {
+                "candidate_sha": r_sha,
+                "status": "RECLAIMED_PRE_DISPATCH",
+                "out_dir": norm_r_out,
+                "completed_at_utc": now_iso,
+            }
+            if pkt_epoch is not None:
+                att_ent["packet_epoch"] = pkt_epoch
+            owner_t.setdefault("attempts", {})[res_id] = att_ent
+            mutated_trackers.add(owner_t_path)
+        if norm_r_out:
+            prev_comp = (owner_t.get("completed_attempts") or {}).get(norm_r_out)
+            if isinstance(prev_comp, dict) and prev_comp.get("status") == "IN_PROGRESS":
+                owner_t["completed_attempts"].pop(norm_r_out, None)
+                mutated_trackers.add(owner_t_path)
+        if refund_t and r_sha:
+            sha_map = owner_t.setdefault("sha_invocations", {})
+            sha_map[r_sha] = max(0, int(sha_map.get(r_sha, 0)) - 1)
+            mutated_trackers.add(owner_t_path)
+
+    if ledger is not None and popped_l is not None:
+        if r_sha:
+            l_sha_map = ledger.setdefault("g4_invocations_by_sha", {})
+            l_sha_map[r_sha] = max(0, int(l_sha_map.get(r_sha, 0)) - 1)
+        _append_event(
+            ledger,
+            "G4_RESERVATION_RECLAIMED",
+            {
+                "stage": "PRE_DISPATCH",
+                "reason": reclaim_reason,
+                "pid": pid,
+                "reservation_id": res_id,
+                "candidate_sha": r_sha,
+            },
+        )
+        mutated_ledger_box[0] = True
+
+    return {
+        "reservation_id": res_id,
+        "stage": "PRE_DISPATCH",
+        "reason": reclaim_reason,
+        "candidate_sha": r_sha,
+        "out_dir": str(out_dir) if out_dir is not None else None,
+        "gate_status": "RECLAIMED_PRE_DISPATCH",
+    }
+
+
+def release_pre_dispatch_reservation(
+    reservation_id: str,
+    *,
+    tracker_path: Path | None,
+    ledger_path: Path | None,
+    out_dir: Path | None,
+    candidate_sha: str,
+    reason: str,
+    owner_pid: int | None = None,
+    repo_root: Path | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Release this process's own pre-dispatch G4 reservation without touching ledger state.
+
+    Follows Spec 3.8 exact lock order and write order: ledger -> tracker -> ``.reclaimed.json``.
+    Idempotent on duplicate calls; refuses release if owned by another PID.
+    """
+    now_dt = now_utc or _now_utc()
+    now_iso = now_dt.isoformat()
+    root_dir = (repo_root or REPO_ROOT).resolve()
+    eff_pid = owner_pid if owner_pid is not None else os.getpid()
+
+    tracker_list = [tracker_path.resolve()] if tracker_path is not None else []
+    lock_paths = collect_sorted_g4_lock_paths(
+        tracker_list,
+        ledger_path,
+        require_existing_ledger=True,
+    )
+
+    mutated_trackers: set[Path] = set()
+    mutated_ledger_box: list[bool] = [False]
+    pending_reclaimed_markers: list[tuple[Path, dict[str, Any]]] = []
+
+    with ExitStack() as stack:
+        for lp in lock_paths:
+            stack.enter_context(_ledger_lock(lp))
+
+        owner_t: dict[str, Any] | None = None
+        owner_t_path: Path | None = None
+        if tracker_path is not None and tracker_path.is_file():
+            owner_t_path = tracker_path.resolve()
+            owner_t = load_g4_tracker(owner_t_path)
+
+        ledger: dict[str, Any] | None = None
+        if ledger_path is not None and ledger_path.is_file():
+            ledger = load_ledger(ledger_path, repo_root=root_dir)
+
+        t_ent = (
+            (owner_t.get("in_flight") or {}).get(reservation_id)
+            if isinstance(owner_t, dict)
+            else None
+        )
+        l_ent = (
+            (ledger.get("active_g4_reservations") or {}).get(reservation_id)
+            if isinstance(ledger, dict)
+            else None
+        )
+        if t_ent is None and l_ent is None:
+            return {
+                "released": False,
+                "already_released": True,
+                "reservation_id": reservation_id,
+                "reason": reason,
+            }
+
+        # Owner check: only the owning process may release its reservation
+        for ent in (l_ent, t_ent):
+            if isinstance(ent, dict) and ent.get("pid") is not None:
+                if int(ent["pid"]) != int(eff_pid):
+                    return {
+                        "released": False,
+                        "already_released": False,
+                        "owner_mismatch": True,
+                        "reservation_id": reservation_id,
+                        "reason": "owner_pid_mismatch",
+                    }
+
+        pkt_epoch = None
+        for ent in (l_ent, t_ent):
+            if isinstance(ent, dict) and ent.get("packet_epoch") is not None:
+                pkt_epoch = ent.get("packet_epoch")
+                break
+        norm_r_out = str(out_dir.resolve()) if out_dir is not None else ""
+
+        _apply_stage_a_pre_dispatch_mutation(
+            res_id=reservation_id,
+            r_sha=candidate_sha,
+            reclaim_reason=reason,
+            pid=eff_pid,
+            pkt_epoch=pkt_epoch,
+            norm_r_out=norm_r_out,
+            out_dir=out_dir,
+            now_iso=now_iso,
+            owner_t=owner_t,
+            owner_t_path=owner_t_path,
+            ledger=ledger,
+            mutated_trackers=mutated_trackers,
+            pending_reclaimed_markers=pending_reclaimed_markers,
+            mutated_ledger_box=mutated_ledger_box,
+            include_reason_in_marker=True,
+        )
+
+        # Exact write order: ledger -> tracker -> .reclaimed.json
+        if mutated_ledger_box[0] and ledger is not None and ledger_path is not None:
+            save_ledger(ledger_path, ledger)
+        if owner_t_path is not None and owner_t_path in mutated_trackers and owner_t is not None:
+            save_g4_tracker(owner_t_path, owner_t)
+        for marker_path, marker_payload in pending_reclaimed_markers:
+            if not marker_path.is_file():
+                _atomic_write_json(marker_path, marker_payload)
+
+    return {
+        "released": True,
+        "already_released": False,
+        "reservation_id": reservation_id,
+        "reason": reason,
+    }
+
+
 def reclaim_stale_g4_reservations(
     *,
     tracker_path: Path | None,
@@ -3408,6 +3624,7 @@ def reclaim_stale_g4_reservations(
     deferred_settled_stage_c: list[tuple[str, Path]] = []
     mutated_trackers: set[Path] = set()
     mutated_ledger = False
+    mutated_ledger_box: list[bool] = [False]
     pending_reclaimed_markers: list[tuple[Path, dict[str, Any]]] = []
 
     with ExitStack() as stack:
@@ -3864,91 +4081,26 @@ def reclaim_stale_g4_reservations(
                 or any(out_dir.glob("pass*.stderr.log"))
             )
             if not has_dispatch_artifacts:
-                # Stage A — Pre-dispatch
-                t_already_reclaimed = (
-                    owner_t is not None
-                    and res_id is not None
-                    and (owner_t.get("attempts") or {}).get(res_id, {}).get("status")
-                    == "RECLAIMED_PRE_DISPATCH"
-                )
-                popped_t = None
-                if owner_t is not None and res_id:
-                    popped_t = (owner_t.get("in_flight") or {}).pop(res_id, None)
-                    if popped_t is not None and owner_t_path is not None:
-                        mutated_trackers.add(owner_t_path)
-                popped_l = None
-                if ledger is not None and res_id:
-                    popped_l = (ledger.get("active_g4_reservations") or {}).pop(res_id, None)
-                    if popped_l is not None:
-                        mutated_ledger = True
-
-                if (
-                    out_dir is not None
-                    and out_dir.exists()
-                    and not (out_dir / ".reclaimed.json").is_file()
-                ):
-                    pending_reclaimed_markers.append(
-                        (
-                            out_dir / ".reclaimed.json",
-                            {
-                                "stage": "PRE_DISPATCH",
-                                "reclaimed_at_utc": now_iso,
-                                "reservation_id": res_id,
-                            },
-                        )
-                    )
-
-                refund_t = (popped_t is not None) and not t_already_reclaimed
-                if owner_t is not None and owner_t_path is not None:
-                    _materialize_tracker_legacy_counts(owner_t)
-                    if res_id and not t_already_reclaimed:
-                        att_ent = {
-                            "candidate_sha": r_sha,
-                            "status": "RECLAIMED_PRE_DISPATCH",
-                            "out_dir": norm_r_out,
-                            "completed_at_utc": now_iso,
-                        }
-                        if pkt_epoch is not None:
-                            att_ent["packet_epoch"] = pkt_epoch
-                        owner_t.setdefault("attempts", {})[res_id] = att_ent
-                        mutated_trackers.add(owner_t_path)
-                    if norm_r_out:
-                        prev_comp = (owner_t.get("completed_attempts") or {}).get(norm_r_out)
-                        if isinstance(prev_comp, dict) and prev_comp.get("status") == "IN_PROGRESS":
-                            owner_t["completed_attempts"].pop(norm_r_out, None)
-                            mutated_trackers.add(owner_t_path)
-                    if refund_t and r_sha:
-                        sha_map = owner_t.setdefault("sha_invocations", {})
-                        sha_map[r_sha] = max(0, int(sha_map.get(r_sha, 0)) - 1)
-                        mutated_trackers.add(owner_t_path)
-
-                if ledger is not None and popped_l is not None:
-                    if r_sha:
-                        l_sha_map = ledger.setdefault("g4_invocations_by_sha", {})
-                        l_sha_map[r_sha] = max(0, int(l_sha_map.get(r_sha, 0)) - 1)
-                    _append_event(
-                        ledger,
-                        "G4_RESERVATION_RECLAIMED",
-                        {
-                            "stage": "PRE_DISPATCH",
-                            "reason": reclaim_reason,
-                            "pid": pid,
-                            "reservation_id": res_id,
-                            "candidate_sha": r_sha,
-                        },
-                    )
-                    mutated_ledger = True
-
+                # Stage A — Pre-dispatch (shared helper)
                 reclaimed_events.append(
-                    {
-                        "reservation_id": res_id,
-                        "stage": "PRE_DISPATCH",
-                        "reason": reclaim_reason,
-                        "candidate_sha": r_sha,
-                        "out_dir": str(out_dir) if out_dir is not None else None,
-                        "gate_status": "RECLAIMED_PRE_DISPATCH",
-                    }
+                    _apply_stage_a_pre_dispatch_mutation(
+                        res_id=res_id,
+                        r_sha=r_sha,
+                        reclaim_reason=reclaim_reason,
+                        pid=pid,
+                        pkt_epoch=pkt_epoch,
+                        norm_r_out=norm_r_out,
+                        out_dir=out_dir,
+                        now_iso=now_iso,
+                        owner_t=owner_t,
+                        owner_t_path=owner_t_path,
+                        ledger=ledger,
+                        mutated_trackers=mutated_trackers,
+                        pending_reclaimed_markers=pending_reclaimed_markers,
+                        mutated_ledger_box=mutated_ledger_box,
+                    )
                 )
+                mutated_ledger = mutated_ledger or mutated_ledger_box[0]
                 continue
 
             # Stage C — Dispatched, unconsolidated

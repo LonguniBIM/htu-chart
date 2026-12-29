@@ -14545,3 +14545,17 @@ def test_g4_fix4_seeded_tracker_entry_excluded_on_usage_mismatch(tmp_path: Path)
 
 
 
+
+
+
+def test_rc8_codex_auth_re_matches_not_logged_in_and_api_key_not_supported() -> None:
+    """Slice 2 (RC-8): Not logged in and api_key_not_supported classify as auth failures."""
+    from harness.scripts import codex_room_review as crr
+
+    for sample in (
+        "Not logged in",
+        "Error: authentication required to read rate limits",
+        "401 Unauthorized: api_key_not_supported",
+        "refresh token was revoked",
+    ):
+        assert crr.CODEX_AUTH_RE.search(sample) is not None, f"Failed to match: {sample}"

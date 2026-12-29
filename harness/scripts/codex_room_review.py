@@ -131,7 +131,8 @@ PROVENANCE_TUPLE_KEYS: tuple[str, ...] = (
 
 CODEX_AUTH_RE = re.compile(
     r"(?:\b401\b|\bunauthorized\b|token_revoked|invalidated oauth token"
-    r"|refresh token was revoked|invalid_api_key|authentication failed)",
+    r"|refresh token was revoked|invalid_api_key|authentication failed"
+    r"|not logged in|authentication required|api_key_not_supported)",
     re.IGNORECASE,
 )
 CODEX_QUOTA_MARKERS: tuple[str, ...] = (
@@ -6844,6 +6845,7 @@ def _execute_after_preflight(
 
     prior_unreused_findings: dict[str, dict[str, Any]] = {}
     resume_block_errors: list[str] = []
+    pending_reused_writes: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     if resume_dir is not None:
         resume_consolidated = task_runner._read_optional_json_dict(
             resume_dir / "consolidated-review.json"
@@ -6862,14 +6864,8 @@ def _execute_after_preflight(
             )
             if loaded is not None:
                 loaded_payload, loaded_prov = loaded
-                (out_dir / f"{pass_name}.json").write_text(
-                    json.dumps(loaded_payload, indent=2) + "\n",
-                    encoding="utf-8",
-                )
-                (out_dir / f"{pass_name}.provenance.json").write_text(
-                    json.dumps(loaded_prov, indent=2) + "\n",
-                    encoding="utf-8",
-                )
+                # Spec 3.8: hold reused passes in memory until after preflight and .dispatch-started.json
+                pending_reused_writes[pass_name] = (loaded_payload, loaded_prov)
                 state.payload = loaded_payload
                 state.backend = loaded_prov["backend"]
                 state.model = loaded_prov["model"]
@@ -6994,7 +6990,43 @@ def _execute_after_preflight(
 
     _sync_abort_ctx()
 
+    def _flush_pending_reused_writes() -> None:
+        for p_name, (p_payload, p_prov) in list(pending_reused_writes.items()):
+            p_json = out_dir / f"{p_name}.json"
+            p_prov_path = out_dir / f"{p_name}.provenance.json"
+            if not p_json.is_file():
+                p_json.write_text(json.dumps(p_payload, indent=2) + "\n", encoding="utf-8")
+            if not p_prov_path.is_file():
+                p_prov_path.write_text(json.dumps(p_prov, indent=2) + "\n", encoding="utf-8")
+        pending_reused_writes.clear()
+
+    def _release_pre_dispatch_and_exit(
+        gate_status: str,
+        reason: str,
+        detail: str = "",
+    ) -> int:
+        released = False
+        if active_reservation_id:
+            rel = task_runner.release_pre_dispatch_reservation(
+                active_reservation_id,
+                tracker_path=active_tracker_path,
+                ledger_path=active_ledger_path,
+                out_dir=out_dir,
+                candidate_sha=candidate_sha,
+                reason=f"{gate_status}:{reason}",
+                owner_pid=os.getpid(),
+                repo_root=git_top,
+            )
+            released = bool(rel.get("released") or rel.get("already_released"))
+        if detail:
+            print(f"[codex_room_review] {detail}", file=sys.stderr)
+        print(
+            f"status={gate_status} reason={reason} run_released={'true' if released else 'false'}"
+        )
+        return 2
+
     def _finalize_and_exit() -> int:
+        _flush_pending_reused_writes()
         _sync_abort_ctx()
         sf_ledger, sf_root_dir, sf_attempt_roots, sf_attempt_dirs, sf_ctx_err = _resolve_scope_freeze_context(
             args,
@@ -7243,28 +7275,28 @@ def _execute_after_preflight(
 
     def _mark_dispatch_started() -> None:
         marker_path = out_dir / ".dispatch-started.json"
-        if marker_path.is_file():
-            return
-        pkt_ep = (
-            reservation_meta.get("packet_epoch")
-            if isinstance(reservation_meta, dict)
-            else None
-        )
-        if pkt_ep is None:
-            pkt_cand = args.task_packet or (
-                git_top / "harness" / "runs" / args.task_id / "packet.md"
+        if not marker_path.is_file():
+            pkt_ep = (
+                reservation_meta.get("packet_epoch")
+                if isinstance(reservation_meta, dict)
+                else None
             )
-            pkt_ep = task_runner.extract_packet_epoch(pkt_cand)
-        task_runner._atomic_write_json(
-            marker_path,
-            {
-                "reservation_id": active_reservation_id,
-                "dispatched_at_utc": datetime.now(timezone.utc).isoformat(),
-                "candidate_sha": candidate_sha,
-                "base_sha": info["base_sha"],
-                "packet_epoch": pkt_ep,
-            },
-        )
+            if pkt_ep is None:
+                pkt_cand = args.task_packet or (
+                    git_top / "harness" / "runs" / args.task_id / "packet.md"
+                )
+                pkt_ep = task_runner.extract_packet_epoch(pkt_cand)
+            task_runner._atomic_write_json(
+                marker_path,
+                {
+                    "reservation_id": active_reservation_id,
+                    "dispatched_at_utc": datetime.now(timezone.utc).isoformat(),
+                    "candidate_sha": candidate_sha,
+                    "base_sha": info["base_sha"],
+                    "packet_epoch": pkt_ep,
+                },
+            )
+        _flush_pending_reused_writes()
 
     def _verify_agy_readonly(before_status: str) -> str | None:
         try:
@@ -7617,7 +7649,6 @@ def _execute_after_preflight(
     if codex_prefix is not None and window_guard_enabled and any(
         not s.is_complete for s in states.values()
     ):
-        _mark_dispatch_started()
         probe_role = "pass1" if not states["pass1"].is_complete else "pass2"
         probe_rt = args.runtime_root / f"topstep-review-{probe_role}"
         if not probe_rt.is_dir():
