@@ -1268,6 +1268,7 @@ def run_boxed_codex_launch(
             time.sleep(0.05)
 
         res.exit_code = rv.poll()
+        relay_lost_before_end = relay_lost_flag.is_set()
         before_cnt, after_cnt = box.end_tree()
         time.sleep(0.2)
         scanned_lines = watcher.stop()
@@ -1278,7 +1279,7 @@ def run_boxed_codex_launch(
             raise LaunchError("BLOCKED_INFRA", "direct_traffic")
         if after_cnt > 0:
             raise LaunchError("BLOCKED_INFRA", "processes_left")
-        if not gate.alive or (relay_lost_flag.is_set() and res.exit_code is None):
+        if not gate.alive or (relay_lost_before_end and res.exit_code is None):
             raise LaunchError("BLOCKED_INFRA", "gate_lost")
 
         if mode == "rehearsal" and gate.failure == "rehearsal done":
