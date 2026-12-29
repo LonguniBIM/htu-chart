@@ -63,6 +63,39 @@ PASS_EVENTS_RE = re.compile(
     r"response\.(created|in_progress|completed|incomplete|failed|"
     r"content_part\.\w+|output_text\.[\w.]+|reasoning\w*\.[\w.]+)$"
 )
+_METADATA_FORBIDDEN_KEYS: frozenset[str] = frozenset(
+    {
+        "item",
+        "output",
+        "call_id",
+        "function_call",
+        "custom_tool_call",
+        "tool_call",
+        "tool_calls",
+        "mcp_call",
+        "mcp_calls",
+        "mcpcalls",
+        "arguments",
+    }
+)
+
+
+def _has_forbidden_metadata_key(obj: Any) -> str | None:
+    """Recursively reject executable/tool keys inside response.metadata events."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in _METADATA_FORBIDDEN_KEYS:
+                return str(k)
+            nested = _has_forbidden_metadata_key(v)
+            if nested is not None:
+                return nested
+    elif isinstance(obj, list):
+        for elem in obj:
+            nested = _has_forbidden_metadata_key(elem)
+            if nested is not None:
+                return nested
+    return None
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX12_RE = re.compile(r"^[0-9a-f]{12}$")
 
@@ -731,6 +764,11 @@ class NetGate:
                 raise GateRefused("tool item never completed")
             resp_obj = {k: v for k, v in event["response"].items() if k != "output"}
             return dict(event, response=resp_obj)
+        if etype == "response.metadata":
+            bad_key = _has_forbidden_metadata_key(event)
+            if bad_key is not None:
+                raise GateRefused(f"response.metadata contains forbidden field: {bad_key}")
+            return event
         if PASS_EVENTS_RE.match(etype):
             return event
         raise GateRefused("unknown event " + etype)

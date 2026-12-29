@@ -599,3 +599,79 @@ def test_p101_login_helper_renew_handles_https_origin_and_errors(
     assert h.renew_auth_header() is None
     assert (False, "start") not in calls
     _ = orig_init
+
+
+def test_preflight_strips_account_id_from_rate_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_codex_preflight must recursively drop accountId/account_id from returned rate_limits."""
+    from harness.scripts import codex_launch
+
+    exe = tmp_path / "codex.exe"
+    exe.write_bytes(b"fake-exe")
+
+    class _FakeHelper:
+        def __init__(self, *a, **kw) -> None:
+            self.gate = type("G", (), {"captured_auth_header": ("Bearer TOK", "acct-secret")})()
+            self.proc = type("P", (), {"pid": 1234, "poll": lambda self: None})()
+            self.pinned_home = None
+
+        def start(self, **kw):
+            return {"codexHome": str(tmp_path / "home")}
+
+        def call(self, method: str, params=None, **kw):
+            if method == "account/read":
+                return {"account": {"type": "chatgpt", "planType": "team"}}
+            if method == "configRequirements/read":
+                return {}
+            if method == "config/read":
+                return {
+                    "layers": [],
+                    "config": {
+                        "model": "gpt-6.2-sol",
+                        "model_reasoning_effort": "medium",
+                        "approval_policy": "never",
+                        "agents": {"enabled": False},
+                        "web_search": "disabled",
+                        "project_doc_max_bytes": 0,
+                        "project_root_markers": [],
+                        "features": {f: False for f in codex_launch.DISABLED_FEATURES},
+                    },
+                }
+            if method == "account/rateLimits/read":
+                return {
+                    "accountId": "secret-uuid-123",
+                    "rateLimits": {"primary": {"usedPercent": 18}, "account_id": "nested-secret"},
+                }
+            return {}
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(codex_launch, "LoginHelper", _FakeHelper)
+    monkeypatch.setattr(codex_launch, "find_real_program", lambda pid: (exe, "a" * 64))
+    monkeypatch.setattr(codex_launch, "_parse_codex_version", lambda *a, **kw: "0.179.0")
+    monkeypatch.setattr(
+        codex_launch, "verify_companion_binaries", lambda *a, **kw: (True, {"codex.exe": "a" * 64}, None)
+    )
+    monkeypatch.setattr(
+        codex_launch,
+        "resolve_codex_route",
+        lambda *a, **kw: codex_launch.CodexRoute(
+            route="native", command=[str(exe)], reason="test", strip_codex_home_for_preflight=False
+        ),
+    )
+
+    pf = codex_launch.run_codex_preflight(
+        route_mode="native",
+        work_root=tmp_path / "work",
+        frozen_dir=tmp_path / "frozen",
+        rehearsal_record_path=tmp_path / "rh.json",
+        skip_rehearsal=True,
+    )
+    assert pf["status"] == "ok"
+    rl = pf["rate_limits"]
+    assert isinstance(rl, dict)
+    assert "accountId" not in rl
+    assert "account_id" not in rl["rateLimits"]
+    assert rl["rateLimits"]["primary"]["usedPercent"] == 18

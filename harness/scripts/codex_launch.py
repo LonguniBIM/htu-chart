@@ -1888,7 +1888,21 @@ def run_codex_preflight(
         tool_list_sha256 = rec_obj["declared_tools"]
 
     rl_res = data.get("rate_limits")
-    rate_limits_clean = rl_res if isinstance(rl_res, dict) and "_error" not in rl_res else None
+
+    def _strip_account_ids(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            return {
+                k: _strip_account_ids(v)
+                for k, v in obj.items()
+                if str(k).lower() not in {"accountid", "account_id"}
+            }
+        if isinstance(obj, list):
+            return [_strip_account_ids(x) for x in obj]
+        return obj
+
+    rate_limits_clean = (
+        _strip_account_ids(rl_res) if isinstance(rl_res, dict) and "_error" not in rl_res else None
+    )
 
     return {
         "status": "ok",
