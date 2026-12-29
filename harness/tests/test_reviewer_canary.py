@@ -652,3 +652,29 @@ def test_g4_fix2_canary_rejects_whitespace_padded_execution_contract_sha256(
 
 
 
+
+
+
+def test_d6_case1_clean_feature_uses_exact_fraction_under_low_decimal_prec() -> None:
+    """Slice 4 (D6): case1_clean_feature tick_distance is exact under prec=2 and >28-digit inputs."""
+    import decimal
+    from decimal import Decimal
+
+    from harness.scripts.reviewer_canary import CANARY_CASES, _build_parser
+
+    ns: dict[str, object] = {}
+    exec(CANARY_CASES[0].files["backend/app/engine/ticks.py"], ns)
+    fn = ns["tick_distance"]
+    assert callable(fn)
+
+    with decimal.localcontext() as ctx:
+        ctx.prec = 2
+        assert fn(0.0, 100.25, 0.25) == 401
+        assert fn(5000.25, 5001.00, 0.25) == 3
+
+    big = Decimal("1" + "0" * 30 + ".25")
+    assert fn(Decimal("0"), big, Decimal("0.25")) == 4 * 10**30 + 1
+
+    args = _build_parser().parse_args(["--backend", "codex"])
+    assert args.backend == "codex"
+    assert args.model is None

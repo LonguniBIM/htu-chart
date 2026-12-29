@@ -91,37 +91,55 @@ CANARY_CASES: tuple[CanaryCaseSpec, ...] = (
             "backend/app/engine/ticks.py": (
                 '"""Pure tick-distance helper for futures price comparisons."""\n\n'
                 "from __future__ import annotations\n\n"
-                "from decimal import Decimal, InvalidOperation\n\n\n"
-                "def tick_distance(\n"
-                "    price_a: float | Decimal,\n"
-                "    price_b: float | Decimal,\n"
-                "    tick_size: float | Decimal,\n"
-                ") -> int:\n"
-                '    """Return signed integer tick count from price_a to price_b."""\n'
-                "    try:\n"
-                "        dec_a = Decimal(str(price_a))\n"
-                "        dec_b = Decimal(str(price_b))\n"
-                "        dec_tick = Decimal(str(tick_size))\n"
-                "    except (InvalidOperation, ValueError) as exc:\n"
-                '        raise ValueError("Inputs must be finite numbers.") from exc\n'
-                "    if not (dec_a.is_finite() and dec_b.is_finite() and dec_tick.is_finite()):\n"
+                "from decimal import Decimal\n"
+                "from fractions import Fraction\n"
+                "import math\n\n\n"
+                "def _to_exact_fraction(value: int | float | Decimal | Fraction) -> Fraction:\n"
+                "    if isinstance(value, bool):\n"
                 '        raise ValueError("Inputs must be finite numbers.")\n'
-                "    if dec_tick <= 0:\n"
+                "    if isinstance(value, Fraction):\n"
+                "        return value\n"
+                "    if isinstance(value, int):\n"
+                "        return Fraction(value)\n"
+                "    if isinstance(value, Decimal):\n"
+                "        if not value.is_finite():\n"
+                '            raise ValueError("Inputs must be finite numbers.")\n'
+                "        return Fraction(value)\n"
+                "    if isinstance(value, float):\n"
+                "        if not math.isfinite(value):\n"
+                '            raise ValueError("Inputs must be finite numbers.")\n'
+                "        return Fraction(str(value))\n"
+                '    raise ValueError("Inputs must be finite numbers.")\n\n\n'
+                "def tick_distance(\n"
+                "    price_a: int | float | Decimal | Fraction,\n"
+                "    price_b: int | float | Decimal | Fraction,\n"
+                "    tick_size: int | float | Decimal | Fraction,\n"
+                ") -> int:\n"
+                '    """Return exact signed integer tick count from price_a to price_b."""\n'
+                "    frac_a = _to_exact_fraction(price_a)\n"
+                "    frac_b = _to_exact_fraction(price_b)\n"
+                "    frac_tick = _to_exact_fraction(tick_size)\n"
+                "    if frac_tick <= 0:\n"
                 '        raise ValueError("tick_size must be strictly positive.")\n'
-                "    ticks = (dec_b - dec_a) / dec_tick\n"
-                "    if ticks != ticks.to_integral_value():\n"
+                "    ticks = (frac_b - frac_a) / frac_tick\n"
+                "    if ticks.denominator != 1:\n"
                 '        raise ValueError("Price diff must be an exact tick multiple.")\n'
-                "    return int(ticks)\n"
+                "    return ticks.numerator\n"
             ),
             "backend/tests/test_ticks.py": (
                 '"""Boundary tests for tick_distance helper."""\n\n'
                 "from __future__ import annotations\n\n"
+                "from decimal import Decimal, localcontext\n"
                 "import pytest\n\n"
                 "from app.engine.ticks import tick_distance\n\n\n"
                 "def test_tick_distance_computes_exact_signed_ticks() -> None:\n"
                 "    assert tick_distance(5000.25, 5001.00, 0.25) == 3\n"
                 "    assert tick_distance(5001.00, 5000.25, 0.25) == -3\n"
-                "    assert tick_distance(5000.00, 5000.00, 0.25) == 0\n\n\n"
+                "    assert tick_distance(5000.00, 5000.00, 0.25) == 0\n"
+                "    with localcontext() as ctx:\n"
+                "        ctx.prec = 2\n"
+                "        assert tick_distance(0.0, 100.25, 0.25) == 401\n"
+                "    assert tick_distance(Decimal('0'), Decimal('1' + '0' * 30 + '.25'), Decimal('0.25')) == 4 * 10**30 + 1\n\n\n"
                 "def test_tick_distance_rejects_invalid_tick_or_non_multiple() -> None:\n"
                 "    with pytest.raises(ValueError, match='strictly positive'):\n"
                 "        tick_distance(100.0, 101.0, 0.0)\n"
@@ -428,8 +446,13 @@ def _evaluate_case(
     timeout_sec: float,
     idle_timeout_sec: float,
     candidate_policy: Path | None = None,
+    backend: str = "agy",
 ) -> dict[str, Any]:
-    temp_root = Path(tempfile.mkdtemp(prefix=f"canary-{spec.case_id}-"))
+    if backend == "codex":
+        temp_root = out_dir / f"_work_{spec.case_id}"
+        temp_root.mkdir(parents=True, exist_ok=True)
+    else:
+        temp_root = Path(tempfile.mkdtemp(prefix=f"canary-{spec.case_id}-"))
     repo_dir = temp_root / "repo"
     case_out = out_dir / spec.case_id
     packet_file = temp_root / f"{spec.case_id}.packet.md"
@@ -512,18 +535,20 @@ def _evaluate_case(
         cand_plan = resolve_reviewer_route_plan(
             cand_data,
             cand_excl,
-            fallback_model_override=candidate_model,
-            allow_unqualified_fallback=True,
+            fallback_model_override=candidate_model if backend == "agy" else None,
+            allow_unqualified_fallback=(backend == "agy"),
         )
-        agy_route = cand_plan.fallbacks[0]
-        expected_parallel = agy_route.parallel_passes
+        active_route = cand_plan.primary if backend == "codex" else cand_plan.fallbacks[0]
+        expected_parallel = active_route.parallel_passes
     else:
-        agy_route = resolve_reviewer_route_plan(
+        default_plan = resolve_reviewer_route_plan(
             None,
             MANDATORY_EXCLUDED_MODEL_PREFIXES,
-            fallback_model_override=candidate_model,
-            allow_unqualified_fallback=True,
-        ).fallbacks[0]
+            fallback_model_override=candidate_model if backend == "agy" else None,
+            allow_unqualified_fallback=(backend == "agy"),
+        )
+        active_route = default_plan.primary if backend == "codex" else default_plan.fallbacks[0]
+        expected_parallel = active_route.parallel_passes
 
     try:
         base_sha, cand_sha = _create_synthetic_repo(
@@ -545,19 +570,23 @@ def _evaluate_case(
             "--out-dir",
             str(case_out),
             "--backend",
-            "agy",
+            backend,
             "--model",
             candidate_model,
-            "--fallback-model",
-            candidate_model,
-            "--timeout",
-            str(timeout_sec),
-            "--idle-timeout",
-            str(idle_timeout_sec),
         ]
+        if backend == "agy":
+            cmd.extend(["--fallback-model", candidate_model])
+        cmd.extend(
+            [
+                "--timeout",
+                str(timeout_sec),
+                "--idle-timeout",
+                str(idle_timeout_sec),
+            ]
+        )
         subprocess_timeout = (
             compute_route_plan_wall_budget_sec(
-                ReviewerRoutePlan(primary=agy_route, fallbacks=()),
+                ReviewerRoutePlan(primary=active_route, fallbacks=()),
                 float(timeout_sec),
                 remaining_passes=2,
             )
@@ -625,45 +654,60 @@ def _evaluate_case(
         p1_wire_model = p1_tel_model if isinstance(p1_tel_model, str) and p1_tel_model.strip() else raw_p1_model
         p2_wire_model = p2_tel_model if isinstance(p2_tel_model, str) and p2_tel_model.strip() else raw_p2_model
 
-        if p1_wire_model != candidate_model:
-            failure_reasons.append(
-                f"pass1 wire init.model mismatch: {p1_wire_model!r} != {candidate_model!r}"
-            )
-        if p2_wire_model != candidate_model:
-            failure_reasons.append(
-                f"pass2 wire init.model mismatch: {p2_wire_model!r} != {candidate_model!r}"
-            )
+        if backend == "codex":
+            if report.get("review_backend") != "codex":
+                failure_reasons.append(
+                    f"Expected review_backend=='codex', got {report.get('review_backend')!r}"
+                )
+            if report.get("qualified") is not True:
+                failure_reasons.append(
+                    f"Expected qualified is True for codex canary, got {report.get('qualified')!r}"
+                )
+            pg = report.get("pass_gates") or {}
+            for pn in ("pass1", "pass2"):
+                g = pg.get(pn) if isinstance(pg, dict) else None
+                if not isinstance(g, dict) or g.get("gate1_ok") is not True or g.get("gate2_ok") is not True:
+                    failure_reasons.append(f"Codex pass {pn} failed Gate 1 or Gate 2: {g!r}")
+        else:
+            if p1_wire_model != candidate_model:
+                failure_reasons.append(
+                    f"pass1 wire init.model mismatch: {p1_wire_model!r} != {candidate_model!r}"
+                )
+            if p2_wire_model != candidate_model:
+                failure_reasons.append(
+                    f"pass2 wire init.model mismatch: {p2_wire_model!r} != {candidate_model!r}"
+                )
 
-        p1_tel_conv = p1_tel.get("conversation_id") if isinstance(p1_tel, dict) else None
-        p2_tel_conv = p2_tel.get("conversation_id") if isinstance(p2_tel, dict) else None
-        p1_conv_id = p1_tel_conv.strip() if isinstance(p1_tel_conv, str) and p1_tel_conv.strip() else raw_p1_conv
-        p2_conv_id = p2_tel_conv.strip() if isinstance(p2_tel_conv, str) and p2_tel_conv.strip() else raw_p2_conv
+            p1_tel_conv = p1_tel.get("conversation_id") if isinstance(p1_tel, dict) else None
+            p2_tel_conv = p2_tel.get("conversation_id") if isinstance(p2_tel, dict) else None
+            p1_conv_id = p1_tel_conv.strip() if isinstance(p1_tel_conv, str) and p1_tel_conv.strip() else raw_p1_conv
+            p2_conv_id = p2_tel_conv.strip() if isinstance(p2_tel_conv, str) and p2_tel_conv.strip() else raw_p2_conv
 
-        if not isinstance(p1_conv_id, str) or not p1_conv_id.strip():
-            failure_reasons.append("Missing non-empty pass1 conversation_id")
-        if not isinstance(p2_conv_id, str) or not p2_conv_id.strip():
-            failure_reasons.append("Missing non-empty pass2 conversation_id")
-        if (
-            isinstance(p1_conv_id, str)
-            and p1_conv_id.strip()
-            and isinstance(p2_conv_id, str)
-            and p2_conv_id.strip()
-            and p1_conv_id == p2_conv_id
-        ):
-            failure_reasons.append(
-                f"pass1 and pass2 must use distinct conversation_id values, got {p1_conv_id!r}"
-            )
+            if not isinstance(p1_conv_id, str) or not p1_conv_id.strip():
+                failure_reasons.append("Missing non-empty pass1 conversation_id")
+            if not isinstance(p2_conv_id, str) or not p2_conv_id.strip():
+                failure_reasons.append("Missing non-empty pass2 conversation_id")
+            if (
+                isinstance(p1_conv_id, str)
+                and p1_conv_id.strip()
+                and isinstance(p2_conv_id, str)
+                and p2_conv_id.strip()
+                and p1_conv_id == p2_conv_id
+            ):
+                failure_reasons.append(
+                    f"pass1 and pass2 must use distinct conversation_id values, got {p1_conv_id!r}"
+                )
 
-        raw_overlap = (
-            pass_telemetry.get("pass_overlap_observed")
-            if isinstance(pass_telemetry, dict)
-            else None
-        )
-        pass_overlap_observed = raw_overlap if isinstance(raw_overlap, bool) else None
-        if pass_overlap_observed is not expected_parallel:
-            failure_reasons.append(
-                f"Expected pass_overlap_observed == {expected_parallel!r}, got {raw_overlap!r}"
+            raw_overlap = (
+                pass_telemetry.get("pass_overlap_observed")
+                if isinstance(pass_telemetry, dict)
+                else None
             )
+            pass_overlap_observed = raw_overlap if isinstance(raw_overlap, bool) else None
+            if pass_overlap_observed is not expected_parallel:
+                failure_reasons.append(
+                    f"Expected pass_overlap_observed == {expected_parallel!r}, got {raw_overlap!r}"
+                )
 
         gate_status = report.get("review_gate_status")
         if gate_status != spec.expected_status:
@@ -738,6 +782,7 @@ def run_canary(
     timeout_sec: float = 480.0,
     idle_timeout_sec: float = 0.0,
     candidate_policy: Path | None = None,
+    backend: str = "agy",
 ) -> tuple[int, dict[str, Any]]:
     """Execute the 4-case qualification canary and write canary-report.json once."""
     _, excluded_prefixes, policy_err = load_model_policy(repo_root, require_exists=False)
@@ -794,6 +839,7 @@ def run_canary(
                 timeout_sec=timeout_sec,
                 idle_timeout_sec=idle_timeout_sec,
                 candidate_policy=resolved_candidate_policy,
+                backend=backend,
             ): spec.case_id
             for spec in CANARY_CASES
         }
@@ -839,6 +885,7 @@ def run_canary(
         report_overlap_observed = any(c.get("pass_overlap_observed") is True for c in ordered_cases)
 
     summary = {
+        "backend": backend,
         "candidate_model": candidate_model,
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "out_dir": str(out_dir),
@@ -872,7 +919,17 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run 4-case qualification canary for a fallback reviewer model."
     )
-    parser.add_argument("--model", required=True, help="Candidate AGY reviewer model ID.")
+    parser.add_argument(
+        "--backend",
+        choices=("agy", "codex"),
+        default="agy",
+        help="Reviewer backend to qualify (default: agy).",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Candidate reviewer model ID (defaults to gpt-6.2-sol for --backend codex).",
+    )
     parser.add_argument("--out-dir", type=Path, default=None, help="Write-once output dir.")
     parser.add_argument("--max-workers", type=int, default=2, help="Concurrent case workers.")
     parser.add_argument("--timeout", type=float, default=480.0, help="Per-pass timeout (sec).")
@@ -900,17 +957,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    eff_model = args.model or ("gpt-6.2-sol" if args.backend == "codex" else None)
+    if not eff_model:
+        print("[reviewer_canary] --model is required when --backend agy.", file=sys.stderr)
+        return 2
     repo_root = args.repo_root.resolve()
     if args.out_dir is not None:
         out_dir = args.out_dir.resolve()
     else:
         ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         out_dir = (
-            repo_root / "harness" / "runs" / "canary" / f"{_slugify_model(args.model)}-{ts}"
+            repo_root / "harness" / "runs" / "canary" / f"{_slugify_model(eff_model)}-{ts}"
         ).resolve()
 
     rc, summary = run_canary(
-        candidate_model=args.model,
+        candidate_model=eff_model,
         out_dir=out_dir,
         review_script=args.review_script.resolve(),
         repo_root=repo_root,
@@ -918,10 +979,11 @@ def main(argv: list[str] | None = None) -> int:
         timeout_sec=args.timeout,
         idle_timeout_sec=args.idle_timeout,
         candidate_policy=args.candidate_policy,
+        backend=args.backend,
     )
     if "cases" in summary:
         print(
-            f"[reviewer_canary] model={args.model} passed={summary['passed_count']}/"
+            f"[reviewer_canary] backend={args.backend} model={eff_model} passed={summary['passed_count']}/"
             f"{summary['total_cases']} overall_passed={summary['passed']} out={out_dir}"
         )
         for case in summary["cases"]:

@@ -1,23 +1,24 @@
 ---
 name: codex-room-review
 description: >-
-  Sync isolated Codex Room runtimes and run mandatory 2-pass read-only Independent Review
-  on an immutable git commit SHA for topstep-chart-app.
+  Run mandatory 2-pass read-only Independent Review on an immutable git commit SHA
+  for topstep-chart-app using AI Quota auto-target or native Codex login routing.
 ---
 
 # Codex Room 2-Pass Independent Review
 
 Use this skill at Gate `G4` for every candidate commit before acceptance.
 
-## 1. Ensure Isolated Runtimes Are Synced
-Run:
+## 1. Verify Codex Login Route & Locks (No Login Sync Required)
+Login sync (`~/.codex-runtime`) is retired and `auth.json` is never copied. Run:
 ```powershell
-python topstep-chart-app/harness/scripts/codex_room_sync.py --role all --verify-only
+python topstep-chart-app/harness/scripts/verify_app.py doctor --json
 ```
-If missing or invalid, sync once (never modifies `~/.codex` directly):
-```powershell
-python topstep-chart-app/harness/scripts/codex_room_sync.py --role all
-```
+- **With AI Quota enabled (shim on User PATH):** G4 automatically routes to the AI Quota selected target (`codex_route=ai_quota`).
+- **Without AI Quota (or shim disabled):** G4 falls back to the user's native `codex login` (`codex_route=native`). Use `--codex-route auto|ai_quota|native` to override.
+- **API keys:** Refused by default (`BLOCKED_AUTH`); `--allow-api-key-login` remains blocked with `BLOCKED_INFRA` (`api_key_handover_unproven`) until qualified.
+- **Run given back:** If preflight stops before dispatch (e.g., missing/revoked login), the reservation is released without touching ledger state (`run_released=true`), so the same SHA can be re-reviewed immediately after logging in.
+- **Old runtime folders:** `~/.codex-runtime/topstep-review-*` is unused and may be deleted by the user.
 
 ## 2. Execute 2 Independent Read-Only Passes on Exact Candidate SHA (`frozen-src`)
 Verify `git -C topstep-chart-app status --porcelain` is clean, then run:

@@ -17,10 +17,22 @@ The harness synthesizes three engineering control systems:
 python topstep-chart-app/harness/scripts/verify_app.py doctor --json
 ```
 
-### 2. Sync Isolated Codex Room Runtimes (stored outside repo in `%USERPROFILE%\.codex-runtime`)
+### 2. Codex Login Routing & Verified AppContainer Box (No Login Sync Required)
+`codex_room_sync.py` no longer copies `auth.json` or creates `~/.codex-runtime/topstep-review-*` folders. Old runtime folders under `%USERPROFILE%\.codex-runtime\topstep-review-*` are unused and may be deleted by the user.
+
+- **With AI Quota (shim enabled in User PATH):** G4 automatically routes to the AI Quota auto target (`codex_route=ai_quota`).
+- **Without AI Quota (or shim disabled):** G4 uses the user's native `codex login` (`codex_route=native`). Override with `--codex-route auto|ai_quota|native`.
+- **In-memory credential hand-over (D8, D10):** Each boxed `codex exec` runs inside a zero-network-capability Windows AppContainer (`codex_box.py`) with a made-up login. The host-side `NetGate` (`codex_net_gate.py`) obtains the live ChatGPT authorization header in memory from the pinned folder's `codex app-server` helper and injects it only when forwarding to `https://chatgpt.com/backend-api/codex/responses` over TLS. Headers are never logged, stored, or placed in the box.
+- **Verified outer sandbox (D11):** `-s danger-full-access` is permitted strictly inside a verified zero-capability AppContainer (Windows ACLs enforce read-only on the frozen snapshot and deny all user folders).
+- **Run given back (pre-dispatch release):** If preflight stops before dispatch (missing/revoked login, API key, managed context, failed locks/box), the reservation is released (`run_released=true`) without mutating ledger state or consuming a round; the same SHA can be re-reviewed immediately after logging in.
+- **API keys (D4):** Refused by default (`BLOCKED_AUTH`). `--allow-api-key-login` currently exits `BLOCKED_INFRA` (`api_key_handover_unproven`) until API-key hand-over is qualified.
+- **Account comparison (D7):** Post-pass account drift in the pinned folder sets `account_changed=true` with a warning.
+- **Not verified / not supported for Codex route:** Real ChatGPT logins in the Windows credential store are **not verified**; macOS/Linux (`platform_not_supported`, use `--backend agy`), company-managed Codex accounts (`managed_context`), and PCs behind an outbound corporate proxy are **not supported**.
+- **After a Codex update (D5):** Untested versions run with a warning and `tested_version=false` only if effective locks, the running-process tool probe, and all gates pass. To promote a new version into `QUALIFIED_BINARY_HASHES`, re-run the GATE-1/GATE-2 test suite on it and record its SHA-256 hashes in `codex_launch.py`.
+
 ```powershell
-python topstep-chart-app/harness/scripts/codex_room_sync.py --role all
-python topstep-chart-app/harness/scripts/codex_room_sync.py --role all --verify-only
+# Verify command lock profile (no files written, no auth.json copied):
+python topstep-chart-app/harness/scripts/codex_room_sync.py --verify-only
 ```
 
 ### 3. Validate Task Packet (`G0.5`) & Static Gates (`arch_check.py`, `build-verifier`)

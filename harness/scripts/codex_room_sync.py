@@ -1063,32 +1063,38 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    roles = ["pass1", "pass2"] if args.role == "all" else [args.role]
+    try:
+        from harness.scripts import codex_launch
+    except ImportError:
+        import codex_launch
 
     if args.verify_only:
-        all_ok = True
-        for role in roles:
-            res = verify_role(role, args.runtime_root)
-            status = "OK" if res["ok"] else "FAIL"
-            print(f"[codex_room_sync:verify] {role} ({res['runtime_dir']}): {status} auth={res.get('auth_present')}")
-            for err in res["errors"]:
-                print(f"  - {err}")
-            if not res["ok"]:
-                all_ok = False
-        return 0 if all_ok else 1
+        cmd = codex_launch.build_codex_exec_command(
+            "codex.exe",
+            model=args.model or EXPECTED_REVIEW_MODEL,
+            reasoning_effort=EXPECTED_REASONING_EFFORT,
+            openai_base_url="http://127.0.0.1:1/verify",
+            cwd=REPO_ROOT,
+            box_verified=True,
+        )
+        ok, errs = codex_launch.verify_codex_command(
+            cmd,
+            {},
+            box_verified=True,
+            expected_model=args.model or EXPECTED_REVIEW_MODEL,
+            expected_effort=EXPECTED_REASONING_EFFORT,
+        )
+        status = "OK" if ok else "FAIL"
+        print(f"[codex_room_sync:verify] command_profile={status}")
+        for err in errs:
+            print(f"  - {err}")
+        return 0 if ok else 1
 
-    for role in roles:
-        receipt = sync_role(
-            role=role,
-            base_home=args.base_home,
-            runtime_root=args.runtime_root,
-            model_override=args.model,
-            dry_run=args.dry_run,
-        )
-        print(
-            f"[codex_room_sync] role={role} runtime={receipt['runtime_dir']} "
-            f"auth_copied={receipt['auth_copied']} dry_run={receipt['dry_run']}"
-        )
+    print(
+        "[codex_room_sync] Login sync is no longer needed: G4 Codex review routes directly "
+        "through AI Quota (when enabled) or native `codex login` without copying auth.json. "
+        "Old ~/.codex-runtime/topstep-review-* folders are unused and may be deleted by the user."
+    )
     return 0
 
 

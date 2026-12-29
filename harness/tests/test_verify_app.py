@@ -501,3 +501,27 @@ def test_policy_consumers_fail_closed_on_excluded_models_and_corrupt_policy(
 
     (repo_path / "harness" / "model-policy.json").write_text("{corrupt", encoding="utf-8")
     assert codex_room_sync.verify_role("pass1", rt, repo_root=repo_path)["ok"] is False
+
+
+
+def test_slice4_codex_room_sync_never_copies_auth_and_verify_only_passes(
+    tmp_path: Path, capsys
+) -> None:
+    """Slice 4: codex_room_sync.py no longer copies auth.json; --verify-only checks command locks."""
+    from harness.scripts import codex_room_sync
+
+    rt_root = tmp_path / "rt"
+    base_home = tmp_path / "base"
+    base_home.mkdir()
+    (base_home / "auth.json").write_text('{"tokens":{"access_token":"secret"}}', encoding="utf-8")
+
+    rc_sync = codex_room_sync.main(
+        ["--role", "all", "--base-home", str(base_home), "--runtime-root", str(rt_root)]
+    )
+    assert rc_sync == 0
+    assert not rt_root.exists()
+    out = capsys.readouterr().out
+    assert "no longer needed" in out.lower()
+
+    rc_ver = codex_room_sync.main(["--verify-only"])
+    assert rc_ver == 0

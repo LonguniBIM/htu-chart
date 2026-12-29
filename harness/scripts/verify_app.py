@@ -349,6 +349,49 @@ def run_doctor(root: Path, runtime_root: Path) -> dict[str, Any]:
     hooks_report = _check_hooks(root)
     policy_report = _check_model_policy(root)
 
+    # Codex login routing diagnostics (Spec 3.6)
+    codex_routing: dict[str, Any] = {}
+    try:
+        try:
+            from harness.scripts import codex_launch
+        except ImportError:
+            import codex_launch
+        rt = codex_launch.resolve_codex_route("auto")
+        if rt.blocked_status:
+            codex_routing = {
+                "route": rt.route,
+                "reason": rt.blocked_reason,
+                "login_check": rt.blocked_status,
+                "auth_mode": None,
+                "codex_version": None,
+                "tested_version": False,
+                "locks_ok": False,
+            }
+        else:
+            pf = codex_launch.run_codex_preflight(
+                route_mode="auto",
+                work_root=root / "harness" / "runs" / "_doctor_tmp",
+                frozen_dir=root,
+                rehearsal_record_path=root / "harness" / "runs" / "_doctor_tmp" / "reh.json",
+                skip_rehearsal=True,
+            )
+            helper = pf.pop("_login_helper", None)
+            pf.pop("_auth_header", None)
+            if helper is not None:
+                helper.close()
+            codex_routing = {
+                "route": pf.get("route"),
+                "route_fallback_reason": pf.get("route_fallback_reason"),
+                "codex_version": pf.get("codex_version"),
+                "tested_version": bool(pf.get("tested_version")),
+                "checked_home_label": pf.get("checked_home_label"),
+                "login_check": pf.get("status"),
+                "auth_mode": pf.get("auth_mode"),
+                "locks_ok": pf.get("status") == "ok",
+            }
+    except Exception as exc:
+        codex_routing = {"route": "error", "login_check": f"error: {type(exc).__name__}"}
+
     required_tools_ok = all(tools[k] is not None for k in ("python", "uv", "ruff", "pytest", "node", "pnpm", "git"))
     bundle_ok = lwc_bundle.is_file()
     lwc_clean_ok = lwc_git["clean"] is not False
@@ -378,6 +421,7 @@ def run_doctor(root: Path, runtime_root: Path) -> dict[str, Any]:
             "pass1": pass1_runtime,
             "pass2": pass2_runtime,
         },
+        "codex_routing": codex_routing,
     }
 
 
@@ -601,7 +645,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"lwc_clean={report['lightweight_charts_git']['clean']} "
                 f"hooks={report['hooks']['ok']} model_policy={report['model_policy']['ok']} "
                 f"codex_room_p1={report['codex_room']['pass1']['ok']} "
-                f"codex_room_p2={report['codex_room']['pass2']['ok']}"
+                f"codex_room_p2={report['codex_room']['pass2']['ok']} "
+                f"codex_route={report.get('codex_routing', {}).get('route')} "
+                f"codex_login={report.get('codex_routing', {}).get('login_check')} "
+                f"auth_mode={report.get('codex_routing', {}).get('auth_mode')}"
             )
         return 0 if report["ok"] else 1
     if args.command == "launch":

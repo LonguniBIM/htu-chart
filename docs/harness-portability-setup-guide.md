@@ -581,7 +581,7 @@ Prompts and shell keyword greps are trivially bypassed (`python -c "open('.env')
      ```
    - Resolve every unintended hit (including `harness/tests/`, `.agents/skills/correct-loop/SKILL.md`, `overlays/*.config.toml`, and `docs/WORKSPACE_PROTOCOL.md`) **before** qualifying the canary—any later edit to overlays, prompts, or `codex_room_review.py` changes `execution_contract_sha256` and invalidates `canary-report.json`.
 3. **If `codex` CLI is authenticated (`codex_room_authenticated == true`):**
-   - Run `python harness/scripts/codex_room_sync.py --role all` and `--verify-only` to lock `sandbox_mode = "read-only"`, `approval_policy = "never"`, `multi_agent = false`, `model = "gpt-6.2-sol"`, `model_reasoning_effort = "medium"` (`parallel_passes = true`).
+   - Login sync is no longer needed and `auth.json` is never copied (G4 routes directly through AI Quota when enabled or native `codex login` inside a verified Windows AppContainer box). Run `python harness/scripts/codex_room_sync.py --verify-only` to verify the command lock profile.
 4. **Always run `reviewer_canary.py` LAST (after finalizing overlays, prompts, and `model-policy.json`):**
    - Adapt Case 3 of `reviewer_canary.py` to `<DEST_SECURITY_INVARIANT>` and run the live 4-case canary against the candidate fallback model:
      ```bash
