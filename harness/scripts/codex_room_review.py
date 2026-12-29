@@ -7925,6 +7925,9 @@ def _execute_after_preflight(
         else:
             _boxed_done = True
 
+        login_helper = None
+        auth_header = None
+        initial_acct_id = None
         if _boxed_done:
             login_helper = pf.pop("_login_helper", None)
             auth_header = pf.pop("_auth_header", None)
