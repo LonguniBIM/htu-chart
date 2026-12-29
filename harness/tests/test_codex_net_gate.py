@@ -465,21 +465,29 @@ def test_p1005_netgate_catches_renewal_exception_and_fails_closed() -> None:
         model.server_close()
 
 
-def test_response_metadata_benign_allowed_and_forbidden_refused() -> None:
-    """Live OpenAI backend emits response.metadata; allow benign metadata, refuse executable fields."""
+def test_response_metadata_dropped_and_unknown_event_refused() -> None:
+    """Live OpenAI backend emits response.metadata; drop it safely without forwarding, keep unknown events refused."""
     req = _sample_request()
     th = compute_declared_tool_hash(req)
 
-    benign_events = [
+    events_with_meta = [
         {"type": "response.created", "response": {"id": "r1"}},
         {
             "type": "response.metadata",
             "sequence_number": 2,
-            "metadata": {"trace_id": "t1", "model": "gpt-6.2-sol"},
+            "response_id": "r1",
+            "metadata": {
+                "openai_chatgpt_moderation_metadata": {
+                    "prompt": {"omnimod": {"protection_type": "x", "outputs": []}},
+                    "generation": {},
+                    "tool_call": {},
+                    "tool_response": {},
+                }
+            },
         },
         {"type": "response.completed", "response": {"id": "r1", "usage": {}}},
     ]
-    model = _start_fake_model([{"events": benign_events}])
+    model = _start_fake_model([{"events": events_with_meta}])
     gate = NetGate(
         mode="review",
         target_url=f"http://127.0.0.1:{model.server_port}/responses",
@@ -502,21 +510,19 @@ def test_response_metadata_benign_allowed_and_forbidden_refused() -> None:
         code, body = _post(gate.port, f"/{gate.key}/responses", req2)
         assert code == 200
         assert gate.failure is None
-        assert "response.metadata" in body
+        assert "response.metadata" not in body
+        assert "response.completed" in body
     finally:
         gate.close()
         model.shutdown()
         model.server_close()
 
-    bad_events = [
+    unknown_events = [
         {"type": "response.created", "response": {"id": "r2"}},
-        {
-            "type": "response.metadata",
-            "metadata": {"nested": {"tool_calls": [{"name": "spawn_agent"}]}},
-        },
+        {"type": "response.mystery", "metadata": {}},
         {"type": "response.completed", "response": {"id": "r2", "usage": {}}},
     ]
-    model2 = _start_fake_model([{"events": bad_events}])
+    model2 = _start_fake_model([{"events": unknown_events}])
     gate2 = NetGate(
         mode="review",
         target_url=f"http://127.0.0.1:{model2.server_port}/responses",
@@ -537,7 +543,7 @@ def test_response_metadata_benign_allowed_and_forbidden_refused() -> None:
             ],
         )
         _post(gate2.port, f"/{gate2.key}/responses", req2)
-        assert gate2.failure == "response.metadata contains forbidden field: tool_calls"
+        assert gate2.failure == "unknown event response.mystery"
     finally:
         gate2.close()
         model2.shutdown()
