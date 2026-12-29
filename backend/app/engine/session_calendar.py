@@ -433,9 +433,30 @@ def pad_open_1d_rest_end_ts(
     *,
     root_symbol: str | None = None,
 ) -> int:
-    """Pad 1d REST end_ts by +4h (clamped to eff_now) when [span_s, span_e) has an open session."""
+    """Pad 1d REST end_ts past UTC midnight for closed sessions (incl. early closes) or +4h."""
     if tf == "1d" and has_open_session_in_range(span_s, span_e, root_symbol=root_symbol):
-        return max(span_e, min(eff_now, span_e + 4 * 3600))
+        target_end = span_e + 4 * 3600
+        last_closed_close_utc: int | None = None
+        cursor = session_trading_date(span_s)
+        last_td = session_trading_date(span_e - 1)
+        while cursor <= last_td:
+            schedule = get_session_schedule(cursor, root_symbol=root_symbol)
+            if (
+                schedule.close_utc is not None
+                and schedule.open_utc < span_e
+                and schedule.close_utc > span_s
+                and schedule.close_utc <= span_e
+                and (
+                    last_closed_close_utc is None
+                    or schedule.close_utc > last_closed_close_utc
+                )
+            ):
+                last_closed_close_utc = schedule.close_utc
+            cursor += timedelta(days=1)
+        if last_closed_close_utc is not None:
+            next_utc_01z = ((last_closed_close_utc - 1) // 86400 + 1) * 86400 + 3600
+            target_end = max(target_end, next_utc_01z)
+        return max(span_e, min(eff_now, target_end))
     return span_e
 
 

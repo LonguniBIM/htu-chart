@@ -386,6 +386,7 @@ def create_app(
             await backtest_service.stop()
             executor_arbiter.begin_drain()
             drain_deadline = time.monotonic() + 5.0
+            live_stop_timed_out = False
             live_stop_task = asyncio.create_task(
                 live_feed_service.stop(write_clean_marker=False)
             )
@@ -393,6 +394,8 @@ def create_app(
             def _swallow_late_live_stop_exc(done_task: asyncio.Task[Any]) -> None:
                 if not done_task.cancelled():
                     done_task.exception()
+                if live_stop_timed_out:
+                    live_feed_service.discard_shutdown_authority_receipt()
 
             live_stop_task.add_done_callback(_swallow_late_live_stop_exc)
             done_live, _ = await asyncio.wait(
@@ -400,6 +403,7 @@ def create_app(
                 timeout=max(0.0, drain_deadline - time.monotonic()),
             )
             if not done_live:
+                live_stop_timed_out = True
                 logger.warning(
                     "LiveFeedService.stop() exceeded shared 5.0s shutdown deadline; "
                     "continuing to arbiter drain"
@@ -407,6 +411,11 @@ def create_app(
                 live_stop_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await asyncio.wait({live_stop_task}, timeout=0.05)
+            live_stop_completed = (
+                live_stop_task in done_live
+                and not live_stop_task.cancelled()
+                and live_stop_task.exception() is None
+            )
             await alert_service.stop()
             await ws_broadcaster.close_all()
             drain_res = await executor_arbiter.shutdown(
@@ -420,9 +429,19 @@ def create_app(
                 loop._default_executor = None  # allow loop reuse in tests
             if drain_res.status == "QUIESCED_CLEAN":
                 shared_executor.shutdown(wait=False, cancel_futures=False)
-                await live_feed_service.finalize_clean_shutdown_marker()
+                if live_stop_completed:
+                    await live_feed_service.finalize_clean_shutdown_marker()
+                else:
+                    live_feed_service.discard_shutdown_authority_receipt()
+                    logger.warning(
+                        "Skipping clean_shutdown.marker because LiveFeedService.stop() "
+                        "did not complete cleanly (done=%s, cancelled=%s)",
+                        live_stop_task in done_live,
+                        live_stop_task.cancelled() if live_stop_task in done_live else False,
+                    )
                 sqlite_store.close()
             else:
+                live_feed_service.discard_shutdown_authority_receipt()
                 logger.error(
                     "Executor drain timeout (%s); skipping blocking sqlite_store.close() "
                     "and preserving ownership fences: remaining=%s",

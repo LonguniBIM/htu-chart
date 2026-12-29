@@ -5527,3 +5527,273 @@ async def test_followup_f1_abandoned_repair_preserves_complete_subspans_end_to_e
                 ]
     finally:
         sqlite.close()
+
+
+def test_dr001_early_close_1d_pad_all_9_holidays_and_boundaries() -> None:
+    """Contract: pad_open_1d_rest_end_ts anchors open 1d REST end_ts past UTC midnight
+    to next_utc_01:00Z whenever [span_s, span_e) contains a closed session (including all
+    9 CME early-close holidays in EST/EDT and MGC), while preserving +4h for ordinary
+    EST/EDT closes and non-session-close open-day ends (e.g. 02:00Z), eff_now floor, and
+    unpadded closed/non-1d spans.
+
+    Defect caught: Unanchored +4h padding on early-close sessions (e.g. 2026-12-24 18:15Z
+    + 4h = 22:15Z) stops before 00:00Z and fails to retrieve TopstepX's trade-date 1d bar,
+    or overfetches +23h on non-session-close open-day ends.
+    """
+    from datetime import date
+
+    from app.engine.session_calendar import (
+        _cme_holidays_for_year,
+        get_session_schedule,
+        pad_open_1d_rest_end_ts,
+    )
+
+    far_now = _utc_ts(2027, 1, 5, 0, 0)
+
+    # 1) Christmas Eve 2026-12-24 EST early close (18:15Z) -> must pad to 2026-12-25 01:00Z
+    xmas_eve_sched = get_session_schedule(date(2026, 12, 24), root_symbol="DA6")
+    assert xmas_eve_sched.is_early_close is True
+    assert xmas_eve_sched.close_utc == _utc_ts(2026, 12, 24, 18, 15)
+    assert pad_open_1d_rest_end_ts(
+        "1d",
+        xmas_eve_sched.open_utc,
+        xmas_eve_sched.close_utc,
+        far_now,
+        root_symbol="DA6",
+    ) == _utc_ts(2026, 12, 25, 1, 0)
+
+    # 2) All 9 CME early-close holidays in 2026 for both standard (MES) and metals (MGC)
+    early_dates = sorted(
+        d
+        for d, spec in _cme_holidays_for_year(2026, False).items()
+        if not spec.is_full_close and spec.early_close_et is not None
+    )
+    assert len(early_dates) == 9
+    for root in ("MES", "MGC"):
+        for h_date in early_dates:
+            sched = get_session_schedule(h_date, root_symbol=root)
+            assert sched.close_utc is not None
+            next_day = date.fromordinal(h_date.toordinal() + 1)
+            expected_01z = _utc_ts(next_day.year, next_day.month, next_day.day, 1, 0)
+            assert pad_open_1d_rest_end_ts(
+                "1d",
+                sched.open_utc,
+                sched.close_utc,
+                far_now,
+                root_symbol=root,
+            ) == expected_01z
+
+            # Admissibility clamp: span_e <= eff_now < target_end -> eff_now;
+            # eff_now < span_e -> span_e.
+            assert pad_open_1d_rest_end_ts(
+                "1d",
+                sched.open_utc,
+                sched.close_utc,
+                sched.close_utc + 600,
+                root_symbol=root,
+            ) == sched.close_utc + 600
+            assert pad_open_1d_rest_end_ts(
+                "1d",
+                sched.open_utc,
+                sched.close_utc,
+                sched.close_utc - 600,
+                root_symbol=root,
+            ) == sched.close_utc
+
+            # Non-1d timeframes remain unpadded
+            assert pad_open_1d_rest_end_ts(
+                "15m",
+                sched.open_utc,
+                sched.close_utc,
+                far_now,
+                root_symbol=root,
+            ) == sched.close_utc
+
+    # 3) Non-session-close open-day end (02:00Z, no intersecting session has close_utc <= span_e)
+    open_s = _utc_ts(2026, 12, 6, 23, 0)
+    mid_e = _utc_ts(2026, 12, 7, 2, 0)
+    assert pad_open_1d_rest_end_ts("1d", open_s, mid_e, far_now, root_symbol="MES") == (
+        mid_e + 4 * 3600
+    )
+
+    # 4) Ordinary EST (22:00Z -> 02:00Z) and EDT (21:00Z -> 01:00Z) preserved
+    est_s, est_e = _utc_ts(2026, 12, 6, 23, 0), _utc_ts(2026, 12, 7, 22, 0)
+    edt_s, edt_e = _utc_ts(2026, 6, 15, 22, 0), _utc_ts(2026, 6, 16, 21, 0)
+    assert pad_open_1d_rest_end_ts("1d", est_s, est_e, far_now, root_symbol="MES") == (
+        est_e + 4 * 3600
+    )
+    assert pad_open_1d_rest_end_ts("1d", edt_s, edt_e, far_now, root_symbol="MNQ") == (
+        edt_e + 4 * 3600
+    )
+
+    # 5) Multiday span ending on Christmas Eve early close -> pads to Dec 25 01:00Z
+    dec22_s = _utc_ts(2026, 12, 22, 23, 0)
+    assert xmas_eve_sched.close_utc is not None
+    assert pad_open_1d_rest_end_ts(
+        "1d",
+        dec22_s,
+        xmas_eve_sched.close_utc,
+        far_now,
+        root_symbol="MES",
+    ) == _utc_ts(2026, 12, 25, 1, 0)
+
+    # 6) Multiday span ending mid-session after a prior early close -> max(+4h, prev_close_01z)
+    dec23_sched = get_session_schedule(date(2026, 12, 23), root_symbol="MES")
+    dec24_mid = _utc_ts(2026, 12, 24, 2, 0)
+    assert pad_open_1d_rest_end_ts(
+        "1d",
+        dec23_sched.open_utc,
+        dec24_mid,
+        far_now,
+        root_symbol="MES",
+    ) == dec24_mid + 4 * 3600
+
+
+@pytest.mark.asyncio
+async def test_dr001_early_close_1d_pad_dec24_history_fixture(tmp_path: Path) -> None:
+    """Contract: HistoryBackfillService on Christmas Eve 2026-12-24 early-close 1d session
+    requests end_ts=2026-12-25T01:00:00Z, normalizes the 2026-12-24T00:00:00Z trade-date bar
+    to session open (2026-12-23T23:00:00Z), and filters out adjacent-day Dec 25 bars outside
+    [span_s, span_e).
+
+    Defect caught: Unanchored +4h end_ts (22:15Z) returns 0 bars for Dec 24 early close,
+    falsely marking PROVIDER_GAP, or leaks adjacent-day bars from the padded window.
+    """
+    settings = Settings(data_dir=tmp_path / "dr001_dec24" / "data", signalr_enabled=False)
+    sqlite = SqliteStore(tmp_path / "dr001_dec24" / "meta.db")
+    sqlite.initialize()
+    coord = _StoragePublicationCoordinator()
+    parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+
+    try:
+        span_s = _utc_ts(2026, 12, 23, 23, 0)  # Dec 23 18:00 ET
+        span_e = _utc_ts(2026, 12, 24, 18, 15)  # Dec 24 13:15 ET early close
+        expected_req_end = _utc_ts(2026, 12, 25, 1, 0)
+        dec24_mid = _utc_ts(2026, 12, 24, 0, 0)
+        dec25_mid = _utc_ts(2026, 12, 25, 0, 0)
+        eff_now = _utc_ts(2026, 12, 29, 10, 0)
+        cid_da6 = "CON.F.US.DA6.H27"
+
+        hist_calls: list[tuple[str, int, int]] = []
+
+        class _Dec24MidnightRest:
+            def active_redaction_secrets(self) -> tuple[str, ...]:
+                return ()
+
+            def redaction_scope(self) -> Any:
+                return _FakeRestClient(lambda **_kw: []).redaction_scope()
+
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                tf = str(kw["timeframe"])
+                s_ts = int(kw["start_ts"])
+                e_ts = int(kw["end_ts"])
+                hist_calls.append((tf, s_ts, e_ts))
+                bars: list[dict[str, Any]] = []
+                # Simulate TopstepX historical threshold: trade-date 1d bar omitted unless
+                # end_ts > 2026-12-24 23:00:00Z. Dec 25 is a full holiday (must not leak),
+                # so also assert the clean Dec 24 bar alone passes with quarantined_count=0.
+                if tf == "1d" and s_ts <= span_s and e_ts > _utc_ts(2026, 12, 24, 23, 0):
+                    bars.append(_wire_bar(dec24_mid, 0.6510, 0.6540, 0.6500, 0.6530, 120.0))
+                    if include_adjacent_holiday:
+                        bars.append(_wire_bar(dec25_mid, 0.6530, 0.6550, 0.6520, 0.6540, 10.0))
+                return PaginatedBarsResult(
+                    raw_bars=bars,
+                    pages_fetched=1,
+                    truncated=False,
+                    provider_gap=False,
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        include_adjacent_holiday = False
+        hist = HistoryBackfillService(settings, cast(Any, _Dec24MidnightRest()), parquet, sqlite)
+        res = await hist.sync_and_read_bars(
+            contract_id=cid_da6,
+            live=False,
+            timeframe="1d",
+            start_ts=span_s,
+            end_ts=span_e - 1,
+            root_symbol="6A",
+            now_utc=eff_now,
+        )
+        assert hist_calls == [("1d", span_s, expected_req_end)]
+        assert res.provider_gap is False
+        assert res.quarantined_count == 0
+        assert res.is_complete is True
+        assert [b.time for b in res.bars] == [span_s]
+        assert res.bars[0].is_closed is True
+        assert res.bars[0].close == pytest.approx(0.6530)
+
+        # Verify an adjacent-day Dec 25 bar inside the padded window is quarantined/excluded.
+        include_adjacent_holiday = True
+        hist_calls.clear()
+        res_adj = await hist.sync_and_read_bars(
+            contract_id="CON.F.US.EU6.H27",
+            live=False,
+            timeframe="1d",
+            start_ts=span_s,
+            end_ts=span_e - 1,
+            root_symbol="6E",
+            now_utc=eff_now,
+        )
+        assert hist_calls == [("1d", span_s, expected_req_end)]
+        assert res_adj.quarantined_count == 1
+        assert [b.time for b in res_adj.bars] == [span_s]
+
+        # Open-day adjacent bar (Thanksgiving Nov 26 -> Day After Nov 27) filters cleanly (0 q).
+        tkg_s = _utc_ts(2026, 11, 25, 23, 0)
+        tkg_e = _utc_ts(2026, 11, 26, 18, 0)
+        tkg_req_end = _utc_ts(2026, 11, 27, 1, 0)
+        tkg_mid = _utc_ts(2026, 11, 26, 0, 0)
+        dat_mid = _utc_ts(2026, 11, 27, 0, 0)
+        tkg_calls: list[tuple[str, int, int]] = []
+
+        class _ThanksgivingRest:
+            def active_redaction_secrets(self) -> tuple[str, ...]:
+                return ()
+
+            def redaction_scope(self) -> Any:
+                return _FakeRestClient(lambda **_kw: []).redaction_scope()
+
+            async def retrieve_bars_paginated(self, **kw: Any) -> PaginatedBarsResult:
+                tkg_calls.append((str(kw["timeframe"]), int(kw["start_ts"]), int(kw["end_ts"])))
+                return PaginatedBarsResult(
+                    raw_bars=[
+                        _wire_bar(tkg_mid, 6000.0, 6010.0, 5990.0, 6005.0, 100.0),
+                        _wire_bar(dat_mid, 6005.0, 6020.0, 6000.0, 6015.0, 50.0),
+                    ],
+                    pages_fetched=1,
+                    truncated=False,
+                    provider_gap=False,
+                    earliest_bar_time=None,
+                    latest_bar_time=None,
+                )
+
+        hist_tkg = HistoryBackfillService(settings, cast(Any, _ThanksgivingRest()), parquet, sqlite)
+        res_tkg = await hist_tkg.sync_and_read_bars(
+            contract_id="CON.F.US.MES.Z26",
+            live=False,
+            timeframe="1d",
+            start_ts=tkg_s,
+            end_ts=tkg_e - 1,
+            root_symbol="MES",
+            now_utc=eff_now,
+        )
+        assert tkg_calls == [("1d", tkg_s, tkg_req_end)]
+        assert res_tkg.quarantined_count == 0
+        assert res_tkg.is_complete is True
+        assert [b.time for b in res_tkg.bars] == [tkg_s]
+
+        key_1d_da6 = StorageDatasetKey("topstepx", False, cid_da6, "1d")
+        stored_bars = await parquet.read_bars(
+            key_1d_da6, start_ts=span_s, end_ts=expected_req_end, include_provisional=False
+        )
+        assert [b.time for b in stored_bars] == [span_s]
+        cov_hist = await sqlite.get_coverage_intervals(key_1d_da6)
+        assert any(
+            r.status == "COMPLETE" and r.start_ts == span_s and r.end_ts == span_e
+            for r in cov_hist
+        )
+        assert all(r.end_ts <= span_e for r in cov_hist)
+    finally:
+        sqlite.close()

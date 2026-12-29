@@ -19,6 +19,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, 
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal, cast
 
 from app.config import Settings
@@ -38,7 +39,11 @@ from app.engine.instruments import (
     ALL_ROOT_SYMBOLS,
     INSTRUMENTS,
     StorageDatasetKey,
+    _canonical_root_symbol,
+    contract_terminal_horizon_utc,
     infer_root_symbol,
+    is_contract_definitely_expired,
+    parse_canonical_topstepx_contract,
 )
 from app.engine.ohlcv import (
     DEFAULT_MAX_FUTURE_SKEW_SEC,
@@ -670,6 +675,16 @@ class ContractFeedRuntime:
     barrier_1d_rr_cursor: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class ShutdownAuthorityReceipt:
+    """Immutable proof that LiveFeedService.stop() teardown completed cleanly."""
+
+    boot_id: str
+    stop_seq: int
+    stop_completed: bool
+    fronts: Mapping[tuple[str, bool, str], str]
+
+
 class LiveFeedService:
     """Coordinates SignalR Market Hub, bounded recovery queue, REST reconciliation, and status."""
 
@@ -815,6 +830,9 @@ class LiveFeedService:
             else bool(scanner_enabled)
         )
         self._scanner_contracts: dict[str, str] = {}
+        self._authoritative_front_contracts: dict[tuple[str, bool, str], str] = {}
+        self._stop_seq: int = 0
+        self._shutdown_authority_receipt: ShutdownAuthorityReceipt | None = None
         self._scanner_symbol_errors: dict[str, str] = {}
         self._history_service = history_service
         self._scanner_bootstrap_days = max(1, min(int(scanner_bootstrap_days), 180))
@@ -3138,6 +3156,18 @@ class LiveFeedService:
                 )
 
         cov_key_set = set(cov_keys)
+        tracked_pairs = {
+            (c.contract_id.strip().upper(), bool(c.live_mode))
+            for c in self._contracts.values()
+        }
+        journal_stream_scopes = {
+            (
+                str(entry.get("provider") or "topstepx").strip().lower(),
+                bool(entry.get("live_mode")),
+                str(entry.get("contract_id") or "").strip().upper(),
+            )
+            for entry in entries.values()
+        }
         for key, root_sym in streams.items():
             eff_root = root_sym or infer_root_symbol(key.contract_id)
             expected_horizon = latest_closed_bucket_end_utc(
@@ -3200,11 +3230,23 @@ class LiveFeedService:
                     )
                 else:
                     _, wm_end = bucket_bounds(wm_ts, key.timeframe, root_symbol=eff_root)
+                    omitted_horizon = expected_horizon
+                    if (
+                        key.provider == "topstepx"
+                        and not journal_unreadable
+                        and (key.contract_id, key.live_mode) not in tracked_pairs
+                        and (key.provider, key.live_mode, key.contract_id)
+                        not in journal_stream_scopes
+                        and is_contract_definitely_expired(key.contract_id, startup_now)
+                    ):
+                        terminal_utc = contract_terminal_horizon_utc(key.contract_id)
+                        if terminal_utc is not None:
+                            omitted_horizon = min(expected_horizon, terminal_utc)
                     omitted_spans = (
-                        [(wm_end, expected_horizon)]
-                        if wm_end < expected_horizon
+                        [(wm_end, omitted_horizon)]
+                        if wm_end < omitted_horizon
                         and has_open_session_in_range(
-                            wm_end, expected_horizon, root_symbol=eff_root
+                            wm_end, omitted_horizon, root_symbol=eff_root
                         )
                         else []
                     )
@@ -3305,72 +3347,157 @@ class LiveFeedService:
                 key, [(0, max(1, expected_horizon), "unknown_floor")]
             )
 
+    def discard_shutdown_authority_receipt(self) -> None:
+        """Invalidate any staged shutdown authority receipt (fail-closed)."""
+        self._shutdown_authority_receipt = None
+
+    @staticmethod
+    async def _await_cancelled_child(task: asyncio.Task[Any]) -> None:
+        """Await a cancelled child task without swallowing cancellation of the caller task."""
+        try:
+            await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() > 0:
+                raise
+
+    @staticmethod
+    def _is_stream_provably_retired(
+        provider: str,
+        live_mode: bool,
+        contract_id: str,
+        now_utc: int,
+        *,
+        auth_fronts: Mapping[tuple[str, bool, str], str],
+        tracked_pairs: set[tuple[str, bool]],
+        journal_stream_scopes: set[tuple[str, bool, str]],
+    ) -> bool:
+        """Return True only when a TopstepX fence stream is superseded by an active front."""
+        norm_provider = str(provider or "").strip().lower()
+        norm_cid = str(contract_id or "").strip().upper()
+        norm_live = bool(live_mode)
+        if norm_provider != "topstepx":
+            return False
+        parsed = parse_canonical_topstepx_contract(norm_cid)
+        if parsed is None:
+            return False
+        root, year, month = parsed
+        if (norm_cid, norm_live) in tracked_pairs:
+            return False
+        if (norm_provider, norm_live, norm_cid) in journal_stream_scopes:
+            return False
+        auth_front = auth_fronts.get(("topstepx", norm_live, root))
+        if not auth_front or auth_front == norm_cid:
+            return False
+        auth_parsed = parse_canonical_topstepx_contract(auth_front)
+        if auth_parsed is None or auth_parsed[0] != root:
+            return False
+        return (auth_parsed[1], auth_parsed[2]) > (year, month)
+
     async def finalize_clean_shutdown_marker(self) -> bool:
         """Write clean_shutdown.marker when writers, queues, journals, and fences are clean."""
-        if (
-            self._storage_unhealthy
-            or self._parquet_mutations_blocked
-            or self._unflushed_closes_discarded_on_stop
-        ):
-            return False
-        if self._journal_unreadable or self._journal_entries or self._pending_close_ack:
-            return False
-        if any(not t.done() for t in self._corrupt_commit_tasks):
-            return False
-        if (
-            self._global_live_persist_queue
-            or self._global_live_persist_busy
-            or self._global_in_flight_persist_batch
-        ):
-            return False
-        if any(
-            bool(c.active_writers)
-            or bool(c.affected_intervals)
-            or bool(c.unhealed_gap_starts)
-            or bool(c.persist_queue)
-            or c.persist_busy
-            or bool(c.in_flight_persist_batch)
-            or bool(c.overflow_bucket_states)
-            for c in self._contracts.values()
-        ):
-            return False
-        managed_tfs = self._live_managed_timeframes()
-        if any(
-            f.timeframe in managed_tfs
-            for f in self._sqlite._get_startup_pending_fences_sync()
-        ):
-            return False
-        self._clean_marker_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "version": 1,
-            "clean": True,
-            "boot_id": self._boot_id,
-            "closed_at_utc": self._clock(),
-        }
-        tmp_path: Path | None = None
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=self._clean_marker_path.parent,
-                prefix=f".{self._clean_marker_path.stem}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp_file:
-                tmp_path = Path(tmp_file.name)
-                json.dump(payload, tmp_file, sort_keys=True)
-                tmp_file.flush()
-                os.fsync(tmp_file.fileno())
-            os.replace(tmp_path, self._clean_marker_path)
-            tmp_path = None
-        except OSError:
-            if tmp_path is not None and tmp_path.exists():
-                with contextlib.suppress(OSError):
-                    tmp_path.unlink()
-            return False
-        self._dirty_refresh_seq += 1
-        self._dirty_startup_active = False
-        return True
+            if (
+                self._storage_unhealthy
+                or self._parquet_mutations_blocked
+                or self._unflushed_closes_discarded_on_stop
+            ):
+                return False
+            if self._journal_unreadable or self._journal_entries or self._pending_close_ack:
+                return False
+            if any(not t.done() for t in self._corrupt_commit_tasks):
+                return False
+            if (
+                self._global_live_persist_queue
+                or self._global_live_persist_busy
+                or self._global_in_flight_persist_batch
+            ):
+                return False
+            if any(
+                bool(c.active_writers)
+                or bool(c.affected_intervals)
+                or bool(c.unhealed_gap_starts)
+                or bool(c.persist_queue)
+                or c.persist_busy
+                or bool(c.in_flight_persist_batch)
+                or bool(c.overflow_bucket_states)
+                for c in self._contracts.values()
+            ):
+                return False
+            if self._stopping:
+                receipt = self._shutdown_authority_receipt
+                if (
+                    receipt is not None
+                    and receipt.stop_completed is True
+                    and receipt.boot_id == self._boot_id
+                    and receipt.stop_seq == self._stop_seq
+                ):
+                    auth_fronts: Mapping[tuple[str, bool, str], str] = receipt.fronts
+                else:
+                    auth_fronts = {}
+            else:
+                auth_fronts = self._authoritative_front_contracts
+            managed_tfs = self._live_managed_timeframes()
+            now_utc = self._clock()
+            tracked_pairs = {
+                (c.contract_id.strip().upper(), bool(c.live_mode))
+                for c in self._contracts.values()
+            }
+            journal_stream_scopes = {
+                (
+                    str(e.get("provider") or "topstepx").strip().lower(),
+                    bool(e.get("live_mode")),
+                    str(e.get("contract_id") or "").strip().upper(),
+                )
+                for e in self._journal_entries.values()
+            }
+            if any(
+                f.timeframe in managed_tfs
+                and not self._is_stream_provably_retired(
+                    f.provider,
+                    bool(f.live_mode),
+                    f.contract_id,
+                    now_utc,
+                    auth_fronts=auth_fronts,
+                    tracked_pairs=tracked_pairs,
+                    journal_stream_scopes=journal_stream_scopes,
+                )
+                for f in self._sqlite._get_startup_pending_fences_sync()
+            ):
+                return False
+            self._clean_marker_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "version": 1,
+                "clean": True,
+                "boot_id": self._boot_id,
+                "closed_at_utc": now_utc,
+            }
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=self._clean_marker_path.parent,
+                    prefix=f".{self._clean_marker_path.stem}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tmp_file:
+                    tmp_path = Path(tmp_file.name)
+                    json.dump(payload, tmp_file, sort_keys=True)
+                    tmp_file.flush()
+                    os.fsync(tmp_file.fileno())
+                os.replace(tmp_path, self._clean_marker_path)
+                tmp_path = None
+            except OSError:
+                if tmp_path is not None and tmp_path.exists():
+                    with contextlib.suppress(OSError):
+                        tmp_path.unlink()
+                return False
+            self._dirty_refresh_seq += 1
+            self._dirty_startup_active = False
+            return True
+        finally:
+            self._shutdown_authority_receipt = None
 
     def _live_managed_timeframes(self) -> frozenset[str]:
         """Authoritative timeframes managed by live feed, recovery, or scanner."""
@@ -3576,26 +3703,61 @@ class LiveFeedService:
             self._recompute_aggregate_state()
             self._broadcast_status()
 
+    def _apply_staged_auth_fronts_locked(
+        self,
+        *,
+        eff_live: bool,
+        staged_auth_fronts: Mapping[str, str],
+    ) -> None:
+        """Commit or fail-closed pop authoritative active fronts under _hub_lifecycle_lock."""
+        for sym in self._scanner_symbols:
+            canonical_root = _canonical_root_symbol(sym)
+            key = ("topstepx", eff_live, canonical_root)
+            cid = staged_auth_fronts.get(canonical_root)
+            if cid is not None:
+                self._authoritative_front_contracts[key] = cid
+            else:
+                self._authoritative_front_contracts.pop(key, None)
+
     async def _resolve_scanner_contracts_map(
         self,
         eff_live: bool,
+        *,
+        _out_auth_fronts: dict[str, str] | None = None,
     ) -> tuple[dict[str, str], dict[str, str]]:
-        """Resolve front contracts for configured scanner_symbols without raising on failure."""
+        """Resolve front contracts for configured scanner_symbols without mutating self."""
         resolved: dict[str, str] = {}
         errors: dict[str, str] = {}
+        failed_roots: set[str] = set()
+        staged_auth: dict[str, str] = {}
         for sym in self._scanner_symbols:
+            expected_root = _canonical_root_symbol(sym)
             try:
                 matched = await self._rest.resolve_symbol(sym, live=eff_live)
                 cid = str(matched.get("id") or "").strip().upper()
                 if not cid:
                     raise ContractNotFoundError(f"Resolved contract for {sym} missing 'id'")
                 resolved[cid] = sym
+                if matched.get("activeContract") is True:
+                    parsed = parse_canonical_topstepx_contract(cid)
+                    if parsed is not None and parsed[0] == expected_root:
+                        staged_auth[expected_root] = cid
+                    else:
+                        failed_roots.add(expected_root)
+                else:
+                    failed_roots.add(expected_root)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                failed_roots.add(expected_root)
                 safe_err = self._redact(str(exc) or type(exc).__name__)
                 errors[sym] = safe_err
                 logger.warning("Scanner contract resolution failed for %s: %s", sym, safe_err)
+
+        if _out_auth_fronts is not None:
+            for root, cid in staged_auth.items():
+                if root not in failed_roots:
+                    _out_auth_fronts[root] = cid
 
         for old_cid, old_sym in self._scanner_contracts.items():
             if old_sym in errors and old_cid not in resolved:
@@ -3623,7 +3785,11 @@ class LiveFeedService:
             expected_scanner_gen = self._scanner_generation
             expected_feed_gen = self._generation
 
-            resolved, errors = await self._resolve_scanner_contracts_map(eff_live)
+            staged_auth_fronts: dict[str, str] = {}
+            resolved, errors = await self._resolve_scanner_contracts_map(
+                eff_live,
+                _out_auth_fronts=staged_auth_fronts,
+            )
             if (
                 self._scanner_generation != expected_scanner_gen
                 or self._generation != expected_feed_gen
@@ -3646,6 +3812,10 @@ class LiveFeedService:
                     return {}
                 self._scanner_symbol_errors = errors
                 self._last_scanner_refresh_mono = self._mono_clock()
+                self._apply_staged_auth_fronts_locked(
+                    eff_live=eff_live,
+                    staged_auth_fronts=staged_auth_fronts,
+                )
                 prev_scanner_ids = set(self._scanner_contracts.keys())
                 if not resolved and not prev_scanner_ids:
                     return {}
@@ -3736,8 +3906,7 @@ class LiveFeedService:
         self._scanner_refresh_task = None
         if task is not None and not task.done():
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await self._await_cancelled_child(task)
 
     def _start_scanner_refresh_task(
         self,
@@ -3782,6 +3951,7 @@ class LiveFeedService:
             async with self._hub_lifecycle_lock:
                 prev_scanner_ids = set(self._scanner_contracts.keys())
                 self._scanner_contracts.clear()
+                self._authoritative_front_contracts.clear()
                 self._scanner_symbol_errors.clear()
                 self._last_scanner_refresh_mono = None
                 if prev_scanner_ids:
@@ -4022,12 +4192,15 @@ class LiveFeedService:
             self._ensure_contract_recovery_queue(existing)
         return existing
 
-    async def start(self) -> None:
+    async def start(self, *, _preserve_authoritative_fronts: bool = False) -> None:
         """Start background watchdog and SignalR connection (if enabled & auth+contracts ready)."""
         if self._running:
             return
         self._stopping = False
         self._unflushed_closes_discarded_on_stop = False
+        self._shutdown_authority_receipt = None
+        if not _preserve_authoritative_fronts:
+            self._authoritative_front_contracts.clear()
         await self._ensure_hub_restriction_loaded()
         if self._stopping or self._running:
             return
@@ -4051,6 +4224,8 @@ class LiveFeedService:
             self._broadcast_status()
 
     def _reset_contracts_live_mode_locked(self, eff_live: bool) -> None:
+        for auth_key in [k for k in self._authoritative_front_contracts if k[1] != eff_live]:
+            del self._authoritative_front_contracts[auth_key]
         for cid, c_state in list(self._contracts.items()):
             if c_state.live_mode != eff_live:
                 self._clear_stream_hold_state(cid)
@@ -4117,10 +4292,12 @@ class LiveFeedService:
 
             resolved_scanner: dict[str, str] = {}
             scanner_errors: dict[str, str] = {}
+            staged_auth_fronts: dict[str, str] = {}
             did_resolve_scanner = False
             if self._scanner_enabled and self._auth.is_connected and self._scanner_symbols:
                 resolved_scanner, scanner_errors = await self._resolve_scanner_contracts_map(
-                    new_live
+                    new_live,
+                    _out_auth_fronts=staged_auth_fronts,
                 )
                 if (
                     self._scanner_generation != expected_scanner_gen
@@ -4144,6 +4321,13 @@ class LiveFeedService:
                 if did_resolve_scanner:
                     self._scanner_symbol_errors = scanner_errors
                     self._last_scanner_refresh_mono = self._mono_clock()
+                    if self._scanner_enabled:
+                        self._apply_staged_auth_fronts_locked(
+                            eff_live=new_live,
+                            staged_auth_fronts=staged_auth_fronts,
+                        )
+                    else:
+                        self._authoritative_front_contracts.clear()
                     if self._scanner_enabled and (resolved_scanner or prev_scanner_ids):
                         manual_ids = self._explicit_contracts - prev_scanner_ids
                         merged: list[tuple[str, str | None]] = [
@@ -4181,7 +4365,7 @@ class LiveFeedService:
                     await self._hub.update_contracts(
                         list(self._contracts.keys()), live_mode=new_live
                     )
-                    await self.start()
+                    await self.start(_preserve_authoritative_fronts=did_resolve_scanner)
                     self._broadcast_status()
                     return
 
@@ -4229,6 +4413,9 @@ class LiveFeedService:
 
     async def on_auth_disconnected(self) -> None:
         """Stop active SignalR and recovery tasks when TopstepX auth disconnects."""
+        async with self._hub_lifecycle_lock:
+            self._authoritative_front_contracts.clear()
+            self._shutdown_authority_receipt = None
         await self.stop()
 
     async def disconnect_with_auth(self) -> None:
@@ -4527,6 +4714,7 @@ class LiveFeedService:
 
     async def stop(self, *, write_clean_marker: bool = True) -> None:
         """Stop SignalR, recovery tasks, and watchdog cleanly on shutdown or disconnect."""
+        self._shutdown_authority_receipt = None
         self._stopping = True
         self._running = False
         if self._hub_session_owner is not None and self._hub_session_retiring is None:
@@ -4535,85 +4723,117 @@ class LiveFeedService:
         self._auth_retry_pending = False
         if self._pending_close_ack:
             self._unflushed_closes_discarded_on_stop = True
-        self._bump_generation_and_cancel_live_tasks()
-        await self._cancel_scanner_refresh_task()
-        if self._watchdog_task is not None and not self._watchdog_task.done():
-            self._watchdog_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._watchdog_task
-        self._watchdog_task = None
 
-        if self._recovery_task is not None and not self._recovery_task.done():
-            self._recovery_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._recovery_task
-        self._recovery_task = None
-
-        for c_state in self._contracts.values():
-            if c_state.recovery_task is not None and not c_state.recovery_task.done():
-                c_state.recovery_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await c_state.recovery_task
-            c_state.recovery_task = None
-            if c_state.persist_worker_task is not None and not c_state.persist_worker_task.done():
-                c_state.persist_worker_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await c_state.persist_worker_task
-            c_state.persist_worker_task = None
-            c_state.persist_busy = False
-            c_state.in_flight_persist_batch = ()
-            c_state.corrupt_commit_pending = False
-            for t in list(c_state.live_tick_tasks):
-                if not t.done():
-                    t.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await t
-            c_state.live_tick_tasks.clear()
-
+        staged_fronts: dict[tuple[str, bool, str], str] | None = None
         async with self._hub_lifecycle_lock:
-            self._last_connected_utc = None
-            for c_state in self._contracts.values():
-                c_state.subscribed_at_utc = None
-            self._transition_all_contracts("DISCONNECTED")
-            await self._stop_hub_locked()
+            if not self._storage_unhealthy and not self._journal_unreadable:
+                staged_fronts = dict(self._authoritative_front_contracts)
+            self._authoritative_front_contracts.clear()
 
-        for task in list(self._live_tick_tasks):
-            if not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-        self._live_tick_tasks.clear()
-        pending_corrupt = [t for t in self._corrupt_commit_tasks if not t.done()]
-        if pending_corrupt:
-            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
-                await asyncio.wait_for(
-                    asyncio.gather(*pending_corrupt, return_exceptions=True),
-                    timeout=2.0,
-                )
-            for task in pending_corrupt:
+        try:
+            self._bump_generation_and_cancel_live_tasks()
+            await self._cancel_scanner_refresh_task()
+            if self._watchdog_task is not None and not self._watchdog_task.done():
+                self._watchdog_task.cancel()
+                await self._await_cancelled_child(self._watchdog_task)
+            self._watchdog_task = None
+
+            if self._recovery_task is not None and not self._recovery_task.done():
+                self._recovery_task.cancel()
+                await self._await_cancelled_child(self._recovery_task)
+            self._recovery_task = None
+
+            for c_state in self._contracts.values():
+                if c_state.recovery_task is not None and not c_state.recovery_task.done():
+                    c_state.recovery_task.cancel()
+                    await self._await_cancelled_child(c_state.recovery_task)
+                c_state.recovery_task = None
+                if (
+                    c_state.persist_worker_task is not None
+                    and not c_state.persist_worker_task.done()
+                ):
+                    c_state.persist_worker_task.cancel()
+                    await self._await_cancelled_child(c_state.persist_worker_task)
+                c_state.persist_worker_task = None
+                c_state.persist_busy = False
+                c_state.in_flight_persist_batch = ()
+                c_state.corrupt_commit_pending = False
+                for t in list(c_state.live_tick_tasks):
+                    if not t.done():
+                        t.cancel()
+                        await self._await_cancelled_child(t)
+                c_state.live_tick_tasks.clear()
+
+            async with self._hub_lifecycle_lock:
+                self._last_connected_utc = None
+                for c_state in self._contracts.values():
+                    c_state.subscribed_at_utc = None
+                self._transition_all_contracts("DISCONNECTED")
+                await self._stop_hub_locked()
+
+            for task in list(self._live_tick_tasks):
                 if not task.done():
                     task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
-        self._corrupt_commit_tasks.clear()
-        self._global_live_persist_worker_task = None
-        self._global_live_persist_busy = False
-        self._global_in_flight_persist_batch = ()
-        self._global_corrupt_commit_pending = False
-        self._clear_stream_hold_state()
+                    await self._await_cancelled_child(task)
+            self._live_tick_tasks.clear()
+            pending_corrupt = [t for t in self._corrupt_commit_tasks if not t.done()]
+            if pending_corrupt:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*pending_corrupt, return_exceptions=True),
+                        timeout=2.0,
+                    )
+                except TimeoutError:
+                    pass
+                except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling() > 0:
+                        raise
+                for task in pending_corrupt:
+                    if not task.done():
+                        task.cancel()
+                        await self._await_cancelled_child(task)
+            self._corrupt_commit_tasks.clear()
+            self._global_live_persist_worker_task = None
+            self._global_live_persist_busy = False
+            self._global_in_flight_persist_batch = ()
+            self._global_corrupt_commit_pending = False
+            self._clear_stream_hold_state()
 
-        if self._quarantine_worker_task is not None and not self._quarantine_worker_task.done():
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._quarantine_queue.join(), timeout=0.5)
-            if not self._quarantine_worker_task.done():
-                self._quarantine_worker_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self._quarantine_worker_task
-        self._quarantine_worker_task = None
-        while not self._quarantine_queue.empty():
-            with contextlib.suppress(asyncio.QueueEmpty):
-                self._quarantine_queue.get_nowait()
-                self._quarantine_queue.task_done()
+            if (
+                self._quarantine_worker_task is not None
+                and not self._quarantine_worker_task.done()
+            ):
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._quarantine_queue.join(), timeout=0.5)
+                if not self._quarantine_worker_task.done():
+                    self._quarantine_worker_task.cancel()
+                    await self._await_cancelled_child(self._quarantine_worker_task)
+            self._quarantine_worker_task = None
+            while not self._quarantine_queue.empty():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    self._quarantine_queue.get_nowait()
+                    self._quarantine_queue.task_done()
+        except BaseException:
+            self._shutdown_authority_receipt = None
+            raise
+
+        current = asyncio.current_task()
+        if current is not None and current.cancelling() > 0:
+            self._shutdown_authority_receipt = None
+            raise asyncio.CancelledError()
+        self._stop_seq += 1
+        if (
+            staged_fronts is not None
+            and not self._storage_unhealthy
+            and not self._journal_unreadable
+        ):
+            self._shutdown_authority_receipt = ShutdownAuthorityReceipt(
+                boot_id=self._boot_id,
+                stop_seq=self._stop_seq,
+                stop_completed=True,
+                fronts=MappingProxyType(staged_fronts),
+            )
         if write_clean_marker:
             await self.finalize_clean_shutdown_marker()
 

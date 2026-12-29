@@ -4,11 +4,29 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
 AssetClass = Literal["FUT", "FX"]
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_CANONICAL_TOPSTEPX_CONTRACT_RE = re.compile(
+    r"^CON\.F\.US\.([A-Z0-9]+)\.([FGHJKMNQUVXZ])([0-9]{2})$"
+)
+_CME_MONTH_CODES: dict[str, int] = {
+    "F": 1,
+    "G": 2,
+    "H": 3,
+    "J": 4,
+    "K": 5,
+    "M": 6,
+    "N": 7,
+    "Q": 8,
+    "U": 9,
+    "V": 10,
+    "X": 11,
+    "Z": 12,
+}
 
 
 @dataclass(frozen=True)
@@ -114,6 +132,38 @@ def infer_root_symbol(contract_id: str) -> str | None:
         if f".{alias}." in upper_id or upper_id.endswith(f".{alias}"):
             return canonical
     return None
+
+
+def parse_canonical_topstepx_contract(contract_id: str) -> tuple[str, int, int] | None:
+    """Parse canonical TopstepX 5-segment ID into (canonical_root, year, month), or None."""
+    if not isinstance(contract_id, str):
+        return None
+    if not contract_id or contract_id != contract_id.strip():
+        return None
+    match = _CANONICAL_TOPSTEPX_CONTRACT_RE.fullmatch(contract_id.upper())
+    if match is None:
+        return None
+    raw_root, month_code, yy = match.groups()
+    canonical_root = _canonical_root_symbol(raw_root)
+    if canonical_root not in INSTRUMENTS:
+        return None
+    return (canonical_root, 2000 + int(yy), _CME_MONTH_CODES[month_code])
+
+
+def contract_terminal_horizon_utc(contract_id: str) -> int | None:
+    """Return UTC timestamp of first of month after contract delivery month, or None."""
+    parsed = parse_canonical_topstepx_contract(contract_id)
+    if parsed is None:
+        return None
+    _, year, month = parsed
+    next_year, next_month = (year + 1, 1) if month == 12 else (year, month + 1)
+    return int(datetime(next_year, next_month, 1, 0, 0, tzinfo=UTC).timestamp())
+
+
+def is_contract_definitely_expired(contract_id: str, now_utc: int) -> bool:
+    """Return True iff contract_id is canonical and now_utc >= its terminal horizon."""
+    terminal = contract_terminal_horizon_utc(contract_id)
+    return terminal is not None and now_utc >= terminal
 
 
 def infer_asset_class(

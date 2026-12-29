@@ -1372,3 +1372,594 @@ async def test_dr005_skipped_single_gap_and_superseded_batch_abort_safely(
             assert await db_b.get_watermark(key_5m) is None
     finally:
         db_b.close()
+
+
+def _utc_epoch(year: int, month: int, day: int, hour: int = 0, minute: int = 0) -> int:
+    from datetime import UTC
+
+    return int(datetime(year, month, day, hour, minute, tzinfo=UTC).timestamp())
+
+
+def test_dr003_canonical_topstepx_contract_grammar() -> None:
+    """Contract: Strict 5-segment TopstepX canonical contract parser resolves FX aliases
+    (EU6->6E, BP6->6B, DA6->6A), computes first-of-next-month UTC terminal horizon, checks
+    expiry boundaries, and rejects malformed/unknown/whitespace IDs.
+
+    Defect caught: Permissive root inference misclassifying malformed IDs (e.g. BAD.MES.Z26)
+    or unknown roots as retired/expired contracts.
+    """
+    from app.engine.instruments import (
+        contract_terminal_horizon_utc,
+        is_contract_definitely_expired,
+        parse_canonical_topstepx_contract,
+    )
+
+    assert parse_canonical_topstepx_contract("CON.F.US.MES.Z26") == ("MES", 2026, 12)
+    assert parse_canonical_topstepx_contract("CON.F.US.MES.H27") == ("MES", 2027, 3)
+    assert parse_canonical_topstepx_contract("CON.F.US.EU6.H27") == ("6E", 2027, 3)
+    assert parse_canonical_topstepx_contract("CON.F.US.BP6.M26") == ("6B", 2026, 6)
+    assert parse_canonical_topstepx_contract("CON.F.US.DA6.Z26") == ("6A", 2026, 12)
+
+    for bad in (
+        "BAD.MES.Z26",
+        "CON.F.US.MES.Z26.EXTRA",
+        "CON.F.US.MES.Z2026",
+        "CON.F.US.MES.A26",
+        "CON.F.US.UNKNOWN.Z26",
+        " CON.F.US.MES.Z26",
+        "CON.F.US.MES.Z26 ",
+        "",
+    ):
+        assert parse_canonical_topstepx_contract(bad) is None
+        assert contract_terminal_horizon_utc(bad) is None
+        assert is_contract_definitely_expired(bad, _utc_epoch(2030, 1, 1)) is False
+
+    dec_terminal = _utc_epoch(2027, 1, 1, 0, 0)
+    assert contract_terminal_horizon_utc("CON.F.US.MES.Z26") == dec_terminal
+    assert is_contract_definitely_expired("CON.F.US.MES.Z26", dec_terminal - 1) is False
+    assert is_contract_definitely_expired("CON.F.US.MES.Z26", dec_terminal) is True
+
+
+@pytest.mark.asyncio
+async def test_dr003_lifespan_clean_shutdown_writes_marker_with_retired_z26_and_active_h27(
+    tmp_path: Path,
+) -> None:
+    """Contract: Real FastAPI lifespan shutdown with completed stop(write_clean_marker=False)
+    and QUIESCED_CLEAN executor drain publishes and consumes ShutdownAuthorityReceipt, allows
+    pre-expiry CON.F.US.MES.Z26 fences to stop vetoing clean_shutdown.marker when active
+    CON.F.US.MES.H27 is committed, retains Z26 SQLite fences untouched, keeps R04 refusing Z26,
+    and yields marker_valid=True (0 new Z26 rows) on reboot #2.
+
+    Defect caught: Retired Z26 fences permanently vetoing clean_shutdown.marker across every
+    orderly restart while H27 is the committed active front contract.
+    """
+    from app.main import create_app
+
+    now_utc = _utc_epoch(2026, 12, 29, 12, 0)
+    data_dir = tmp_path / "lifespan_clean" / "data"
+    sqlite_path = data_dir / "metadata.db"
+    marker_path = data_dir / "clean_shutdown.marker"
+    key_z26 = StorageDatasetKey("topstepx", False, CID_MES_Z26, "1m")
+
+    # Seed pre-expiry Z26 fence and CORRUPTED coverage prior to boot #1.
+    seed_db = SqliteStore(sqlite_path)
+    seed_db.initialize()
+    try:
+        t_s = _et_ts(2026, 12, 10, 10, 0)
+        await seed_db.add_startup_pending_fences(key_z26, [(t_s, t_s + 60, "omitted_tail")])
+        await seed_db.record_coverage(
+            key_z26, t_s, t_s + 60, status="CORRUPTED", quarantined_count=1
+        )
+    finally:
+        seed_db.close()
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/Auth/loginKey":
+            return httpx.Response(200, json={"success": True, "token": "jwt-dr003-clean"})
+        if request.url.path == "/api/Contract/search":
+            return httpx.Response(
+                200,
+                json={
+                    "contracts": [
+                        {
+                            "id": CID_MES_H27,
+                            "symbolId": "F.US.MES",
+                            "activeContract": True,
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    settings = Settings(
+        data_dir=data_dir,
+        signalr_enabled=False,
+        alert_scanner_enabled=True,
+    )
+
+    # Boot #1: resolve active H27, verify clean shutdown writes marker & clears receipt.
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as upstream:
+        app1 = create_app(settings=settings, http_client=upstream, clock=lambda: now_utc)
+        async with app1.router.lifespan_context(app1):
+            svc1: LiveFeedService = app1.state.live_feed_service
+            svc1._scanner_symbols = ("MES",)
+            await app1.state.topstep_auth.login("alice", "key-dr003-clean", live=False)
+            await svc1.resolve_and_register_scanner_contracts(live_mode=False)
+            assert CID_MES_H27 in svc1._contracts
+            assert CID_MES_Z26 not in svc1._contracts
+            post_boot1_z26_fences = await app1.state.sqlite_store.get_startup_pending_fences(
+                key=key_z26
+            )
+            assert len(post_boot1_z26_fences) >= 1
+        assert getattr(app1.state.live_feed_service, "_shutdown_authority_receipt", None) is None
+
+    assert marker_path.is_file(), "Orderly lifespan shutdown must write clean_shutdown.marker"
+
+    # Reboot #2: marker is valid (consumed, 0 new Z26 rows), Z26 fences retained, R04 fails closed.
+    marker_payload = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert marker_payload.get("clean") is True
+    assert marker_payload.get("version") == 1
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as upstream2:
+        app2 = create_app(settings=settings, http_client=upstream2, clock=lambda: now_utc + 60)
+        async with app2.router.lifespan_context(app2):
+            assert not marker_path.exists(), "clean_shutdown.marker must be consumed on boot #2"
+            sqlite2: SqliteStore = app2.state.sqlite_store
+            z26_fences = await sqlite2.get_startup_pending_fences(key=key_z26)
+            assert z26_fences == post_boot1_z26_fences
+            assert any(f.reason == "omitted_tail" for f in z26_fences)
+
+            # Registering active H27 scopes _dirty_startup_active=False (Z26 stays retained).
+            svc2: LiveFeedService = app2.state.live_feed_service
+            svc2._scanner_symbols = ("MES",)
+            await app2.state.topstep_auth.login("alice", "key-dr003-clean-2", live=False)
+            await svc2.resolve_and_register_scanner_contracts(live_mode=False)
+            assert svc2._dirty_startup_active is False
+
+            ctx_svc: ChartContextService = app2.state.chart_context_service
+            await ctx_svc.update_context(
+                workspace_id="ws-r04-z26",
+                active_pane_id="pane-z26",
+                panes=[
+                    {
+                        "pane_id": "pane-z26",
+                        "root_symbol": "MES",
+                        "contract_id": CID_MES_Z26,
+                        "timeframe": "1m",
+                        "live_mode": False,
+                        "playback_mode": "live",
+                    }
+                ],
+            )
+            with pytest.raises(DataQualityError):
+                await ctx_svc.list_indicators(workspace_id="ws-r04-z26", pane_id="pane-z26")
+
+
+@pytest.mark.asyncio
+async def test_dr003_lifespan_cancelled_stop_inside_suppress_and_late_completion_writes_no_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract (IG-01 / V6-05): Inside FastAPI lifespan shutdown, cancelling/timing out
+    live_feed_service.stop(write_clean_marker=False) while it is awaiting a cancelled child task
+    inside its teardown (and even if stop() completes late after the deadline) while
+    executor_arbiter returns QUIESCED_CLEAN MUST propagate parent CancelledError, leave
+    _shutdown_authority_receipt as None, and write 0 clean_shutdown.marker files.
+
+    Defect caught: Swallowing parent CancelledError inside
+    `with suppress(CancelledError): await child` or gating clean_shutdown.marker solely on
+    `drain_res.status == 'QUIESCED_CLEAN'` would write a false clean marker after an incomplete
+    shutdown.
+    """
+    from app.main import create_app
+
+    now_utc = _utc_epoch(2026, 12, 29, 12, 0)
+    data_dir = tmp_path / "lifespan_cancel" / "data"
+    sqlite_path = data_dir / "metadata.db"
+    marker_path = data_dir / "clean_shutdown.marker"
+    key_z26 = StorageDatasetKey("topstepx", False, CID_MES_Z26, "1m")
+
+    seed_db = SqliteStore(sqlite_path)
+    seed_db.initialize()
+    try:
+        t_s = _et_ts(2026, 12, 10, 10, 0)
+        await seed_db.add_startup_pending_fences(key_z26, [(t_s, t_s + 60, "omitted_tail")])
+    finally:
+        seed_db.close()
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/Auth/loginKey":
+            return httpx.Response(200, json={"success": True, "token": "jwt-dr003-cancel"})
+        if request.url.path == "/api/Contract/search":
+            return httpx.Response(
+                200,
+                json={
+                    "contracts": [
+                        {"id": CID_MES_H27, "symbolId": "F.US.MES", "activeContract": True}
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    settings = Settings(
+        data_dir=data_dir,
+        signalr_enabled=False,
+        alert_scanner_enabled=True,
+    )
+
+    child_started = asyncio.Event()
+    child_cancelled = asyncio.Event()
+    stop_cancelled_propagated = False
+    stop_returned_normally = False
+
+    async def _slow_cancelled_child() -> None:
+        child_started.set()
+        try:
+            await asyncio.sleep(10.0)
+        except asyncio.CancelledError:
+            child_cancelled.set()
+            # Keep awaiting briefly so parent cancel hits while child is finishing cancel.
+            await asyncio.sleep(0.2)
+            raise
+
+    # Case 1: Parent cancel arrives while stop() awaits a child task inside cancel cleanup.
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as upstream:
+        app = create_app(settings=settings, http_client=upstream, clock=lambda: now_utc)
+        async with app.router.lifespan_context(app):
+            svc: LiveFeedService = app.state.live_feed_service
+            svc._scanner_symbols = ("MES",)
+            await app.state.topstep_auth.login("alice", "key-dr003-cancel", live=False)
+            await svc.resolve_and_register_scanner_contracts(live_mode=False)
+
+            # Attach a stubborn child task as _recovery_task and shorten lifespan deadline wait.
+            stubborn_child = asyncio.create_task(_slow_cancelled_child())
+            await child_started.wait()
+            svc._recovery_task = stubborn_child
+
+            orig_stop = svc.stop
+
+            async def _wrapped_stop(*, write_clean_marker: bool = True) -> None:
+                nonlocal stop_cancelled_propagated, stop_returned_normally
+                try:
+                    await orig_stop(write_clean_marker=write_clean_marker)
+                    stop_returned_normally = True
+                except asyncio.CancelledError:
+                    stop_cancelled_propagated = True
+                    raise
+
+            monkeypatch.setattr(svc, "stop", _wrapped_stop)
+
+            orig_wait = asyncio.wait
+
+            async def _short_wait(fs: Any, *args: Any, **kwargs: Any) -> Any:
+                # Expire only the initial live_stop_task wait quickly so lifespan cancels stop().
+                if kwargs.get("timeout", 99) > 1.0:
+                    await child_cancelled.wait()
+                    return set(), set(fs)
+                return await orig_wait(fs, *args, **kwargs)
+
+            monkeypatch.setattr(asyncio, "wait", _short_wait)
+
+        assert child_cancelled.is_set()
+        assert stop_cancelled_propagated is True, (
+            "Parent CancelledError must NOT be swallowed by stop()"
+        )
+        assert stop_returned_normally is False
+        assert getattr(svc, "_shutdown_authority_receipt", None) is None
+        assert not marker_path.exists()
+
+    # Case 2: Late completion after deadline while executor returns QUIESCED_CLEAN.
+    late_done = asyncio.Event()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as upstream2:
+        app2 = create_app(settings=settings, http_client=upstream2, clock=lambda: now_utc)
+        async with app2.router.lifespan_context(app2):
+            svc2: LiveFeedService = app2.state.live_feed_service
+            svc2._scanner_symbols = ("MES",)
+            await app2.state.topstep_auth.login("alice", "key-dr003-late", live=False)
+            await svc2.resolve_and_register_scanner_contracts(live_mode=False)
+
+            orig_stop2 = svc2.stop
+
+            async def _late_stop(*, write_clean_marker: bool = True) -> None:
+                await asyncio.sleep(0.02)
+                await orig_stop2(write_clean_marker=write_clean_marker)
+                late_done.set()
+
+            monkeypatch.setattr(svc2, "stop", _late_stop)
+            orig_wait2 = asyncio.wait
+
+            async def _timeout_wait2(fs: Any, *args: Any, **kwargs: Any) -> Any:
+                if kwargs.get("timeout", 99) > 1.0:
+                    await asyncio.sleep(0.05)
+                    return set(), set(fs)
+                return await orig_wait2(fs, *args, **kwargs)
+
+            monkeypatch.setattr(asyncio, "wait", _timeout_wait2)
+
+        assert late_done.is_set()
+        assert getattr(svc2, "_shutdown_authority_receipt", None) is None
+        assert not marker_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_dr003_inline_stop_and_authority_invalidation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Inline stop(write_clean_marker=True) writes clean_shutdown.marker and clears
+    _shutdown_authority_receipt on success; teardown exception leaves receipt None and writes
+    0 markers; stale boot_id/stop_seq receipts, inactive singleton (activeContract=False),
+    abandoned async resolution, failed refresh, mode change, scanner disable, and logout all
+    fail closed and prevent clean_shutdown.marker from being written.
+
+    Defect caught: Stale, inactive, or post-exception authority falsely allowing retired Z26
+    fences to pass finalize_clean_shutdown_marker().
+    """
+    from app.services.live_feed_service import ShutdownAuthorityReceipt
+
+    now_utc = _utc_epoch(2026, 12, 29, 12, 0)
+    key_z26 = StorageDatasetKey("topstepx", False, CID_MES_Z26, "1m")
+
+    async def _make_svc(
+        sub: str,
+        matched_payload: dict[str, Any],
+    ) -> tuple[LiveFeedService, SqliteStore, Path, httpx.AsyncClient, TopstepAuthService]:
+        s = Settings(
+            data_dir=tmp_path / sub / "data",
+            signalr_enabled=False,
+            alert_scanner_enabled=True,
+        )
+        db = SqliteStore(s.data_dir / "metadata.db")
+        db.initialize()
+        t_s = _et_ts(2026, 12, 10, 10, 0)
+        await db.add_startup_pending_fences(key_z26, [(t_s, t_s + 60, "omitted_tail")])
+        pq = ParquetStore(s.data_dir, sqlite_store=db)
+        client = httpx.AsyncClient(transport=_make_auth_transport())
+        auth = TopstepAuthService(s, client)
+        await auth.login("alice", f"key-{sub}", live=False)
+
+        class _Rest:
+            async def resolve_symbol(self, sym: str, live: bool | None = None) -> dict[str, Any]:
+                return dict(matched_payload)
+
+        svc = LiveFeedService(
+            s,
+            auth,
+            _Rest(),
+            pq,
+            db,
+            signalr_hub=cast(Any, _ConnectedStubHub()),
+            scanner_symbols=("MES",),
+            scanner_enabled=True,
+            clock=lambda: now_utc,
+        )
+        await svc.start()
+        return svc, db, s.data_dir / "clean_shutdown.marker", client, auth
+
+    active_h27 = {"id": CID_MES_H27, "symbolId": "F.US.MES", "activeContract": True}
+
+    # 1) Inline stop(write_clean_marker=True) succeeds and clears receipt afterward.
+    svc1, db1, m1, c1, _ = await _make_svc("inline_ok", active_h27)
+    try:
+        await svc1.resolve_and_register_scanner_contracts(live_mode=False)
+        await svc1.stop(write_clean_marker=True)
+        assert m1.is_file()
+        assert svc1._shutdown_authority_receipt is None
+        # Second direct call after consumption fails closed.
+        assert await svc1.finalize_clean_shutdown_marker() is False
+    finally:
+        db1.close()
+        await c1.aclose()
+
+    # 2) Teardown exception leaves receipt None and writes 0 markers.
+    svc2, db2, m2, c2, _ = await _make_svc("inline_exc", active_h27)
+    try:
+        await svc2.resolve_and_register_scanner_contracts(live_mode=False)
+
+        async def _boom() -> None:
+            raise RuntimeError("hub stop boom")
+
+        monkeypatch.setattr(svc2, "_stop_hub_locked", _boom)
+        with pytest.raises(RuntimeError, match="hub stop boom"):
+            await svc2.stop(write_clean_marker=True)
+        assert svc2._shutdown_authority_receipt is None
+        assert not m2.exists()
+        assert await svc2.finalize_clean_shutdown_marker() is False
+    finally:
+        db2.close()
+        await c2.aclose()
+
+    # 3) Stale boot_id / stop_seq receipt ignored and cleared.
+    svc3, db3, m3, c3, _ = await _make_svc("stale_rcpt", active_h27)
+    try:
+        svc3._stopping = True
+        svc3._stop_seq = 5
+        svc3._shutdown_authority_receipt = ShutdownAuthorityReceipt(
+            boot_id="wrong-boot",
+            stop_seq=5,
+            stop_completed=True,
+            fronts={("topstepx", False, "MES"): CID_MES_H27},
+        )
+        assert await svc3.finalize_clean_shutdown_marker() is False
+        assert svc3._shutdown_authority_receipt is None
+        svc3._shutdown_authority_receipt = ShutdownAuthorityReceipt(
+            boot_id=svc3._boot_id,
+            stop_seq=4,
+            stop_completed=True,
+            fronts={("topstepx", False, "MES"): CID_MES_H27},
+        )
+        assert await svc3.finalize_clean_shutdown_marker() is False
+        assert svc3._shutdown_authority_receipt is None
+        assert not m3.exists()
+    finally:
+        db3.close()
+        await c3.aclose()
+
+    # 4) Inactive singleton (activeContract=False) must NOT grant retirement authority.
+    inactive_h27 = {"id": CID_MES_H27, "symbolId": "F.US.MES", "activeContract": False}
+    svc4, db4, m4, c4, _ = await _make_svc("inactive", inactive_h27)
+    try:
+        await svc4.resolve_and_register_scanner_contracts(live_mode=False)
+        assert CID_MES_H27 in svc4._contracts  # subscription fallback decoupled
+        await svc4.stop(write_clean_marker=True)
+        assert not m4.exists()
+    finally:
+        db4.close()
+        await c4.aclose()
+
+    # 5) Logout / on_auth_disconnected clears authority before stop().
+    svc5, db5, m5, c5, auth5 = await _make_svc("logout", active_h27)
+    try:
+        await svc5.resolve_and_register_scanner_contracts(live_mode=False)
+        assert svc5._authoritative_front_contracts.get(("topstepx", False, "MES")) == CID_MES_H27
+        await auth5.disconnect()
+        await svc5.on_auth_disconnected()
+        assert svc5._authoritative_front_contracts == {}
+        assert not m5.exists()
+    finally:
+        db5.close()
+        await c5.aclose()
+
+    # 6) Mode change clears prior mode authority; scanner disable clears authority.
+    svc6, db6, m6, c6, _ = await _make_svc("mode_disable", active_h27)
+    try:
+        await svc6.resolve_and_register_scanner_contracts(live_mode=False)
+        assert ("topstepx", False, "MES") in svc6._authoritative_front_contracts
+        svc6._reset_contracts_live_mode_locked(True)
+        assert ("topstepx", False, "MES") not in svc6._authoritative_front_contracts
+
+        await svc6.resolve_and_register_scanner_contracts(live_mode=False)
+        assert ("topstepx", False, "MES") in svc6._authoritative_front_contracts
+        await svc6.set_scanner_enabled(False)
+        assert svc6._authoritative_front_contracts == {}
+        await svc6.stop(write_clean_marker=True)
+        assert not m6.exists()
+    finally:
+        db6.close()
+        await c6.aclose()
+
+    # 7) Failed refresh pops prior authority fail-closed.
+    svc7, db7, m7, c7, _ = await _make_svc("refresh_fail", active_h27)
+    try:
+        await svc7.resolve_and_register_scanner_contracts(live_mode=False)
+        assert ("topstepx", False, "MES") in svc7._authoritative_front_contracts
+
+        async def _fail_resolve(sym: str, live: bool | None = None) -> dict[str, Any]:
+            raise RuntimeError("upstream 503")
+
+        monkeypatch.setattr(svc7._rest, "resolve_symbol", _fail_resolve)
+        await svc7.resolve_and_register_scanner_contracts(live_mode=False)
+        assert ("topstepx", False, "MES") not in svc7._authoritative_front_contracts
+        await svc7.stop(write_clean_marker=True)
+        assert not m7.exists()
+    finally:
+        db7.close()
+        await c7.aclose()
+
+
+@pytest.mark.asyncio
+async def test_dr003_post_expiry_omitted_tail_cap_and_historical_preservation(
+    tmp_path: Path,
+) -> None:
+    """Contract (DR-003, DR-004, DR-NEW-001): On dirty startup after 2027-01-01Z:
+    (1) Untracked TopstepX CON.F.US.MES.Z26 caps omitted_tail at 2027-01-01Z (0 post-terminal
+        omitted_tail rows) while still fencing a first-time pre-terminal historical deficit;
+    (2) Non-TopstepX provider with contract_id='CON.F.US.MES.Z26' is NOT capped;
+    (3) Tracked or journaled Z26 is NOT capped.
+
+    Defect caught: Unbounded post-expiry omitted_tail fence accrual after contract expiry, or
+    overly broad capping that hides pre-terminal historical gaps or non-TopstepX streams.
+    """
+    startup_now = _utc_epoch(2027, 1, 5, 15, 0)
+    terminal_utc = _utc_epoch(2027, 1, 1, 0, 0)
+    wm_time = _et_ts(2026, 12, 20, 18, 0)  # Dec 20 18:00 ET (pre-terminal deficit in late Dec)
+
+    s = Settings(
+        data_dir=tmp_path / "post_expiry" / "data",
+        signalr_enabled=False,
+    )
+    db = SqliteStore(s.data_dir / "metadata.db")
+    db.initialize()
+    pq = ParquetStore(s.data_dir, sqlite_store=db)
+
+    key_topstep_z26 = StorageDatasetKey("topstepx", False, CID_MES_Z26, "1d")
+    key_other_z26 = StorageDatasetKey("other", False, CID_MES_Z26, "1d")
+    key_journaled_z26 = StorageDatasetKey("topstepx", True, CID_MES_Z26, "1d")
+
+    try:
+        await db.upsert_watermark(key_topstep_z26, wm_time)
+        await db.upsert_watermark(key_other_z26, wm_time)
+        await db.upsert_watermark(key_journaled_z26, wm_time)
+
+        # Write a close_intent journal entry for key_journaled_z26 (live_mode=True).
+        s.data_dir.mkdir(parents=True, exist_ok=True)
+        j_ts = _et_ts(2026, 12, 21, 18, 0)
+        (s.data_dir / "close_intent_journal.json").write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "entries": {
+                        "k1": {
+                            "entry_seq": 1,
+                            "kind": "close_intent",
+                            "provider": "topstepx",
+                            "live_mode": True,
+                            "contract_id": CID_MES_Z26,
+                            "timeframe": "1d",
+                            "root_symbol": "MES",
+                            "interval_start": j_ts,
+                            "interval_end": j_ts + 86400,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        async with httpx.AsyncClient(transport=_make_auth_transport()) as client:
+            auth = TopstepAuthService(s, client)
+            svc = LiveFeedService(
+                s,
+                auth,
+                object(),
+                pq,
+                db,
+                signalr_hub=cast(Any, _ConnectedStubHub()),
+                recovery_timeframes=("1d",),
+                scanner_enabled=False,
+                clock=lambda: startup_now,
+            )
+            await svc.run_startup_integrity_barrier(now_utc=startup_now)
+
+        fences_topstep = [
+            f
+            for f in await db.get_startup_pending_fences(key=key_topstep_z26)
+            if f.reason == "omitted_tail"
+        ]
+        assert len(fences_topstep) == 1
+        assert fences_topstep[0].end_ts <= terminal_utc, (
+            f"Expected omitted_tail capped at {terminal_utc}, got {fences_topstep[0].end_ts}"
+        )
+        # DR-NEW-001: pre-terminal historical deficit is still fenced!
+        assert fences_topstep[0].start_ts < terminal_utc
+
+        fences_other = [
+            f
+            for f in await db.get_startup_pending_fences(key=key_other_z26)
+            if f.reason == "omitted_tail"
+        ]
+        assert len(fences_other) == 1
+        assert fences_other[0].end_ts > terminal_utc, (
+            "Non-TopstepX provider must NOT be capped by TopstepX contract expiry"
+        )
+
+        fences_journaled = [
+            f
+            for f in await db.get_startup_pending_fences(key=key_journaled_z26)
+            if f.reason == "omitted_tail"
+        ]
+        assert len(fences_journaled) >= 1
+        assert max(f.end_ts for f in fences_journaled) > terminal_utc, (
+            "Journaled TopstepX stream must NOT be capped"
+        )
+    finally:
+        db.close()
