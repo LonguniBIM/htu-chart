@@ -289,6 +289,34 @@ class TestGate1AndGate2:
             "no_source_read",
         )
 
+        # P2-03: another command emitted item.started before the proof command completed MUST fail Gate 1
+        log_started_first = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "item.started",
+                        "item": {"id": "cmd_0", "type": "command_execution", "command": "whoami"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "item.completed",
+                        "item": {
+                            "id": "cmd_1",
+                            "type": "command_execution",
+                            "command": f'"C:\\Windows\\System32\\cmd.exe" /c \'{spec.command}\'',
+                            "exit_code": 0,
+                            "aggregated_output": spec.expected_content,
+                        },
+                    }
+                ),
+            ]
+        )
+        assert check_first_read(log_started_first, spec.command, spec.expected_content) == (
+            False,
+            "no_source_read",
+        )
+
         # Valid cmd.exe prefix as the very first completed command
         log_ok = self._event(
             {

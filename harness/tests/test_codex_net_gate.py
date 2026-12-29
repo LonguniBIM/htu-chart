@@ -561,12 +561,12 @@ def test_sse_error_event_sanitized_and_pending_fragment_still_fails_closed() -> 
             "type": "error",
             "sequence_number": 2,
             "code": "server_error",
-            "message": "Overloaded",
+            "message": "Overloaded Bearer leaked-tok-abc sk-secret1234567890",
             "item": {"type": "function_call", "name": "spawn_agent"},
             "error": {
                 "type": "server_error",
                 "code": "overloaded",
-                "message": "Retry later",
+                "message": "Retry later tok",
                 "extra_tool": "must_be_stripped",
             },
         },
@@ -598,6 +598,10 @@ def test_sse_error_event_sanitized_and_pending_fragment_still_fails_closed() -> 
         assert '"type": "error"' in body
         assert "spawn_agent" not in body
         assert "extra_tool" not in body
+        assert "leaked-tok-abc" not in body
+        assert "sk-secret1234567890" not in body
+        assert "Retry later tok" not in body
+        assert "<redacted>" in body
     finally:
         gate.close()
         model.shutdown()

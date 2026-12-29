@@ -7891,46 +7891,65 @@ def _execute_after_preflight(
             import codex_launch
         rehearsal_rec_path = out_dir / "codex-rehearsal.json"
         box_work_root = out_dir / "codex-box-work"
-        pf = codex_launch.run_codex_preflight(
-            route_mode=args.codex_route,
-            allow_api_key_login=bool(args.allow_api_key_login),
-            work_root=box_work_root,
-            frozen_dir=frozen_src_dir,
-            rehearsal_record_path=rehearsal_rec_path,
-            model=primary_route.model,
-            reasoning_effort="medium",
-        )
-        if pf.get("status") != "ok":
-            return _release_pre_dispatch_and_exit(
-                str(pf.get("gate_status") or "BLOCKED_INFRA"),
-                str(pf.get("reason") or "preflight_failed"),
-                str(pf.get("message") or ""),
+        try:
+            pf = codex_launch.run_codex_preflight(
+                route_mode=args.codex_route,
+                allow_api_key_login=bool(args.allow_api_key_login),
+                work_root=box_work_root,
+                frozen_dir=frozen_src_dir,
+                rehearsal_record_path=rehearsal_rec_path,
+                model=primary_route.model,
+                reasoning_effort="medium",
             )
+        except Exception as exc:
+            return _release_pre_dispatch_and_exit(
+                "BLOCKED_INFRA",
+                "preflight_exception",
+                f"Codex preflight raised {type(exc).__name__}: {exc}",
+            )
+        if pf.get("status") != "ok":
+            # Spec v6 §3.2: on --backend auto, fall back to qualified agy route when Codex is missing.
+            if (
+                args.backend == "auto"
+                and pf.get("reason") in ("codex_not_found", "shim_exit_127_no_native")
+            ):
+                fallback_reason = str(pf.get("reason"))
+                codex_prefix = None
+                _boxed_done = False
+            else:
+                return _release_pre_dispatch_and_exit(
+                    str(pf.get("gate_status") or "BLOCKED_INFRA"),
+                    str(pf.get("reason") or "preflight_failed"),
+                    str(pf.get("message") or ""),
+                )
+        else:
+            _boxed_done = True
 
-        login_helper = pf.pop("_login_helper", None)
-        auth_header = pf.pop("_auth_header", None)
-        initial_acct_id = auth_header[1] if isinstance(auth_header, tuple) and len(auth_header) == 2 else None
-        codex_audit_meta.update(
-            {
-                "codex_route": pf.get("route"),
-                "route_fallback_reason": pf.get("route_fallback_reason"),
-                "codex_version": pf.get("codex_version"),
-                "tested_version": bool(pf.get("tested_version")),
-                "checked_home_label": pf.get("checked_home_label", "default"),
-                "ai_quota_passthrough": bool(pf.get("ai_quota_passthrough")),
-                "login_check": "ok",
-                "auth_mode": pf.get("auth_mode", "chatgpt"),
-                "program_sha256": pf.get("program_sha256"),
-                "tool_list_sha256": pf.get("tool_list_sha256"),
-                "removed_login_variables": list(pf.get("removed_login_variables") or []),
-            }
-        )
-        if pf.get("ai_quota_passthrough"):
+        if _boxed_done:
+            login_helper = pf.pop("_login_helper", None)
+            auth_header = pf.pop("_auth_header", None)
+            initial_acct_id = auth_header[1] if isinstance(auth_header, tuple) and len(auth_header) == 2 else None
+            codex_audit_meta.update(
+                {
+                    "codex_route": pf.get("route"),
+                    "route_fallback_reason": pf.get("route_fallback_reason"),
+                    "codex_version": pf.get("codex_version"),
+                    "tested_version": bool(pf.get("tested_version")),
+                    "checked_home_label": pf.get("checked_home_label", "default"),
+                    "ai_quota_passthrough": bool(pf.get("ai_quota_passthrough")),
+                    "login_check": "ok",
+                    "auth_mode": pf.get("auth_mode", "chatgpt"),
+                    "program_sha256": pf.get("program_sha256"),
+                    "tool_list_sha256": pf.get("tool_list_sha256"),
+                    "removed_login_variables": list(pf.get("removed_login_variables") or []),
+                }
+            )
+        if _boxed_done and pf.get("ai_quota_passthrough"):
             print(
                 "[codex_room_review] WARNING: AI-Quota shim passed through to non-profile home.",
                 file=sys.stderr,
             )
-        if not pf.get("tested_version"):
+        if _boxed_done and not pf.get("tested_version"):
             print(
                 f"[codex_room_review] WARNING: codex version {pf.get('codex_version')!r} "
                 "is outside tested_versions (D5).",
@@ -7938,7 +7957,7 @@ def _execute_after_preflight(
             )
 
         try:
-            if window_guard_enabled:
+            if _boxed_done and window_guard_enabled:
                 rl_exhausted, rl_reason, rl_snapshot = evaluate_codex_window_exhaustion(
                     pf.get("rate_limits"), threshold_pct=window_exhausted_pct
                 )
@@ -7958,10 +7977,8 @@ def _execute_after_preflight(
                         login_helper = None
                     # Fall through to agy fallback below
                     _boxed_done = False
-                else:
-                    _boxed_done = True
-            else:
-                _boxed_done = True
+            elif not _boxed_done:
+                _flush_pending_reused_writes()
 
             if _boxed_done:
                 patch_text = (

@@ -568,6 +568,8 @@ class NetGate:
                     raise GateRefused("local tools not allowed: " + ",".join(bad))
                 self.probe_state = "open"
                 if is_rehearsal:
+                    # P1-04: record failure reason BEFORE signaling stop_event so launcher never races it.
+                    self.fail("rehearsal done")
                     self.stop_event.set()
                     raise GateRefused("rehearsal done")
 
@@ -768,8 +770,17 @@ class NetGate:
             return None
         if etype == "error":
             # OpenAI Responses API emits transient mid-stream {"type": "error", ...}
-            # events; forward only data-only error fields so codex.exe can perform
-            # its built-in reconnect without allowing any tool/item injection.
+            # events; forward only data-only, secret-redacted error fields so codex.exe
+            # can perform its built-in reconnect without leaking credentials or tools.
+            def _redact_err_str(val: str) -> str:
+                out = val
+                for needle in self.seen_secret_needles:
+                    if needle and needle in out:
+                        out = out.replace(needle, "<redacted>")
+                out = re.sub(r"Bearer\s+\S+", "Bearer <redacted>", out, flags=re.IGNORECASE)
+                out = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}", "<redacted>", out)
+                return out
+
             err_out: dict[str, Any] = {"type": "error"}
             if isinstance(event.get("sequence_number"), int) and not isinstance(
                 event.get("sequence_number"), bool
@@ -778,11 +789,11 @@ class NetGate:
             for key in ("code", "message"):
                 val = event.get(key)
                 if isinstance(val, str):
-                    err_out[key] = val
+                    err_out[key] = _redact_err_str(val)
             raw_err = event.get("error")
             if isinstance(raw_err, dict):
                 err_out["error"] = {
-                    k: raw_err[k]
+                    k: (_redact_err_str(raw_err[k]) if isinstance(raw_err[k], str) else None)
                     for k in ("type", "code", "message", "param")
                     if k in raw_err and (raw_err[k] is None or isinstance(raw_err[k], str))
                 }

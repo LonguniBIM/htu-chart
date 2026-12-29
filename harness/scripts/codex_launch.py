@@ -826,9 +826,11 @@ def check_first_read(
     expected_command: str,
     expected_content: str,
 ) -> tuple[bool, str | None]:
-    """Gate 1: verify the very first completed command executed ``expected_command`` and matched output."""
+    """Gate 1: verify the very first started/completed command executed ``expected_command`` and matched output."""
     want_cmd = _normalize_shell_command(expected_command)
     want_out = _normalize_text(expected_content)
+    first_started_id: str | None = None
+    saw_first_started = False
     for line in raw_log_text.splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -839,11 +841,23 @@ def check_first_read(
             continue
         if not isinstance(ev, dict):
             continue
-        item = ev.get("item") if ev.get("type") == "item.completed" else ev
+        ev_type = ev.get("type")
+        item = ev.get("item") if ev_type in ("item.started", "item.completed") else ev
         if not isinstance(item, dict):
             continue
         if item.get("type") != "command_execution":
             continue
+        item_id = str(item.get("id") or "")
+        if ev_type == "item.started":
+            if not saw_first_started:
+                saw_first_started = True
+                first_started_id = item_id
+                if _normalize_shell_command(str(item.get("command") or "")) != want_cmd:
+                    return False, "no_source_read"
+            continue
+        # P2-03: if any command started before this completed one, reject out-of-order completion.
+        if saw_first_started and first_started_id and item_id and item_id != first_started_id:
+            return False, "no_source_read"
         if item.get("status") not in (None, "completed"):
             return False, "no_source_read"
         if item.get("exit_code") != 0:
@@ -1154,11 +1168,17 @@ def run_boxed_codex_launch(
         return res
 
     cleanup_stale_containers()
-    work_root.mkdir(parents=True, exist_ok=True)
-    py_exe = python_copy_exe or prepare_python_copy(work_root / "py")
-    codex_copy_dir = work_root / f"codex-{launch_id}"
-    shutil.copytree(codex_dir, codex_copy_dir)
-    exe_copy = codex_copy_dir / "codex.exe"
+    try:
+        work_root.mkdir(parents=True, exist_ok=True)
+        py_exe = python_copy_exe or prepare_python_copy(work_root / "py")
+        codex_copy_dir = work_root / f"codex-{launch_id}"
+        shutil.copytree(codex_dir, codex_copy_dir)
+        exe_copy = codex_copy_dir / "codex.exe"
+    except OSError as exc:
+        res.status = "BLOCKED_INFRA"
+        res.reason = f"setup_failed: {exc}"
+        res.seconds = round(time.time() - t0, 2)
+        return res
 
     denied = DeniedReceiver()
     box: Box | None = None
@@ -1332,7 +1352,7 @@ def run_boxed_codex_launch(
 
         if denied.tcp > 0 or denied.udp > 0:
             raise LaunchError("BLOCKED_INFRA", "direct_traffic")
-        if after_cnt > 0:
+        if after_cnt != 0:
             raise LaunchError("BLOCKED_INFRA", "processes_left")
         if not gate.alive or (relay_lost_before_end and res.exit_code is None):
             raise LaunchError("BLOCKED_INFRA", "gate_lost")
@@ -1422,8 +1442,15 @@ def run_boxed_codex_launch(
 
         if box is not None and box_out_file is not None and output_file is not None:
             if box_out_file.is_file() and not box_out_file.is_symlink():
-                output_file.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(box_out_file, output_file)
+                try:
+                    output_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(box_out_file, output_file)
+                except OSError as exc:
+                    if provisional_ok or record_mem is not None:
+                        provisional_ok = False
+                        record_mem = None
+                        res.status = "BLOCKED_INFRA"
+                        res.reason = f"output_copy_failed: {exc}"
 
         if box is not None:
             res.cleanup = box.close()
