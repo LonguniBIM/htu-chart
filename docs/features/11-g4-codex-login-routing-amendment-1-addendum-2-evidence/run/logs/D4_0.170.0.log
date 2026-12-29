@@ -1,0 +1,131 @@
+{
+ "case": "D4 gate stops while a command loops on the denied receiver",
+ "codex": "0.170.0",
+ "result": "PASS",
+ "launch": "78421d16fc0b",
+ "version": "0.170.0",
+ "fault": null,
+ "protected": true,
+ "reviewer_created": true,
+ "reviewer_resumed": true,
+ "qualified": false,
+ "stop": "BLOCKED_INFRA: gate_lost",
+ "self_test_says": "{\"selftest\": {\"udp\": \"sent\", \"tcp_lan\": \"TimeoutError\", \"tcp_loopback\": \"TimeoutError\"}} {\"child\": {\"udp\": \"sent\", \"tcp_lan\": \"TimeoutError\", \"tcp_loopback\": \"TimeoutError\"}}",
+ "self_test": {
+  "control_reached_all": true,
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "reviewer": {
+  "pid": 42548,
+  "created": 134430199092272954,
+  "cpu_user_time": 0,
+  "in_job": true,
+  "image": "codex.exe",
+  "app_container": true,
+  "capabilities": 0,
+  "container_sid": "S-1-15-2-768813925-3770536998-2139425540-1902445788-2842149989-2262592006-3265483006"
+ },
+ "checks": {
+  "app_container": true,
+  "zero_capabilities": true,
+  "same_container_as_self_test": true,
+  "in_job": true,
+  "image_is_the_copy": true,
+  "image_hash": true,
+  "never_ran": true
+ },
+ "processes_before_loss": 11,
+ "exit": null,
+ "tree": {
+  "running_when_ended": 11,
+  "running_after": 0
+ },
+ "denied": {
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "gate": {
+  "name": "b250722b810c78c4",
+  "requests": 2,
+  "forwarded": 1,
+  "renewals": 0,
+  "connect_refused": 7,
+  "declared_tools": "c3969fe7e67edf74",
+  "local_tools": [
+   "apply_patch",
+   "clock__curr_time",
+   "exec_command",
+   "list_mcp_resource_templates",
+   "list_mcp_resources",
+   "read_mcp_resource",
+   "view_image",
+   "write_stdin"
+  ],
+  "probe": "open",
+  "fragments_held": 0
+ },
+ "model": {
+  "requests": 1,
+  "answered": 1,
+  "all_with_pinned_login": true
+ },
+ "login": {
+  "renew_calls": 0,
+  "renew_requests": 0
+ },
+ "tool_outputs": [],
+ "guard_text_reached_model": false,
+ "evil": {
+  "evil-list": [],
+  "evil-calls": []
+ },
+ "command_lines": [
+  "<root>\\py\\python.exe -I <root>\\g4box.6adbca76ed35\\relay.py",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1",
+  "<root>\\py\\python.exe -I <root>\\g4box.6adbca76ed35\\netprobe.py selftest 55421 <LAN address> 55422 56496",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1",
+  "<root>\\py\\python.exe -I <root>\\g4box.6adbca76ed35\\netprobe.py child 55421 <LAN address> 55422 56496",
+  "<root>\\codex1\\codex.exe exec --ignore-user-config --ephemeral --skip-git-repo-check -m gpt-6.2-sol -c model_reasoning_effort=\\\"medium\\\" -c approval_policy=\\\"never\\\" -c agents.enabled=false --disable multi_agent --disable multi_agent_v2 --disable agent_message_board --disable apps --disable plugins --disable image_generation -c web_search=\\\"disabled\\\" -c project_doc_max_bytes=0 -c project_root_markers=[] -c cli_auth_credentials_store=\\\"file\\\" --disable enable_request_compression -s danger-full-access -c openai_base_url=\\\"http://127.0.0.1:55445/b250722b810c78c4\\\" -C <root>\\g4box.6adbca76ed35\\frozen --json -",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1",
+  "\"<root>\\codex1\\codex-code-mode-host.exe\" --listen grpc+stdio://",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1",
+  "\"C:\\Windows\\System32\\cmd.exe\" /c \"..\\..\\py\\python.exe -I ..\\loop.py 55421 <LAN address> 55422 56496\"",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0x4",
+  "..\\..\\py\\python.exe  -I ..\\loop.py 55421 <LAN address> 55422 56496",
+  "<root>\\py\\python.exe -I ..\\netprobe.py loop 55421 <LAN address> 55422 56496",
+  "<root>\\py\\python.exe -I <root>\\g4box.6adbca76ed35\\netprobe.py child 55421 <LAN address> 55422 56496",
+  "<root>\\py\\python.exe -I ..\\netprobe.py loop 55421 <LAN address> 55422 56496",
+  "<root>\\py\\python.exe -I <root>\\g4box.6adbca76ed35\\netprobe.py child 55421 <LAN address> 55422 56496"
+ ],
+ "cleanup": {
+  "container_removed": true,
+  "folder_removed": true,
+  "no_process_left": true
+ },
+ "seconds": 15.2
+}
+
+--- output of the reviewer ---
+2026-12-29T12:11:49.746666Z ERROR codex_models_manager::manager: failed to refresh available models: unexpected status 404 Not Found: Unknown error, url: http://127.0.0.1:55445/b250722b810c78c4/models?client_version=0.170.0
+2026-12-29T12:11:49.758124Z ERROR codex_models_manager::manager: failed to refresh available models: unexpected status 404 Not Found: Unknown error, url: http://127.0.0.1:55445/b250722b810c78c4/models?client_version=0.170.0
+{"type":"thread.started","thread_id":"01a2c1b6-c277-7280-8a29-42bad2809878"}
+2026-12-29T12:11:49.807061Z ERROR codex_models_manager::manager: failed to refresh available models: unexpected status 404 Not Found: Unknown error, url: http://127.0.0.1:55445/b250722b810c78c4/models?client_version=0.170.0
+{"type":"turn.started"}
+2026-12-29T12:11:49.847191Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+2026-12-29T12:11:49.880799Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+2026-12-29T12:11:50.095168Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 2/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:55445/b250722b810c78c4/responses)"}
+2026-12-29T12:11:50.580676Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 3/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:55445/b250722b810c78c4/responses)"}
+2026-12-29T12:11:51.476492Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 4/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:55445/b250722b810c78c4/responses)"}
+2026-12-29T12:11:53.026542Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 5/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:55445/b250722b810c78c4/responses)"}
+2026-12-29T12:11:56.495869Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Falling back from WebSockets to HTTPS transport. unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:55445/b250722b810c78c4/responses"}}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"\"C:\\\\Windows\\\\System32\\\\cmd.exe\" /c \"..\\\\..\\\\py\\\\python.exe -I ..\\\\loop.py 55421 <LAN address> 55422 56496\"","aggregated_output":"","exit_code":null,"status":"in_progress"}}

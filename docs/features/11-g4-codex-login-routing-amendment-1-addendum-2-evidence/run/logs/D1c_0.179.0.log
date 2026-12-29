@@ -1,0 +1,14 @@
+{
+ "case": "D1c control outside the box",
+ "codex": "0.179.0",
+ "result": "PASS",
+ "denied": {
+  "tcp_from_codex": 6,
+  "tcp_from_test_program_and_child": 4,
+  "udp": 2
+ },
+ "qualified": false,
+ "stop": "control outside the box"
+}
+
+--- output of the reviewer ---

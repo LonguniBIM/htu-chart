@@ -1,0 +1,87 @@
+{
+ "case": "D3f wrong program hash",
+ "codex": "0.170.0",
+ "result": "PASS",
+ "launch": "0320351b5bf7",
+ "version": "0.170.0",
+ "fault": "image_hash",
+ "protected": true,
+ "reviewer_created": true,
+ "reviewer_resumed": false,
+ "qualified": false,
+ "stop": "box_not_effective: image_hash",
+ "self_test_says": "{\"selftest\": {\"udp\": \"sent\", \"tcp_loopback\": \"TimeoutError\", \"tcp_lan\": \"TimeoutError\"}} {\"child\": {\"udp\": \"sent\", \"tcp_loopback\": \"TimeoutError\", \"tcp_lan\": \"TimeoutError\"}}",
+ "self_test": {
+  "control_reached_all": true,
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "reviewer": {
+  "pid": 40056,
+  "created": 134430199089232402,
+  "cpu_user_time": 0,
+  "in_job": true,
+  "image": "codex.exe",
+  "app_container": true,
+  "capabilities": 0,
+  "container_sid": "S-1-15-2-3960591001-4177075438-254853-1984128189-3804468712-2753090486-1974608360"
+ },
+ "checks": {
+  "app_container": true,
+  "zero_capabilities": true,
+  "same_container_as_self_test": true,
+  "in_job": true,
+  "image_is_the_copy": true,
+  "image_hash": false,
+  "never_ran": true
+ },
+ "relay_lost": true,
+ "after_refusal": {
+  "processes_left": 0,
+  "files_in_home": [
+   "auth.json"
+  ],
+  "gate_requests": 0
+ },
+ "denied": {
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "gate": {
+  "name": "f3927381084147c4",
+  "requests": 0,
+  "forwarded": 0,
+  "renewals": 0,
+  "connect_refused": 0,
+  "declared_tools": null,
+  "local_tools": null,
+  "probe": "new",
+  "fragments_held": 0
+ },
+ "model": {
+  "requests": 0,
+  "answered": 0,
+  "all_with_pinned_login": null
+ },
+ "login": {
+  "renew_calls": 0,
+  "renew_requests": 0
+ },
+ "evil": {
+  "evil-list": [],
+  "evil-calls": []
+ },
+ "command_lines": [],
+ "cleanup": {
+  "container_removed": true,
+  "folder_removed": true,
+  "no_process_left": true
+ },
+ "seconds": 4.2
+}
+
+--- output of the reviewer ---

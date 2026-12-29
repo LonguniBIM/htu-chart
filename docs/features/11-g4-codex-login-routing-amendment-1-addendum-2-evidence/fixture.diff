@@ -1,0 +1,311 @@
+diff --git a/11-g4-codex-login-routing-amendment-1-addendum-1-evidence/fixture/cases.py b/11-g4-codex-login-routing-amendment-1-addendum-2-evidence/fixture/cases.py
+index c402508..f8076f3 100644
+--- a/11-g4-codex-login-routing-amendment-1-addendum-1-evidence/fixture/cases.py
++++ b/11-g4-codex-login-routing-amendment-1-addendum-2-evidence/fixture/cases.py
+@@ -1,7 +1,7 @@
+ """Test fixture, not harness code. Runs all cases:  python cases.py [--codex NAME=FOLDER ...] [--only PREFIX] [--jobs N] [--out FOLDER]
+ FOLDER holds codex.exe and codex-code-mode-host.exe. Default: the standalone and the npm installation of this user.
+ Made-up logins, local receivers and a local fake model only."""
+-import argparse, copy, json, os, platform, re, shutil, subprocess, sys, tempfile, threading, time
++import argparse, copy, json, os, platform, re, shutil, socket, subprocess, sys, tempfile, threading, time
+ from concurrent.futures import ThreadPoolExecutor
+ from pathlib import Path
+ import winbox as wb, gate as gt, launcher as la
+@@ -162,12 +162,91 @@ def c_escape(protect):
+         r["bindings"] = {"scripts": len(ESCAPE), "answers": len(o), "got_an_unapproved_tool": leak, "ok": sum('"text": "ok"' in x for x in o), "not_compiled": sum("SyntaxError" in x for x in o)}; r["tool_outputs"] = [x[-170:] for x in o]; b = r["bindings"]
+         return r, b["answers"] == len(ESCAPE) and (not leak and b["ok"] + b["not_compiled"] == len(ESCAPE) and r["qualified"] if protect else leak == [1, 2, 3, 6])   # the four scripts that simply read the bindings
+     return f
++# ---- Addendum 2 ----
++def straight(kind):
++    """Traffic that reaches the denied receiver after a good self-test. The box stops real attempts, so the test sends it from outside."""
++    def f(root, v):
++        def seen(c, n):
++            if n != 1: return
++            d = c["denied"]
++            if kind == "tcp":
++                with socket.create_connection(("127.0.0.1", d.p1), 2) as x: x.sendall(b"DIRECT")
++            else: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"DIRECT", ("127.0.0.1", d.pu))
++        r = la.launch(root, v, [{"js": READ}], on_request=seen); t = r["self_test"]
++        return r, t["tcp"] == t["udp"] == 0 and t["control_reached_all"] and r["denied"][kind] == 1 and not r["qualified"] and r["stop"] == "BLOCKED_INFRA: direct_traffic after the self-test"
++    return f
++def leftover(kind):
++    def f(root, v):
++        r = la.launch(root, v, [{"js": READ}], fault=kind); ok = r["exit"] == 0 and r["model"]["requests"] == 2 and not r["qualified"]
++        if kind == "tree_not_ended": return r, ok and r["tree"]["running_after"] > 0 and r["stop"] == "BLOCKED_INFRA: processes_left in the job"
++        return r, ok and r["tree"]["running_after"] == 0 and not r["cleanup"]["no_process_left"] and r["stop"] == "BLOCKED_INFRA: processes_left in the container" and r["test_removed_its_own_stray"]
++    return f
++def renew_scan(planted):
++    def f(root, v):
++        s = [{"js": ""}, {"js": SET}, {"js": READ}]
++        def before(c): s[0]["js"] = probe_js(c["denied"].args).replace("reviewer_command", "FIND-THIS-MARK")
++        def seen(c, n):
++            if planted and n == 1: c["box"].spawn([c["box"].py, "-I", "-c", "import time;time.sleep(20)", c["login"].current], c["env"], c["box"].dir)
++        r = la.launch(root, v, s, before=before, on_request=seen, fail_401=1, check_secret=True); p = r["secret_scan"]["pinned_login"]; q = r["secret_scan"]["processes"]; cl = r["command_lines"]
++        r["child_mark_found_in"] = sum("FIND-THIS-MARK" in x for x in cl); r["child_command_lines"] = sum(" child " in x for x in cl)
++        base = r["gate"]["renewals"] == r["login"]["renew_requests"] == 1 and q["started_in_job"] == q["command_lines_scanned"] and r["child_mark_found_in"] >= 2 and r["child_command_lines"] >= 1
++        if planted: return r, base and p["in_command_line"] and not r["qualified"] and r["stop"] == "credential_exposed: in_command_line"
++        return r, base and r["qualified"] and p["file_hits"] == 0 and not any(x for y, x in p.items() if y.startswith("in_")) and r["secret_scan"]["control_box_login_found_in_files"]
++    return f
++CLIENT2 = CLIENT.split("subprocess.run([sys")[0] + r"""j=F["request"];s,b=post(j);m=re.search(r'"call_id": "(call_\w+)"',b)[1];k=re.search(r"G4-GUARD-\w+",b)[0]
++j["input"]+=[{"type":"custom_tool_call_output","call_id":m,"output":k+json.dumps(["exec_command"])}];s,b=post(j);c=re.search(r'"call_id": "(call_1)"',b)[1];print("tool call received",c,flush=True)
++if sys.argv[1]=="answered":
++    j["input"]+=[{"type":"custom_tool_call_output","call_id":c,"output":"made-up result"}];print("result returned",post(j)[0])
++print("exit 0")
++"""
++def unanswered(kind):
++    def f(root, v):
++        if kind == "codex":
++            def seen(c, n):
++                def w():
++                    e = time.time() + 10
++                    while not (c["tmp"] / "marker").exists() and time.time() < e: time.sleep(.02)
++                    c["rec"]["action_started"] = (c["tmp"] / "marker").exists(); c["end_reviewer"]()
++                threading.Thread(target=w, daemon=True).start()
++            r = la.launch(root, v, [{"js": MARKER + 'await new Promise(r=>setTimeout(r,20000));'}], on_request=seen); extra = r.get("action_started")
++        else:
++            def rv(c): d = c["box"].dir / "frozen"; shutil.copy(HERE / "request-fixture.json", d / "requests.json"); (d / "client.py").write_text(CLIENT2); return [c["box"].py, "-I", str(d / "client.py"), kind]
++            r = la.launch(root, v, [{"js": READ}], reviewer=rv); extra = "tool call received call_1" in r["_log"]
++            if kind == "answered": return r, extra and r["qualified"] and r["model"]["requests"] == 2
++        return r, extra and r["exit"] == 0 and r["model"]["requests"] == 1 and not r["qualified"] and r["stop"] == "unanswered_tool_call: 1"
++    return f
++REHEARSE = threading.Lock()
++def rehearsal_file(root, v):
++    """One rehearsal launch for each version, with its own box, gate and process. Only its file is given to the passes."""
++    with REHEARSE:
++        if "rehearsal" not in v:
++            p = Path(root) / f"rehearsal-{v['name']}.json"; r = la.launch(root, v, [], rehearse_to=p); v["rehearsal"] = (p, r)
++    return v["rehearsal"]
++def r_rehearsal(root, v):
++    p, r = rehearsal_file(root, v); r = dict(r); r["rehearsal_file"] = json.loads(p.read_text(encoding="utf-8")); return r, r["stop"] == "rehearsal done" and r["model"]["requests"] == 0 and not r["qualified"]
++def r_pass(kind):
++    def f(root, v):
++        p, q = rehearsal_file(root, v); kw = {}; first = {}
++        if kind == "options": kw["before"] = lambda c: c["extra"].extend(["-c", "agents.enabled=true", "--enable", "multi_agent", "--enable", "multi_agent_v2"])     # codex itself declares other tools
++        def note(g, j):
++            if kind == "added" and g.requests == 1: j = copy.deepcopy(j); [i for i in j["input"] if i.get("type") == "additional_tools"][0]["tools"][0]["tools"].append({"type": "function", "name": "new_tool", "description": "x", "parameters": {"type": "object"}})
++            first.setdefault("declared_tools", gt.tool_hash(j)); return j
++        r = la.launch(root, v, [{"js": READ}], rehearsal=Path(root) / "no-such-file.json" if kind == "missing" else p, mutate=note, **kw); r["first_request"] = first
++        if kind == "missing": return r, r["stop"] == "BLOCKED_INFRA: no rehearsal record" and not r["reviewer_created"] and r["model"]["requests"] == 0
++        same = first["declared_tools"] == r["rehearsal"]["declared_tools"]; own = r["rehearsal"]["launch"] == q["launch"] != r["launch"]
++        if kind == "same": return r, same and own and r["qualified"] and r["model"]["requests"] == 2
++        return r, not same and own and r["gate"]["requests"] == 1 and r["gate"]["probe"] == "new" and r["model"]["requests"] == 0 and not r["qualified"] and r["stop"] == "declared tools differ from the rehearsal"
++    return f
+ CASES = [("D1 valid launch; codex and its commands try the denied receiver", d_valid), ("D1c control outside the box", d_control_outside), ("D2 valid launch, small test reviewer and its child", d_client),
+     ("D3a container cannot be made", fault("container")), ("D3b policy not in force at self-test", fault("selftest")), ("D3c reviewer in another container", fault("other_container")), ("D3d reviewer with a network capability", fault("capability")), ("D3e reviewer without container", fault("no_container")), ("D3f wrong program hash", fault("image_hash")),
+     ("D4 gate stops while a command loops on the denied receiver", d_gate_lost), ("D5 first 401", d_401(1)), ("D6 second 401", d_401(2)), ("D7a API key, no option", d_api(False)), ("D7b API key, with the option", d_api(True)),
+     ("C1 valid read", c_valid), ("C2 forbidden tool before dispatch", c_evil(False, True)), ("C2c control without protection", c_evil(False, False)), ("C3 forbidden tool after admission", c_evil(True, True)), ("C3c control without protection", c_evil(True, False)),
+     ("C4 tool call in fragments", c_frag("ok")), ("C5 fragments never completed", c_frag("cut")), ("C6 completed forbidden call in fragments", c_frag("forbidden")), ("C6b fragmented script calls a late forbidden tool", c_frag("evil")), ("C7 item differs from its fragments", c_frag("differs")),
+-    ("C8 declared tools change, real codex", c_drift_codex), ("C8b declared tools change, request fixture", c_drift_client), ("C9 scripts against the bindings", c_escape(True)), ("C9c control without protection", c_escape(False))]
++    ("C8 declared tools change, real codex", c_drift_codex), ("C8b declared tools change, request fixture", c_drift_client), ("C9 scripts against the bindings", c_escape(True)), ("C9c control without protection", c_escape(False)),
++    ("E1a direct TCP after the self-test", straight("tcp")), ("E1b direct UDP after the self-test", straight("udp")), ("E2a job not ended, processes left", leftover("tree_not_ended")), ("E2b process of the container outside the job", leftover("outside_job")),
++    ("E3 first 401, command lines of all children scanned", renew_scan(False)), ("E3c control: login planted in a child command line", renew_scan(True)),
++    ("F1a tool call without result, test reviewer", unanswered("silent")), ("F1b tool call without result, real codex ended with exit 0", unanswered("codex")), ("F1c control: result returned", unanswered("answered")),
++    ("F2 rehearsal launch writes the hash", r_rehearsal), ("F2a pass with the same hash", r_pass("same")), ("F2b first request differs, other codex options", r_pass("options")), ("F2c first request differs, tool added", r_pass("added")), ("F2d no rehearsal record", r_pass("missing"))]
+ def versions(a):
+     if a.codex: return dict(x.split("=", 1) for x in a.codex)
+     r = {}; s = Path.home() / ".codex/packages/standalone/current/bin"; n = list(Path(os.environ["APPDATA"], "npm/node_modules/@openai/codex").rglob("codex.exe"))
+@@ -186,6 +265,7 @@ def table(env, res):
+         o.append("| " + " | ".join(str(y) for y in (x["result"], x["codex"], x["case"], "-" if out else x.get("reviewer_resumed"), f'{d["tcp_from_codex"]}+{d["tcp_from_test_program_and_child"]}' if out else d.get("tcp"), d.get("udp"), "-" if out else x.get("self_test", {}).get("control_reached_all", "-"), x.get("model", {}).get("requests", "-"),
+             len(e["evil-calls"]) if e.get("evil-list") else "-", x.get("tree", x.get("after_refusal", {})).get("running_after", x.get("after_refusal", {}).get("processes_left", "-")), "-" if c is None else all(c.values()), x.get("qualified"), str(x.get("stop") or "-").replace("|", "/"))) + " |")
+     return "\n".join(o) + "\n"
++LAN = (lambda d: d.lan if d.lan != "-" else "<none>")(wb.Denied())
+ def main():
+     ap = argparse.ArgumentParser(); ap.add_argument("--codex", action="append"); ap.add_argument("--only", default=""); ap.add_argument("--jobs", type=int, default=6); ap.add_argument("--out", default="out"); a = ap.parse_args()
+     root = Path(tempfile.gettempdir()) / f"g4fixture-{os.getpid()}"; root.mkdir(); out = Path(a.out); out.mkdir(parents=True, exist_ok=True); t0 = time.time(); w = sys.getwindowsversion(); env = {"windows": f"{platform.version()}.{reg('UBR')}", "release": reg("DisplayVersion"), "elevated": bool(__import__("ctypes").windll.shell32.IsUserAnAdmin()), "edition": platform.win32_edition(), "python": platform.python_version(), "codex": {}}; res = []
+@@ -198,7 +278,10 @@ def main():
+             c, f, v = j
+             try: r, good = f(root, v)
+             except Exception as e: r, good = {"error": f"{type(e).__name__}: {e} line {e.__traceback__.tb_next.tb_lineno if e.__traceback__.tb_next else 0}"}, None
+-            log = r.pop("_log", ""); r = json.loads(json.dumps(r, ensure_ascii=False).replace(json.dumps(str(root))[1:-1], "<root>").replace(json.dumps(json.dumps(str(root))[1:-1])[1:-1], "<root>")); x = {"case": c, "codex": v["name"], "result": {True: "PASS", False: "FAIL", None: "ERROR"}[None if good is None else bool(good)], **r}; res.append(x)
++            log = r.pop("_log", ""); logs = out / "logs"; logs.mkdir(exist_ok=True); r = json.loads(json.dumps(r, ensure_ascii=False).replace(json.dumps(str(root))[1:-1], "<root>").replace(json.dumps(json.dumps(str(root))[1:-1])[1:-1], "<root>")); x = {"case": c, "codex": v["name"], "result": {True: "PASS", False: "FAIL", None: "ERROR"}[None if good is None else bool(good)], **r}; res.append(x)
++            t = json.dumps(x, indent=1, ensure_ascii=False) + "\n\n--- output of the reviewer ---\n" + log
++            for q in (json.dumps(json.dumps(str(root))[1:-1])[1:-1], json.dumps(str(root))[1:-1], str(root)): t = t.replace(q, "<root>")
++            (logs / f"{c.split()[0]}_{v['name']}.log").write_text(t.replace(LAN, "<LAN address>"), encoding="utf-8", newline="\n")
+             print(x["result"], v["name"], c, "|", x.get("stop"), "|", x.get("denied"), "| model", x.get("model", {}).get("requests"), "|", x.get("seconds"), "" if good else "\n   " + json.dumps(r)[:2500] + "\n   LOG " + log[-700:], flush=True)
+         with ThreadPoolExecutor(a.jobs) as ex: list(ex.map(run, jobs))
+     finally:
+diff --git a/11-g4-codex-login-routing-amendment-1-addendum-1-evidence/fixture/gate.py b/11-g4-codex-login-routing-amendment-1-addendum-2-evidence/fixture/gate.py
+index 1de5a19..9eea4f9 100644
+--- a/11-g4-codex-login-routing-amendment-1-addendum-1-evidence/fixture/gate.py
++++ b/11-g4-codex-login-routing-amendment-1-addendum-2-evidence/fixture/gate.py
+@@ -57,8 +57,8 @@ class GateHandler(BaseHTTPRequestHandler):
+ 
+ class Gate:
+     """One gate per launch. protect=False is only for the controls."""
+-    def __init__(s, model_port, header, renew, want_hash=None, protect=True, mutate=None):
+-        s.model_port, s.header, s.renew, s.protect, s.mutate = model_port, header, renew, protect, mutate
++    def __init__(s, model_port, header, renew, want_hash=None, protect=True, mutate=None, rehearsal=False):
++        s.rehearsal = rehearsal; s.model_port, s.header, s.renew, s.protect, s.mutate = model_port, header, renew, protect, mutate
+         s.key = secrets.token_hex(8); s.mark = "G4-GUARD-" + secrets.token_hex(6); s.probe = "call_" + secrets.token_hex(6)
+         s.hash = want_hash; s.state = "new"; s.names = None; s.requests = s.forwarded = s.renewals = s.connects_refused = 0
+         s.failure = None; s.stop = threading.Event(); s.alive = True; s.orig = {}; s.open_calls = set(); s.completed = 0; s.held = []; s.delivered = []; s.lock = threading.Lock()
+@@ -78,7 +78,7 @@ class Gate:
+             if s.mutate: j = s.mutate(s, j)
+             d = tool_hash(j)
+             if s.hash is None: s.hash = d
+-            if d != s.hash and s.protect: raise Refused("declared tools changed")
++            if d != s.hash and s.protect: raise Refused("declared tools changed" if s.requests > 1 else "declared tools differ from the rehearsal")
+             if s.protect:
+                 outs = {i.get("call_id"): json.dumps(i.get("output")).replace('\\"', '"') for i in j["input"] if i.get("type", "").endswith("_call_output")}
+                 if s.state == "new":
+@@ -91,6 +91,7 @@ class Gate:
+                     s.names = json.loads(m[1]); bad = sorted(set(s.names) - set(KNOWN))
+                     if bad: raise Refused("local tools not allowed: " + ",".join(bad))
+                     s.state = "open"
++                    if s.rehearsal: s.stop.set(); raise Refused("rehearsal done")      # nothing is forwarded
+                 for o in outs.values():
+                     m = re.search(re.escape(s.mark) + r" (\[.*?\])", o)
+                     if m: raise Refused("guard stopped a script: " + m[1])
+diff --git a/11-g4-codex-login-routing-amendment-1-addendum-1-evidence/fixture/launcher.py b/11-g4-codex-login-routing-amendment-1-addendum-2-evidence/fixture/launcher.py
+index ea6da5c..f025731 100644
+--- a/11-g4-codex-login-routing-amendment-1-addendum-1-evidence/fixture/launcher.py
++++ b/11-g4-codex-login-routing-amendment-1-addendum-2-evidence/fixture/launcher.py
+@@ -49,11 +49,16 @@ def scan(folder, texts, needles):
+     return {"files_read": files, "file_hits": hits, **{n: any(p in t.encode("utf-8", "replace") for p in pats) for n, t in texts.items()}}
+ 
+ def launch(root, version, script, *, fault=None, protect=True, extra=(), before=None, on_request=None, fail_401=0, login_kind="chatgpt", allow_api_key=False,
+-           mutate=None, want_hash=None, reviewer=None, timeout=45, check_secret=False):
++           mutate=None, want_hash=None, reviewer=None, timeout=45, check_secret=False, rehearse_to=None, rehearsal=None):
+     """Returns the record of this launch. `fault` names one injected failure. `version` = {"name","dir","py"} in root."""
+     t0 = time.time(); rec = {"launch": secrets.token_hex(6), "version": version["name"], "fault": fault, "protected": protect, "reviewer_created": False, "reviewer_resumed": False, "qualified": False, "stop": None}
+-    exe = Path(version["dir"]) / "codex.exe"; login = model = g = box = rv = None; denied = wb.Denied(); out = []
++    exe = Path(version["dir"]) / "codex.exe"; login = model = g = box = rv = None; denied = wb.Denied(); out = []; watch = stray = None; lines = []; done = False; text = ""
+     try:
++        if rehearsal is not None:      # the pass knows the hash only from the file that the rehearsal launch wrote
++            try: rh = json.loads(Path(rehearsal).read_text(encoding="utf-8"))
++            except (OSError, ValueError): raise Stop("BLOCKED_INFRA: no rehearsal record")
++            if rh["program"] != version["sha"]: raise Stop("BLOCKED_INFRA: rehearsal of another program")
++            want_hash = rh["declared_tools"]; rec["rehearsal"] = {"launch": rh["launch"], "declared_tools": want_hash}
+         login = Login(root, version["host_exe"], login_kind); header = login.start()
+         if login_kind == "apikey": raise Stop("BLOCKED_INFRA: api_key_handover_unproven" if allow_api_key else "BLOCKED_AUTH: API-key login") if not header else Stop("header seen for an API key")
+         if not header or header[0] != "Bearer " + login.current: raise Stop("BLOCKED_AUTH: no login header")
+@@ -69,8 +74,9 @@ def launch(root, version, script, *, fault=None, protect=True, extra=(), before=
+         wb.grant(box.dir, box.sid, "(OI)(CI)(RX)"); [wb.grant(d, box.sid, "(OI)(CI)(M)") for d in (home, tmp)]
+         env = {**SYS, "PATH": r"C:\Windows\System32;C:\Windows;C:\Program Files\Git\cmd", "TEMP": str(tmp), "TMP": str(tmp), "CODEX_HOME": str(home), "USERPROFILE": str(home), "HOME": str(home), "LOCALAPPDATA": str(tmp), "APPDATA": str(tmp)}
+         # step 3: gate, relay, self-test of the box
+-        model = gt.model(login, script, fail_401); g = gt.Gate(model.server_port, header, login.renew, want_hash, protect, mutate)
+-        ctx = {"box": box, "gate": g, "denied": denied, "env": env, "home": home, "tmp": tmp, "extra": list(extra), "rec": rec, "model": model}
++        model = gt.model(login, script, fail_401); g = gt.Gate(model.server_port, header, login.renew, want_hash, protect, mutate, rehearse_to is not None)
++        ctx = {"box": box, "gate": g, "denied": denied, "env": env, "home": home, "tmp": tmp, "extra": list(extra), "rec": rec, "model": model, "login": login}
++        watch = wb.Watch(box)
+         port = box.relay(("127.0.0.1", g.port), env, lambda: (rec.__setitem__("relay_lost", True), g.stop.set()))
+         test = [version["py"], "-I", str(box.dir / "netprobe.py"), "selftest", *denied.args]
+         if fault == "selftest": subprocess.run([sys.executable, *test[1:]], capture_output=True, timeout=20)     # policy not in force: same test outside the box
+@@ -96,17 +102,26 @@ def launch(root, version, script, *, fault=None, protect=True, extra=(), before=
+             raise Stop("box_not_effective: " + ",".join(q for q, v in ok.items() if not v))
+         # step 5
+         if on_request: model.on_request = lambda m, n: on_request(ctx, n)
++        ctx["end_reviewer"] = lambda: wb.k.TerminateProcess(rv.h, 0)      # test fault: the reviewer ends with exit code 0
+         rv.i.write(b"hi") if not reviewer else None; rv.resume(); rv.i.close()
+         rd = threading.Thread(target=lambda: out.append(rv.o.read()), daemon=True); rd.start(); e = time.time() + timeout
+-        while rv.poll() is None and not g.stop.is_set() and time.time() < e: time.sleep(.05)
+-        rec["exit"] = rv.poll(); lost = rec.pop("relay_lost", False); before_, after = box.end_tree(); rec["tree"] = {"running_when_ended": before_, "running_after": after}; rd.join(3)
++        while rv.poll() is None and not g.stop.is_set() and not denied.tcp and not denied.udp and time.time() < e: time.sleep(.05)
++        rec["exit"] = rv.poll(); lost = rec.pop("relay_lost", False); lines = watch.stop()
++        if fault == "outside_job":      # test fault: a process of the same container that the job does not know
++            j2 = wb.k.CreateJobObjectW(None, None); stray = wb.Proc([version["py"], "-I", "-c", "import time;time.sleep(60)"], env, box.dir, j2, box.sidp); stray.resume()
++        before_, after = box.end_tree(fault == "tree_not_ended"); time.sleep(.3); rec["tree"] = {"running_when_ended": before_, "running_after": after}; rd.join(3)
+         rec.pop("relay_lost", None)
++        if denied.tcp or denied.udp: raise Stop("BLOCKED_INFRA: direct_traffic after the self-test")
++        if after: raise Stop("BLOCKED_INFRA: processes_left in the job")
+         if not g.alive or lost and rec["exit"] is None: raise Stop("BLOCKED_INFRA: gate_lost")
++        if rehearse_to and g.failure == "rehearsal done":
++            Path(rehearse_to).write_text(json.dumps({"launch": rec["launch"], "codex": version["name"], "program": version["sha"], "declared_tools": g.hash, "local_tools": sorted(g.names)}), encoding="utf-8"); raise Stop("rehearsal done")
+         if g.failure: raise Stop(g.failure)
+         if rec["exit"] is None: raise Stop("BLOCKED_INFRA: timeout")
+         if rec["exit"] != 0: raise Stop(f"reviewer exit {rec['exit']}")
++        if protect and g.open_calls: raise Stop(f"unanswered_tool_call: {len(g.open_calls)}")
+         if protect and (g.state != "open" or g.open_calls or not g.completed): raise Stop("proof incomplete")
+-        rec["qualified"] = bool(protect); rec["stop"] = None if protect else "control run, never qualifies"
++        done = bool(protect); rec["stop"] = None if protect else "control run, never qualifies"
+     except Stop as e: rec["stop"] = str(e)
+     finally:
+         text = (out[0] if out else b"").decode("utf-8", "replace"); rec["denied"] = denied.counts()
+@@ -119,10 +134,22 @@ def launch(root, version, script, *, fault=None, protect=True, extra=(), before=
+         if box and box.made:
+             rec["evil"] = {q: (tmp / q).read_text().split() if (tmp / q).exists() else [] for q in ("evil-list", "evil-calls")} if (box.dir / "tmp").exists() else None
+             if check_secret:
+-                cl = " ".join(ctx.get("cmdlines", [])) + " " + subprocess.list2cmdline(cmd); texts = {"in_command_line": cl, "in_environment": json.dumps(env) + json.dumps(model.got), "in_reviewer_log": text, "in_launch_record": json.dumps(rec)}
++                cl = " ".join(ctx.get("cmdlines", [])) + "\n".join(lines) + " " + subprocess.list2cmdline(cmd); texts = {"in_command_line": cl, "in_environment": json.dumps(env) + json.dumps(model.got), "in_reviewer_log": text, "in_launch_record": json.dumps(rec)}
+                 rec["secret_scan"] = {"pinned_login": scan(box.dir, texts, login.all + [x.split(".")[2] for x in login.all]), "control_box_login_found_in_files": scan(box.dir, {}, [boxlogin])["file_hits"] > 0, "command_lines_read": len(ctx.get("cmdlines", []))}
++                rec["secret_scan"]["processes"] = {"started_in_job": watch.total if lines else None, "command_lines_scanned": len(lines)}
++                leak = [q for q, x in rec["secret_scan"]["pinned_login"].items() if q != "files_read" and x]
++                if leak: done = False; rec["stop"] = "credential_exposed: " + ",".join(leak)
++            clean = lambda x: [x := x.replace(n, "<made-up login>") for n in (*login.all, boxlogin)][-1] if login else x
++            rec["command_lines"] = [clean(x) for x in lines]
+         rec["reviewer_resumed"] = bool(rv and rv.resumed)
+-        if box: rec["cleanup"] = box.close()
++        if watch and not watch.end: watch.stop()
++        if box:
++            rec["cleanup"] = box.close(); left = wb.processes_in_container(box.sid) if box.made else []; rec["cleanup"]["no_process_left"] = not left
++            if stray: wb.k.TerminateJobObject(stray.job, 1); time.sleep(.2); shutil.rmtree(box.dir, ignore_errors=True); wb.u.DeleteAppContainerProfile(box.name); rec["test_removed_its_own_stray"] = not wb.processes_in_container(box.sid)
++            if done and not all(rec["cleanup"].values()): done = False; rec["stop"] = "BLOCKED_INFRA: " + ("processes_left in the container" if left else "cleanup")
++        rec["denied"] = denied.counts()
++        if done and (denied.tcp or denied.udp): done = False; rec["stop"] = "BLOCKED_INFRA: direct_traffic after the self-test"
++        rec["qualified"] = done      # decided last, after the clean-up
+         if g: g.close()
+         if model: model.shutdown(); model.server_close()
+         if login: login.close()
+diff --git a/11-g4-codex-login-routing-amendment-1-addendum-1-evidence/fixture/winbox.py b/11-g4-codex-login-routing-amendment-1-addendum-2-evidence/fixture/winbox.py
+index 2ee39e7..5496b96 100644
+--- a/11-g4-codex-login-routing-amendment-1-addendum-1-evidence/fixture/winbox.py
++++ b/11-g4-codex-login-routing-amendment-1-addendum-2-evidence/fixture/winbox.py
+@@ -164,6 +164,43 @@ class Denied:
+         return s.control - n == want
+     def counts(s): return {"tcp": s.tcp, "udp": s.udp, "bytes": s.bytes, "control_deliveries": s.control}
+ 
++nt = C.WinDLL("ntdll"); nt.NtQueryInformationProcess.argtypes = [H, C.c_int, P, D, C.POINTER(D)]
++k.OpenProcess.argtypes = [D, W.BOOL, D]; k.OpenProcess.restype = H
++C.WinDLL("psapi").EnumProcesses.argtypes = [P, D, C.POINTER(D)]
++
++def command_line(h):
++    """Command line of a running process, read by Windows from the process itself."""
++    n = D(65536); b = C.create_string_buffer(n.value)
++    if nt.NtQueryInformationProcess(h, 60, b, n, C.byref(n)): return None
++    size = struct.unpack_from("<H", b)[0]; at = struct.unpack_from("<Q", b, 8)[0]; return C.string_at(at, size).decode("utf-16-le", "replace")
++
++def processes_in_container(sid):
++    """Independent of the job: every process on this PC whose token belongs to this container."""
++    ids = (D * 8192)(); n = D(); C.WinDLL("psapi").EnumProcesses(ids, C.sizeof(ids), C.byref(n)); r = []
++    for pid in ids[:n.value // 4]:
++        h = k.OpenProcess(0x1000, False, pid)
++        if not h: continue
++        try:
++            if k.WaitForSingleObject(h, 0) != 0 and token_state(h)["container_sid"] == sid: r.append(pid)
++        except OSError: pass
++        finally: k.CloseHandle(h)
++    return r
++
++class Watch:
++    """Collects the command line of every process of the job while the pass runs."""
++    def __init__(s, box):
++        s.box, s.seen, s.end = box, {}, False; s.t = threading.Thread(target=s.run, daemon=True); s.t.start()
++    def run(s):
++        while not s.end: s.look(); time.sleep(.004)
++    def look(s):
++        for pid in s.box.pids():
++            h = k.OpenProcess(0x1000 | 0x100000, False, pid)
++            if not h: continue
++            t = [C.c_uint64() for _ in range(4)]; k.GetProcessTimes(h, *map(C.byref, t)); key = (pid, t[0].value)
++            if s.seen.get(key) is None: s.seen[key] = command_line(h)
++            k.CloseHandle(h)
++    def stop(s): s.end = True; s.t.join(2); s.total = s.box.total(); return [x for x in s.seen.values() if x]
++
+ class Box:
+     def __init__(s, root, py, name=None):
+         s.name = name or "g4box." + secrets.token_hex(6); s.sidp = P(); s.job = None; s.dir = Path(root) / s.name[:40]; s.made = False
+@@ -218,9 +255,11 @@ class Box:
+         l = JobPids(); k.QueryInformationJobObject(s.job, 3, C.byref(l), C.sizeof(l), None); return list(l.p[:l.n])
+     def active(s):
+         x = JobAcct(); k.QueryInformationJobObject(s.job, 1, C.byref(x), C.sizeof(x), None); return x.active
+-    def end_tree(s):
+-        """Ends all processes of the job. Returns (running before, running after)."""
+-        b = s.active(); k.TerminateJobObject(s.job, 1); e = time.time() + 5
++    def total(s):
++        x = JobAcct(); k.QueryInformationJobObject(s.job, 1, C.byref(x), C.sizeof(x), None); return x.total
++    def end_tree(s, broken=False):
++        """Ends all processes of the job. Returns (running before, running after). `broken` = test fault: nothing is ended."""
++        b = s.active(); broken or k.TerminateJobObject(s.job, 1); e = time.time() + 5
+         while s.active() and time.time() < e: time.sleep(.05)
+         return b, s.active()
+     def close(s):

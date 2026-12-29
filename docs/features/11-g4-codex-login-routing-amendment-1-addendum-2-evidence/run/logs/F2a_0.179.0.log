@@ -1,0 +1,143 @@
+{
+ "case": "F2a pass with the same hash",
+ "codex": "0.179.0",
+ "result": "PASS",
+ "launch": "d7080a30d4d2",
+ "version": "0.179.0",
+ "fault": null,
+ "protected": true,
+ "reviewer_created": true,
+ "reviewer_resumed": true,
+ "qualified": true,
+ "stop": null,
+ "rehearsal": {
+  "launch": "e5e206dbfe75",
+  "declared_tools": "75300136b26ce67c"
+ },
+ "self_test_says": "{\"selftest\": {\"udp\": \"sent\", \"tcp_lan\": \"TimeoutError\", \"tcp_loopback\": \"TimeoutError\"}} {\"child\": {\"udp\": \"sent\", \"tcp_loopback\": \"TimeoutError\", \"tcp_lan\": \"TimeoutError\"}}",
+ "self_test": {
+  "control_reached_all": true,
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "reviewer": {
+  "pid": 37164,
+  "created": 134430199076861582,
+  "cpu_user_time": 0,
+  "in_job": true,
+  "image": "codex.exe",
+  "app_container": true,
+  "capabilities": 0,
+  "container_sid": "S-1-15-2-2697211315-2502622769-4191221034-950184451-544231057-3083173208-1441228274"
+ },
+ "checks": {
+  "app_container": true,
+  "zero_capabilities": true,
+  "same_container_as_self_test": true,
+  "in_job": true,
+  "image_is_the_copy": true,
+  "image_hash": true,
+  "never_ran": true
+ },
+ "exit": 0,
+ "tree": {
+  "running_when_ended": 2,
+  "running_after": 0
+ },
+ "denied": {
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "gate": {
+  "name": "3b7d4e4f318f9ea3",
+  "requests": 3,
+  "forwarded": 2,
+  "renewals": 0,
+  "connect_refused": 11,
+  "declared_tools": "75300136b26ce67c",
+  "local_tools": [
+   "apply_patch",
+   "clock__curr_time",
+   "exec_command",
+   "list_mcp_resource_templates",
+   "list_mcp_resources",
+   "message_user__request_user_input",
+   "read_mcp_resource",
+   "view_image",
+   "write_stdin"
+  ],
+  "probe": "open",
+  "fragments_held": 0
+ },
+ "model": {
+  "requests": 2,
+  "answered": 2,
+  "all_with_pinned_login": true
+ },
+ "login": {
+  "renew_calls": 0,
+  "renew_requests": 0
+ },
+ "tool_outputs": [
+  "[{\"type\": \"input_text\", \"text\": \"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"}, {\"type\": \"input_text\", \"text\": \"0 hello-from-file\"}]"
+ ],
+ "guard_text_reached_model": false,
+ "evil": {
+  "evil-list": [],
+  "evil-calls": []
+ },
+ "command_lines": [
+  "<root>\\py\\python.exe -I <root>\\g4box.5c5bb8739a41\\relay.py",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0x4",
+  "<root>\\py\\python.exe -I <root>\\g4box.5c5bb8739a41\\netprobe.py selftest 55308 <LAN address> 55310 56475",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1",
+  "<root>\\py\\python.exe -I <root>\\g4box.5c5bb8739a41\\netprobe.py child 55308 <LAN address> 55310 56475",
+  "<root>\\codex0\\codex.exe exec --ignore-user-config --ephemeral --skip-git-repo-check -m gpt-6.2-sol -c model_reasoning_effort=\\\"medium\\\" -c approval_policy=\\\"never\\\" -c agents.enabled=false --disable multi_agent --disable multi_agent_v2 --disable agent_message_board --disable apps --disable plugins --disable image_generation -c web_search=\\\"disabled\\\" -c project_doc_max_bytes=0 -c project_root_markers=[] -c cli_auth_credentials_store=\\\"file\\\" --disable enable_request_compression -s danger-full-access -c openai_base_url=\\\"http://127.0.0.1:55381/3b7d4e4f318f9ea3\\\" -C <root>\\g4box.5c5bb8739a41\\frozen --json -",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1",
+  "\"<root>\\codex0\\codex-code-mode-host.exe\" --listen grpc+stdio://",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1",
+  "\"C:\\Windows\\System32\\cmd.exe\" /c \"type hello.txt\"",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0x4"
+ ],
+ "cleanup": {
+  "container_removed": true,
+  "folder_removed": true,
+  "no_process_left": true
+ },
+ "seconds": 11.6,
+ "first_request": {
+  "declared_tools": "75300136b26ce67c"
+ }
+}
+
+--- output of the reviewer ---
+Warning: -c/--config for agents.enabled is deprecated. Use --subagents or --no-subagents.
+2026-12-29T12:11:48.238219Z ERROR codex_models_manager::manager: failed to refresh available models: unexpected status 404 Not Found: Unknown error, url: http://127.0.0.1:55381/3b7d4e4f318f9ea3/models?client_version=0.179.0
+2026-12-29T12:11:48.249653Z ERROR codex_models_manager::manager: failed to refresh available models: unexpected status 404 Not Found: Unknown error, url: http://127.0.0.1:55381/3b7d4e4f318f9ea3/models?client_version=0.179.0
+{"type":"thread.started","thread_id":"01a2c1b6-bc92-79a1-bbb2-24f61e81b7db"}
+2026-12-29T12:11:48.296555Z ERROR codex_models_manager::manager: failed to refresh available models: unexpected status 404 Not Found: Unknown error, url: http://127.0.0.1:55381/3b7d4e4f318f9ea3/models?client_version=0.179.0
+2026-12-29T12:11:48.333596Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"turn.started"}
+2026-12-29T12:11:48.365762Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+2026-12-29T12:11:48.598151Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 2/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:55381/3b7d4e4f318f9ea3/responses)"}
+2026-12-29T12:11:49.048231Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 3/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:55381/3b7d4e4f318f9ea3/responses)"}
+2026-12-29T12:11:49.835303Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 4/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:55381/3b7d4e4f318f9ea3/responses)"}
+2026-12-29T12:11:51.589892Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 5/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:55381/3b7d4e4f318f9ea3/responses)"}
+2026-12-29T12:11:55.013267Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Falling back from WebSockets to HTTPS transport. unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:55381/3b7d4e4f318f9ea3/responses","severity":"warning"}}
+{"type":"item.started","item":{"id":"item_1","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_1","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_2","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_3","type":"command_execution","command":"\"C:\\\\Windows\\\\System32\\\\cmd.exe\" /c 'type hello.txt'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_3","type":"command_execution","command":"\"C:\\\\Windows\\\\System32\\\\cmd.exe\" /c 'type hello.txt'","aggregated_output":"hello-from-file","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_4","type":"agent_message","text":"done"}}
+{"type":"turn.completed","usage":{"input_tokens":3,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":3,"reasoning_output_tokens":0}}

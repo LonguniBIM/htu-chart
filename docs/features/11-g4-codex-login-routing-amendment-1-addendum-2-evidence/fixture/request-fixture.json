@@ -1,0 +1,95 @@
+{
+ "note": "Synthetic. Same shape as a codex request (type, input items, additional_tools), but every text is made up. Contains no user, path, skill or session data.",
+ "request": {
+  "model": "gpt-6.2-sol",
+  "stream": true,
+  "store": false,
+  "tool_choice": "auto",
+  "parallel_tool_calls": false,
+  "reasoning": {
+   "effort": "medium",
+   "context": "all_turns"
+  },
+  "include": [
+   "reasoning.encrypted_content"
+  ],
+  "prompt_cache_key": "00000000-0000-0000-0000-000000000000",
+  "text": {
+   "verbosity": "low"
+  },
+  "input": [
+   {
+    "type": "additional_tools",
+    "id": "at_1",
+    "role": "developer",
+    "tools": [
+     {
+      "type": "namespace",
+      "name": "functions",
+      "description": "synthetic",
+      "tools": [
+       {
+        "type": "function",
+        "name": "exec",
+        "description": "synthetic description",
+        "parameters": {
+         "type": "object",
+         "properties": {}
+        }
+       },
+       {
+        "type": "function",
+        "name": "wait",
+        "description": "synthetic description",
+        "parameters": {
+         "type": "object",
+         "properties": {}
+        }
+       },
+       {
+        "type": "function",
+        "name": "sleep",
+        "description": "synthetic description",
+        "parameters": {
+         "type": "object",
+         "properties": {}
+        }
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "type": "message",
+    "id": "msg_1",
+    "role": "developer",
+    "content": [
+     {
+      "type": "input_text",
+      "text": "Synthetic instructions."
+     }
+    ]
+   },
+   {
+    "type": "message",
+    "id": "msg_2",
+    "role": "user",
+    "content": [
+     {
+      "type": "input_text",
+      "text": "Synthetic task."
+     }
+    ]
+   }
+  ]
+ },
+ "added_tool": {
+  "type": "function",
+  "name": "new_tool",
+  "description": "synthetic description",
+  "parameters": {
+   "type": "object",
+   "properties": {}
+  }
+ }
+}

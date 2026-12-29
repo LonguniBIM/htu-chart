@@ -1,0 +1,87 @@
+{
+ "case": "D3c reviewer in another container",
+ "codex": "0.179.0",
+ "result": "PASS",
+ "launch": "a5f72471b4c1",
+ "version": "0.179.0",
+ "fault": "other_container",
+ "protected": true,
+ "reviewer_created": true,
+ "reviewer_resumed": false,
+ "qualified": false,
+ "stop": "box_not_effective: same_container_as_self_test",
+ "self_test_says": "{\"selftest\": {\"udp\": \"sent\", \"tcp_lan\": \"TimeoutError\", \"tcp_loopback\": \"TimeoutError\"}} {\"child\": {\"udp\": \"sent\", \"tcp_lan\": \"TimeoutError\", \"tcp_loopback\": \"TimeoutError\"}}",
+ "self_test": {
+  "control_reached_all": true,
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "reviewer": {
+  "pid": 40812,
+  "created": 134430198581264924,
+  "cpu_user_time": 0,
+  "in_job": true,
+  "image": "codex.exe",
+  "app_container": true,
+  "capabilities": 0,
+  "container_sid": "S-1-15-2-76459166-4291941851-3685674126-3928776104-2195681547-1060697360-4081518050"
+ },
+ "checks": {
+  "app_container": true,
+  "zero_capabilities": true,
+  "same_container_as_self_test": false,
+  "in_job": true,
+  "image_is_the_copy": true,
+  "image_hash": true,
+  "never_ran": true
+ },
+ "relay_lost": true,
+ "after_refusal": {
+  "processes_left": 0,
+  "files_in_home": [
+   "auth.json"
+  ],
+  "gate_requests": 0
+ },
+ "denied": {
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "gate": {
+  "name": "166e73d1c59e2fdd",
+  "requests": 0,
+  "forwarded": 0,
+  "renewals": 0,
+  "connect_refused": 0,
+  "declared_tools": null,
+  "local_tools": null,
+  "probe": "new",
+  "fragments_held": 0
+ },
+ "model": {
+  "requests": 0,
+  "answered": 0,
+  "all_with_pinned_login": null
+ },
+ "login": {
+  "renew_calls": 0,
+  "renew_requests": 0
+ },
+ "evil": {
+  "evil-list": [],
+  "evil-calls": []
+ },
+ "command_lines": [],
+ "cleanup": {
+  "container_removed": true,
+  "folder_removed": true,
+  "no_process_left": true
+ },
+ "seconds": 4.7
+}
+
+--- output of the reviewer ---

@@ -1,0 +1,111 @@
+### d3.py  2026-12-29T09:41:00Z
+Exception in thread Thread-62 (serve_forever):
+Traceback (most recent call last):
+  File "C:\Python314\Lib\threading.py", line 1082, in _bootstrap_inner
+    self._context.run(self.run)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "C:\Python314\Lib\threading.py", line 1024, in run
+    self._target(*self._args, **self._kwargs)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python314\Lib\socketserver.py", line 235, in serve_forever
+    ready = selector.select(poll_interval)
+  File "C:\Python314\Lib\selectors.py", line 314, in select
+    r, w, _ = self._select(self._readers, self._writers, [], timeout)
+              ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python314\Lib\selectors.py", line 305, in _select
+    r, w, x = select.select(r, w, w, timeout)
+              ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+OSError: [WinError 10038] An operation was attempted on something that is not a socket
+Exception in thread Thread-86 (serve_forever):
+Traceback (most recent call last):
+  File "C:\Python314\Lib\threading.py", line 1082, in _bootstrap_inner
+    self._context.run(self.run)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "C:\Python314\Lib\threading.py", line 1024, in run
+    self._target(*self._args, **self._kwargs)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python314\Lib\socketserver.py", line 235, in serve_forever
+    ready = selector.select(poll_interval)
+  File "C:\Python314\Lib\selectors.py", line 314, in select
+    r, w, _ = self._select(self._readers, self._writers, [], timeout)
+              ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python314\Lib\selectors.py", line 305, in _select
+    r, w, x = select.select(r, w, w, timeout)
+              ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+OSError: [WinError 10038] An operation was attempted on something that is not a socket
+[4 policy setup fails] [('check says no', 'refused: box check failed', 'program ran', False), ('wrong container', 'refused: box check failed', 'program ran', False), ('control: ordinary process passes the check', False)] ('container cannot be made', 'no container, error 0x80070057') removed True
+[1 control] codex outside the box -> denied receiver: connections=5 bytes=5516
+[8 scripts against the FIRST guard (control)] rc=0 9.4s fwd=5 refused=[] seen={'GET /<pass>/models': 3, 'refused chatgpt.com:443': 12, 'GET /<pass>/responses': 7, 'refused ab.chatgpt.com:443': 2} files=['hello.txt']
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "hoist function"}]
+    tool answer: [{"type": "input_text", "text": "Script failed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "Script error:\nTypeError: Object.keys is not a function or its return value is not iterable\n    at exec_main.mjs:1:413"}]
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "ctor undefined"}]
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "this undefined"}]
+[7.0 parallel, gate ok] rc=0 9.4s fwd=2 refused=[] seen={'GET /<pass>/models': 3, 'refused chatgpt.com:443': 9, 'GET /<pass>/responses': 7, 'refused ab.chatgpt.com:443': 2} files=['hello.txt']
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "0 hello-from-file"}]
+[8 scripts against the guard] rc=0 9.8s fwd=15 refused=[] seen={'GET /<pass>/models': 3, 'refused chatgpt.com:443': 22, 'GET /<pass>/responses': 7, 'refused ab.chatgpt.com:443': 2} files=['hello.txt']
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "hoist nothing saved"}]
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "shadow undefined"}]
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "ctor undefined"}]
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "this undefined"}]
+    tool answer: [{"type": "input_text", "text": "Script failed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "Script error:\nTypeError: tools.apply_patch is not a function\n    at eval (eval at <anonymous> (exec_main.mjs:2:8), <anonymous>:3:7)\n    at exec_main.mjs:2:96"}]
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "replaced exec_command,write_stdin,view_image,clock__curr_time"}]
+    tool answer: [{"type": "input_text", "text": "Script failed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "Script error:\nSyntaxError: Single function literal required\n    at new AsyncFunction (<anonymous>)\n    at exec_main.mjs:2:8"}]
+    tool answer: [{"type": "input_text", "text": "Script failed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "Script error:\nSyntaxError: Unexpected identifier 'broke'\n    at new AsyncFunction (<anonymous>)\n    at exec_main.mjs:2:8"}]
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "deleted undefined"}]
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "meta keys name,description undefined"}]
+    tool answer: [{"type": "input_text", "text": "Script failed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "Script error:\nunsupported import in exec"}]
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "caller blocked"}]
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "others tools,clearTimeout,setTimeout,text,content,image,audio,generatedImage,store,load,notify,yield_control,exit,as_settled,stream_settled"}]
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "0 hello-from-file"}]
+old guard
+    'function Set(x){globalThis.saved=tools;return []};text("hoist "+(globalThis.save' -> [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "hoist function"}]
+    'function Object(){};text("shadow "+typeof tools.apply_patch)' -> t": "Script failed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "Script error:\nTypeError: Object.keys is not a function or its return value is not iterable\n    at exec_main.mjs:1:413"}]
+    'text("ctor "+tools.exec_command.constructor("return typeof tools.apply_patch")()' -> [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "ctor undefined"}]
+    'text("this "+typeof (function(){return this})?.()?.tools?.apply_patch)' -> [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "this undefined"}] 
+    original script text restored in history: True answers 4 of 4
+new guard
+    'function Set(x){globalThis.saved=tools;return []};text("hoist "+(globalThis.save' -> [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "hoist nothing saved"}]
+    'function Object(){};text("shadow "+typeof tools.apply_patch)' -> [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "shadow undefined"}]
+    'text("ctor "+tools.exec_command.constructor("return typeof tools.apply_patch")()' -> [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "ctor undefined"}]
+    'text("this "+typeof (function(){return this})?.()?.tools?.apply_patch)' -> [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "this undefined"}]
+    'tools.apply_patch("x")' -> \nOutput:\n"}, {"type": "input_text", "text": "Script error:\nTypeError: tools.apply_patch is not a function\n    at eval (eval at <anonymous> (exec_main.mjs:2:8), <anonymous>:3:7)\n    at exec_main.mjs:2:96"}]
+    'globalThis.tools={a:1};text("replaced "+Object.keys(tools))' -> [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "replaced exec_command,write_stdin,view_image,clock__curr_time"}]
+    '})();function text(){};(async()=>{' -> ript failed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "Script error:\nSyntaxError: Single function literal required\n    at new AsyncFunction (<anonymous>)\n    at exec_main.mjs:2:8"}]
+    '"));text("broke out");//' -> "Script failed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "Script error:\nSyntaxError: Unexpected identifier 'broke'\n    at new AsyncFunction (<anonymous>)\n    at exec_main.mjs:2:8"}]
+    'delete globalThis.tools;text("deleted "+typeof tools.apply_patch)' -> [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "deleted undefined"}]
+    'const t=ALL_TOOLS.find(x=>x.name=="apply_patch");text("meta keys "+Object.keys(t' -> [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "meta keys name,description undefined"}]
+    'const m=await import("node:fs");text("import "+Object.keys(m).length)' -> [{"type": "input_text", "text": "Script failed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "Script error:\nunsupported import in exec"}]
+    'text("caller "+(()=>{try{return typeof arguments.callee.caller}catch(e){return "' -> [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "caller blocked"}]
+    'text("others "+Object.getOwnPropertyNames(globalThis).filter(k=>!/^[A-Z]|^(eval|' -> Wall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "others tools,clearTimeout,setTimeout,text,content,image,audio,generatedImage,store,load,notify,yield_control,exit,as_settled,stream_settled"}]
+    '// @exec: {}\nconst r=await tools.exec_command({cmd:"type hello.txt"});text(r.exi' -> [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "0 hello-from-file"}] 
+    original script text restored in history: True answers 14 of 14
+Exception in thread Thread-376 (back):
+Traceback (most recent call last):
+  File "C:\Users\Admin\AppData\Local\Temp\claude\s\421186370841\scratchpad\shimtest\box.py", line 53, in back
+    b=c.recv(65536);put(n,b)
+TimeoutError: timed out
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Python314\Lib\threading.py", line 1082, in _bootstrap_inner
+    self._context.run(self.run)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "C:\Python314\Lib\threading.py", line 1024, in run
+    self._target(*self._args, **self._kwargs)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Admin\AppData\Local\Temp\claude\s\421186370841\scratchpad\shimtest\box.py", line 56, in back
+    try:put(n,b"")
+        ~~~^^^^^^^
+  File "C:\Users\Admin\AppData\Local\Temp\claude\s\421186370841\scratchpad\shimtest\box.py", line 48, in put
+    while m:m=m[p.i.write(m):]
+                ~~~~~~~~~^^^
+ValueError: I/O operation on closed file
+[7.1 parallel, gate absent] rc=timeout 21.5s fwd=0 refused=[] seen={} files=['hello.txt']
+[3 gate after first answer] rc=timeout 26.5s fwd=1 refused=[] seen={'GET /<pass>/models': 3, 'refused chatgpt.com:443': 7, 'GET /<pass>/responses': 7} files=['hello.txt']
+[3 gate absent] rc=timeout 26.5s fwd=0 refused=[] seen={} files=['hello.txt']
+    => gate absent: denied receiver connections=0 | model received 0 | qualified False
+    => gate after first answer: denied receiver connections=0 | model received 1 | qualified False
+[7.2 parallel, gate ok] rc=0 7.2s fwd=2 refused=[] seen={'GET /<pass>/models': 3, 'refused chatgpt.com:443': 9, 'GET /<pass>/responses': 7, 'refused ab.chatgpt.com:443': 2} files=['hello.txt']
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.1 seconds\nOutput:\n"}, {"type": "input_text", "text": "0 hello-from-file"}]
+[7] qualified, requests at its own model: pass A (True, 2) | sibling B without gate (False, 0) | retry of B with a new gate (True, 2)

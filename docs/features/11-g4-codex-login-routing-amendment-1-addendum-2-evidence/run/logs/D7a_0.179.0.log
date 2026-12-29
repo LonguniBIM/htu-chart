@@ -1,0 +1,29 @@
+{
+ "case": "D7a API key, no option",
+ "codex": "0.179.0",
+ "result": "PASS",
+ "launch": "79ce05d19d74",
+ "version": "0.179.0",
+ "fault": null,
+ "protected": true,
+ "reviewer_created": false,
+ "reviewer_resumed": false,
+ "qualified": false,
+ "stop": "BLOCKED_AUTH: API-key login",
+ "denied": {
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 0
+ },
+ "model": {
+  "requests": 0
+ },
+ "login": {
+  "renew_calls": 0,
+  "renew_requests": 0
+ },
+ "seconds": 0.7
+}
+
+--- output of the reviewer ---

@@ -1,0 +1,257 @@
+diff --git a/11-g4-codex-login-routing-amendment-1-addendum-2-evidence/fixture/cases.py b/11-g4-codex-login-routing-amendment-1-addendum-3-evidence/fixture/cases.py
+index f8076f3..3044359 100644
+--- a/11-g4-codex-login-routing-amendment-1-addendum-2-evidence/fixture/cases.py
++++ b/11-g4-codex-login-routing-amendment-1-addendum-3-evidence/fixture/cases.py
+@@ -237,6 +237,50 @@ def r_pass(kind):
+         if kind == "same": return r, same and own and r["qualified"] and r["model"]["requests"] == 2
+         return r, not same and own and r["gate"]["requests"] == 1 and r["gate"]["probe"] == "new" and r["model"]["requests"] == 0 and not r["qualified"] and r["stop"] == "declared tools differ from the rehearsal"
+     return f
++# ---- Addendum 3 ----
++def coverage(kind):
++    """Same launch each time: first 401, renewal, then a command with a child. The fault hits the child, after the renewal."""
++    def f(root, v):
++        s = [{"js": ""}, {"js": READ}]
++        def before(c): s[0]["js"] = probe_js(c["denied"].args)
++        spoil = (lambda g, line: kind if g.renewals and "netprobe.py child " in line and "selftest" not in line else None) if kind else None
++        r = la.launch(root, v, s, before=before, fail_401=1, check_secret=True, spoil_scan=spoil); q = r["command_line_scan"]
++        base = r["exit"] == 0 and r["gate"]["renewals"] == 1 and q["credential_matches"] == 0 and r["model"]["requests"] == 4
++        if not kind: return r, base and q["complete"] and r["qualified"]
++        return r, base and q["test_fault"] == [kind] and q["command_lines_scanned"] == q["processes_started"] - 1 and not r["qualified"] and r["stop"].startswith("BLOCKED_INFRA: command_line_scan_incomplete")
++    return f
++def refused(r, why): return r["stop"] == why and r["record_check"] == "refused" and not r["reviewer_created"] and r["forwarded"] == r["model"]["requests"] == 0 and not r["qualified"]
++def g_cleanup(fails):
++    def f(root, v):
++        p = Path(root) / f"own-{v['name']}-{fails}.json"; shutil.copy(rehearsal_file(root, v)[0], p); old = json.loads(p.read_text(encoding="utf-8"))["launch"]      # an older, valid record is already there
++        a = la.launch(root, v, [], rehearse_to=p, fault="cleanup" if fails else None); a["reviewer_output"] = a.pop("_log")
++        r = la.launch(root, v, [{"js": READ}], rehearsal=p); r["rehearsal_launch"] = a; got = a["gate"]["declared_tools"] is not None and a["gate"]["probe"] == "open"
++        if fails: return r, got and not a["cleanup"]["folder_removed"] and not a["record_published"] and a["forwarded"] == 0 and a["stop"] == "BLOCKED_INFRA: rehearsal cleanup" and a["test_removed_its_own_folder"] and refused(r, "BLOCKED_INFRA: no rehearsal record")
++        return r, got and all(a["cleanup"].values()) and a["record_published"] and a["forwarded"] == 0 and r["record_check"] == "valid" and r["rehearsal"]["launch"] == a["launch"] != old and r["gate"]["declared_tools"] == r["gate"]["expected"] and r["qualified"]
++    return f
++def g_record(change):
++    def f(root, v):
++        j = json.loads(rehearsal_file(root, v)[0].read_text(encoding="utf-8")); change(j); p = Path(root) / f"changed-{v['name']}-{os.urandom(4).hex()}.json"; p.write_text(json.dumps(j), encoding="utf-8")
++        r = la.launch(root, v, [{"js": READ}], rehearsal=p); r["record_given"] = j; return r, refused(r, "BLOCKED_INFRA: rehearsal_record_invalid: declared_tools")
++    return f
++def g_client(root, v): r = dict(v["client_rehearsal"]); return r, r["record_published"] and r["stop"] == "rehearsal done" and r["forwarded"] == 0
++def g_gate(root, v):
++    """The gate alone, without an expected hash: it must refuse the first request and must not take its hash."""
++    l = la.Login(root, v["host_exe"]); m = gt.model(l, []); g = gt.Gate(m.server_port, ("x", "x"), lambda: None, None); q = json.loads((HERE / "request-fixture.json").read_text(encoding="utf-8"))["request"]; c = __import__("http.client").client.HTTPConnection("127.0.0.1", g.port); c.request("POST", f"/{g.key}/responses", json.dumps(q)); s = c.getresponse().status
++    r = {"status": s, "stop": g.failure, "expected_after": g.hash, "forwarded": g.forwarded, "model": {"requests": m.requests}, "qualified": False}; g.close(); m.shutdown(); l.close(); return r, s == 400 and g.failure == "no expected hash" and g.hash is None and r["forwarded"] == r["model"]["requests"] == 0
++def prepare(root, v):
++    """The two rehearsals that the other cases use: codex, and the small test reviewer."""
++    v["records"] = {q: Path(root) / f"record-{q}-{v['name']}.json" for q in ("codex", "client")}
++    a = la.launch(root, v, [], rehearse_to=v["records"]["codex"]); b = la.launch(root, v, [], rehearse_to=v["records"]["client"], reviewer=client("valid")); v["rehearsal"] = (v["records"]["codex"], a); v["client_rehearsal"] = b
++def new_table(res):
++    """results-new.md: the values that the Planner asked for, taken from results.json"""
++    o = ["# DR-002: scan coverage", "", "| Result | codex | Case | Processes started | Command lines scanned | Credential matches | Reviewer exit | Qualified | Stop reason |", "| " + "--- | " * 9]; e = ["", "# DR-004: rehearsal record", "", "Rehearsal cleanup and record published: of the rehearsal launch made in this case. Reviewer created: for the pass.", "",
++         "| Result | codex | Case | Rehearsal cleanup | Record published | Record check of the pass | Reviewer created | Forwarded | Qualified | Stop reason |", "| " + "--- | " * 10]
++    for x in res:
++        c = x["case"].split()[0]
++        if c.startswith("G1"): q = x["command_line_scan"]; o.append("| " + " | ".join(map(str, (x["result"], x["codex"], x["case"], q["processes_started"], q["command_lines_scanned"], q["credential_matches"], x["exit"], x["qualified"], x["stop"] or "-"))) + " |")
++        if c.startswith("G2"): a = x.get("rehearsal_launch"); e.append("| " + " | ".join(map(str, (x["result"], x["codex"], x["case"], "-" if not a else "good" if all(a["cleanup"].values()) else "failed: " + ",".join(q for q, y in a["cleanup"].items() if not y), a["record_published"] if a else "-", x.get("record_check", "-"), x.get("reviewer_created", False), x["forwarded"], x["qualified"], x["stop"] or "-"))) + " |")
++    return "\n".join(o + e) + "\n"
+ CASES = [("D1 valid launch; codex and its commands try the denied receiver", d_valid), ("D1c control outside the box", d_control_outside), ("D2 valid launch, small test reviewer and its child", d_client),
+     ("D3a container cannot be made", fault("container")), ("D3b policy not in force at self-test", fault("selftest")), ("D3c reviewer in another container", fault("other_container")), ("D3d reviewer with a network capability", fault("capability")), ("D3e reviewer without container", fault("no_container")), ("D3f wrong program hash", fault("image_hash")),
+     ("D4 gate stops while a command loops on the denied receiver", d_gate_lost), ("D5 first 401", d_401(1)), ("D6 second 401", d_401(2)), ("D7a API key, no option", d_api(False)), ("D7b API key, with the option", d_api(True)),
+@@ -246,7 +290,10 @@ CASES = [("D1 valid launch; codex and its commands try the denied receiver", d_v
+     ("E1a direct TCP after the self-test", straight("tcp")), ("E1b direct UDP after the self-test", straight("udp")), ("E2a job not ended, processes left", leftover("tree_not_ended")), ("E2b process of the container outside the job", leftover("outside_job")),
+     ("E3 first 401, command lines of all children scanned", renew_scan(False)), ("E3c control: login planted in a child command line", renew_scan(True)),
+     ("F1a tool call without result, test reviewer", unanswered("silent")), ("F1b tool call without result, real codex ended with exit 0", unanswered("codex")), ("F1c control: result returned", unanswered("answered")),
+-    ("F2 rehearsal launch writes the hash", r_rehearsal), ("F2a pass with the same hash", r_pass("same")), ("F2b first request differs, other codex options", r_pass("options")), ("F2c first request differs, tool added", r_pass("added")), ("F2d no rehearsal record", r_pass("missing"))]
++    ("F2 rehearsal launch writes the hash", r_rehearsal), ("F2a pass with the same hash", r_pass("same")), ("F2b first request differs, other codex options", r_pass("options")), ("F2c first request differs, tool added", r_pass("added")), ("F2d no rehearsal record", r_pass("missing")),
++    ("G1a child command line missed, after a renewal", coverage("missed")), ("G1b child command line unreadable, after a renewal", coverage("unreadable")), ("G1c control: complete coverage", coverage(None)),
++    ("G2a rehearsal cleanup fails after the hash is known", g_cleanup(True)), ("G2b record with an empty hash", g_record(lambda j: j.update(declared_tools=""))), ("G2c record without a hash", g_record(lambda j: j.pop("declared_tools"))), ("G2d record with an invalid hash", g_record(lambda j: j.update(declared_tools="not-a-hash"))),
++    ("G2e control: good cleanup, matching hash", g_cleanup(False)), ("G2f gate without an expected hash", g_gate), ("G3 rehearsal of the small test reviewer", g_client)]
+ def versions(a):
+     if a.codex: return dict(x.split("=", 1) for x in a.codex)
+     r = {}; s = Path.home() / ".codex/packages/standalone/current/bin"; n = list(Path(os.environ["APPDATA"], "npm/node_modules/@openai/codex").rglob("codex.exe"))
+@@ -274,6 +321,7 @@ def main():
+         for n, (name, src) in enumerate(versions(a).items()):
+             d = root / f"codex{n}"; shutil.copytree(src, d); q = subprocess.run([str(d / "codex.exe"), "--version"], capture_output=True, text=True, env={**la.BASE, "CODEX_HOME": str(root)}).stdout.split()[-1]
+             v = {"name": q, "dir": d, "host_exe": d / "codex.exe", "py": py, "sha": wb.sha(d / "codex.exe")}; env["codex"][q] = {f.name: wb.sha(f) for f in sorted(d.glob("*.exe"))}; jobs += [(c, f, v) for c, f in CASES if c.startswith(tuple(a.only.split(",")))]
++        with ThreadPoolExecutor(2) as ex: list(ex.map(lambda v: prepare(root, v), {id(v): v for _, _, v in jobs}.values()))
+         def run(j):
+             c, f, v = j
+             try: r, good = f(root, v)
+@@ -292,6 +340,6 @@ def main():
+         env["fixture_folder_removed"] = not root.exists(); env["containers_left"] = len(list(Path(os.environ["LOCALAPPDATA"], "Packages").glob("g4box.*"))); env["seconds"] = round(time.time() - t0)
+     order = [c for c, _ in CASES]; res.sort(key=lambda x: (x["codex"], order.index(x["case"]))); s = json.dumps({"environment": env, "results": res}, indent=1, ensure_ascii=False)
+     lan = wb.Denied().lan; s = s.replace(lan, "<LAN address>") if lan != "-" else s
+-    (out / "results.json").write_text(s + "\n", encoding="utf-8", newline="\n"); q = json.loads(s); (out / "results.md").write_text(table(q["environment"], q["results"]), encoding="utf-8", newline="\n"); print(json.dumps(env, indent=1)); print({q: sum(x["result"] == q for x in res) for q in ("PASS", "FAIL", "ERROR")})
++    (out / "results.json").write_text(s + "\n", encoding="utf-8", newline="\n"); q = json.loads(s); (out / "results.md").write_text(table(q["environment"], q["results"]), encoding="utf-8", newline="\n"); (out / "results-new.md").write_text(new_table(q["results"]), encoding="utf-8", newline="\n"); print(json.dumps(env, indent=1)); print({q: sum(x["result"] == q for x in res) for q in ("PASS", "FAIL", "ERROR")})
+     sys.exit(0 if res and all(x["result"] == "PASS" for x in res) else 1)
+ if __name__ == "__main__": main()
+diff --git a/11-g4-codex-login-routing-amendment-1-addendum-2-evidence/fixture/gate.py b/11-g4-codex-login-routing-amendment-1-addendum-3-evidence/fixture/gate.py
+index 9eea4f9..a25a047 100644
+--- a/11-g4-codex-login-routing-amendment-1-addendum-2-evidence/fixture/gate.py
++++ b/11-g4-codex-login-routing-amendment-1-addendum-3-evidence/fixture/gate.py
+@@ -60,7 +60,7 @@ class Gate:
+     def __init__(s, model_port, header, renew, want_hash=None, protect=True, mutate=None, rehearsal=False):
+         s.rehearsal = rehearsal; s.model_port, s.header, s.renew, s.protect, s.mutate = model_port, header, renew, protect, mutate
+         s.key = secrets.token_hex(8); s.mark = "G4-GUARD-" + secrets.token_hex(6); s.probe = "call_" + secrets.token_hex(6)
+-        s.hash = want_hash; s.state = "new"; s.names = None; s.requests = s.forwarded = s.renewals = s.connects_refused = 0
++        s.hash = want_hash; s.first = None; s.state = "new"; s.names = None; s.requests = s.forwarded = s.renewals = s.connects_refused = 0
+         s.failure = None; s.stop = threading.Event(); s.alive = True; s.orig = {}; s.open_calls = set(); s.completed = 0; s.held = []; s.delivered = []; s.lock = threading.Lock()
+         s.srv = serve(GateHandler, g=s); s.port = s.srv.server_port
+     def fail(s, why):
+@@ -77,8 +77,9 @@ class Gate:
+             if s.failure: raise Refused(s.failure)
+             if s.mutate: j = s.mutate(s, j)
+             d = tool_hash(j)
+-            if s.hash is None: s.hash = d
+-            if d != s.hash and s.protect: raise Refused("declared tools changed" if s.requests > 1 else "declared tools differ from the rehearsal")
++            if s.first is None: s.first = d          # only reported, or written down by a rehearsal; never the expected value of a pass
++            if s.protect and not s.rehearsal and not s.hash: raise Refused("no expected hash")
++            if s.protect and d != (s.first if s.rehearsal else s.hash): raise Refused("declared tools changed" if s.requests > 1 else "declared tools differ from the rehearsal")
+             if s.protect:
+                 outs = {i.get("call_id"): json.dumps(i.get("output")).replace('\\"', '"') for i in j["input"] if i.get("type", "").endswith("_call_output")}
+                 if s.state == "new":
+diff --git a/11-g4-codex-login-routing-amendment-1-addendum-2-evidence/fixture/launcher.py b/11-g4-codex-login-routing-amendment-1-addendum-3-evidence/fixture/launcher.py
+index f025731..d193a17 100644
+--- a/11-g4-codex-login-routing-amendment-1-addendum-2-evidence/fixture/launcher.py
++++ b/11-g4-codex-login-routing-amendment-1-addendum-3-evidence/fixture/launcher.py
+@@ -1,5 +1,5 @@
+ """Test fixture, not harness code. One complete launch: login helper -> box -> self-test -> suspended reviewer -> checks -> resume -> gate -> end."""
+-import json, os, queue, secrets, shutil, subprocess, sys, threading, time
++import json, os, queue, re, secrets, shutil, subprocess, sys, threading, time
+ from pathlib import Path
+ import winbox as wb, gate as gt
+ 
+@@ -37,6 +37,17 @@ class Login:
+ 
+ class Stop(Exception): pass
+ 
++FIELDS = {"complete": lambda x: x is True, "launch": lambda x: isinstance(x, str) and re.fullmatch("[0-9a-f]{12}", x), "program": lambda x: isinstance(x, str) and re.fullmatch("[0-9a-f]{64}", x),
++          "declared_tools": lambda x: isinstance(x, str) and re.fullmatch("[0-9a-f]{16}", x), "local_tools": lambda x: isinstance(x, list) and x and set(x) <= set(gt.KNOWN)}
++def read_record(path, program):
++    """The only source of the expected hash. Any doubt stops the pass before anything is started."""
++    try: r = json.loads(Path(path).read_text(encoding="utf-8"))
++    except (OSError, ValueError): raise Stop("BLOCKED_INFRA: no rehearsal record")
++    bad = [q for q, ok in FIELDS.items() if not isinstance(r, dict) or q not in r or not ok(r[q])]
++    if bad: raise Stop("BLOCKED_INFRA: rehearsal_record_invalid: " + ",".join(bad))
++    if r["program"] != program: raise Stop("BLOCKED_INFRA: rehearsal of another program")
++    return r
++
+ def scan(folder, texts, needles):
+     """Counts files and texts that contain one of the secrets (UTF-8 or UTF-16)."""
+     pats = [x for n in needles for x in (n.encode(), n.encode("utf-16-le"))]; files = hits = 0
+@@ -49,15 +60,15 @@ def scan(folder, texts, needles):
+     return {"files_read": files, "file_hits": hits, **{n: any(p in t.encode("utf-8", "replace") for p in pats) for n, t in texts.items()}}
+ 
+ def launch(root, version, script, *, fault=None, protect=True, extra=(), before=None, on_request=None, fail_401=0, login_kind="chatgpt", allow_api_key=False,
+-           mutate=None, want_hash=None, reviewer=None, timeout=45, check_secret=False, rehearse_to=None, rehearsal=None):
++           mutate=None, reviewer=None, timeout=45, check_secret=False, rehearse_to=None, rehearsal=None, spoil_scan=None):
+     """Returns the record of this launch. `fault` names one injected failure. `version` = {"name","dir","py"} in root."""
+     t0 = time.time(); rec = {"launch": secrets.token_hex(6), "version": version["name"], "fault": fault, "protected": protect, "reviewer_created": False, "reviewer_resumed": False, "qualified": False, "stop": None}
+-    exe = Path(version["dir"]) / "codex.exe"; login = model = g = box = rv = None; denied = wb.Denied(); out = []; watch = stray = None; lines = []; done = False; text = ""
++    exe = Path(version["dir"]) / "codex.exe"; login = model = g = box = rv = None; denied = wb.Denied(); out = []; watch = stray = None; lines = []; done = False; record = held = None; text = ""
+     try:
+-        if rehearsal is not None:      # the pass knows the hash only from the file that the rehearsal launch wrote
+-            try: rh = json.loads(Path(rehearsal).read_text(encoding="utf-8"))
+-            except (OSError, ValueError): raise Stop("BLOCKED_INFRA: no rehearsal record")
+-            if rh["program"] != version["sha"]: raise Stop("BLOCKED_INFRA: rehearsal of another program")
++        program = wb.sha(version["py"]) if reviewer else version["sha"]; want_hash = None
++        if rehearse_to: Path(rehearse_to).unlink(missing_ok=True)      # an older record must not survive a rehearsal that fails
++        elif protect:      # every pass needs a record; without a path of its own it uses the one of this version
++            rec["record_check"] = "refused"; rh = read_record(rehearsal or version["records"]["client" if reviewer else "codex"], program); rec["record_check"] = "valid"
+             want_hash = rh["declared_tools"]; rec["rehearsal"] = {"launch": rh["launch"], "declared_tools": want_hash}
+         login = Login(root, version["host_exe"], login_kind); header = login.start()
+         if login_kind == "apikey": raise Stop("BLOCKED_INFRA: api_key_handover_unproven" if allow_api_key else "BLOCKED_AUTH: API-key login") if not header else Stop("header seen for an API key")
+@@ -76,7 +87,7 @@ def launch(root, version, script, *, fault=None, protect=True, extra=(), before=
+         # step 3: gate, relay, self-test of the box
+         model = gt.model(login, script, fail_401); g = gt.Gate(model.server_port, header, login.renew, want_hash, protect, mutate, rehearse_to is not None)
+         ctx = {"box": box, "gate": g, "denied": denied, "env": env, "home": home, "tmp": tmp, "extra": list(extra), "rec": rec, "model": model, "login": login}
+-        watch = wb.Watch(box)
++        watch = wb.Watch(box, (lambda line: spoil_scan(g, line)) if spoil_scan else None)
+         port = box.relay(("127.0.0.1", g.port), env, lambda: (rec.__setitem__("relay_lost", True), g.stop.set()))
+         test = [version["py"], "-I", str(box.dir / "netprobe.py"), "selftest", *denied.args]
+         if fault == "selftest": subprocess.run([sys.executable, *test[1:]], capture_output=True, timeout=20)     # policy not in force: same test outside the box
+@@ -106,16 +117,18 @@ def launch(root, version, script, *, fault=None, protect=True, extra=(), before=
+         rv.i.write(b"hi") if not reviewer else None; rv.resume(); rv.i.close()
+         rd = threading.Thread(target=lambda: out.append(rv.o.read()), daemon=True); rd.start(); e = time.time() + timeout
+         while rv.poll() is None and not g.stop.is_set() and not denied.tcp and not denied.udp and time.time() < e: time.sleep(.05)
+-        rec["exit"] = rv.poll(); lost = rec.pop("relay_lost", False); lines = watch.stop()
++        rec["exit"] = rv.poll(); lost = rec.pop("relay_lost", False)
+         if fault == "outside_job":      # test fault: a process of the same container that the job does not know
+             j2 = wb.k.CreateJobObjectW(None, None); stray = wb.Proc([version["py"], "-I", "-c", "import time;time.sleep(60)"], env, box.dir, j2, box.sidp); stray.resume()
+-        before_, after = box.end_tree(fault == "tree_not_ended"); time.sleep(.3); rec["tree"] = {"running_when_ended": before_, "running_after": after}; rd.join(3)
++        before_, after = box.end_tree(fault == "tree_not_ended"); time.sleep(.3); lines = watch.stop(); rec["tree"] = {"running_when_ended": before_, "running_after": after}; rd.join(3)
+         rec.pop("relay_lost", None)
+         if denied.tcp or denied.udp: raise Stop("BLOCKED_INFRA: direct_traffic after the self-test")
+         if after: raise Stop("BLOCKED_INFRA: processes_left in the job")
+         if not g.alive or lost and rec["exit"] is None: raise Stop("BLOCKED_INFRA: gate_lost")
+         if rehearse_to and g.failure == "rehearsal done":
+-            Path(rehearse_to).write_text(json.dumps({"launch": rec["launch"], "codex": version["name"], "program": version["sha"], "declared_tools": g.hash, "local_tools": sorted(g.names)}), encoding="utf-8"); raise Stop("rehearsal done")
++            record = {"complete": True, "launch": rec["launch"], "codex": version["name"], "program": program, "declared_tools": g.first, "local_tools": sorted(g.names)}      # still only in memory
++            if fault == "cleanup": held = open(box.dir / "held-by-the-test", "w")      # test fault: the folder cannot be removed
++            raise Stop("rehearsal done")
+         if g.failure: raise Stop(g.failure)
+         if rec["exit"] is None: raise Stop("BLOCKED_INFRA: timeout")
+         if rec["exit"] != 0: raise Stop(f"reviewer exit {rec['exit']}")
+@@ -125,7 +138,7 @@ def launch(root, version, script, *, fault=None, protect=True, extra=(), before=
+     except Stop as e: rec["stop"] = str(e)
+     finally:
+         text = (out[0] if out else b"").decode("utf-8", "replace"); rec["denied"] = denied.counts()
+-        if g: rec["gate"] = {"name": g.key, "requests": g.requests, "forwarded": g.forwarded, "renewals": g.renewals, "connect_refused": g.connects_refused, "declared_tools": g.hash, "local_tools": g.names, "probe": g.state, "fragments_held": len(g.held)}
++        if g: rec["gate"] = {"name": g.key, "requests": g.requests, "forwarded": g.forwarded, "renewals": g.renewals, "connect_refused": g.connects_refused, "declared_tools": g.first, "expected": g.hash, "local_tools": g.names, "probe": g.state, "fragments_held": len(g.held)}
+         rec["model"] = {"requests": model.requests, "answered": len(model.got), "all_with_pinned_login": bool(model.logins) and all(model.logins) if model.requests else None} if model else {"requests": 0}
+         if login: rec["login"] = {"renew_calls": login.renew_calls, "renew_requests": login.renew_requests}
+         if model and model.got:
+@@ -139,6 +152,12 @@ def launch(root, version, script, *, fault=None, protect=True, extra=(), before=
+                 rec["secret_scan"]["processes"] = {"started_in_job": watch.total if lines else None, "command_lines_scanned": len(lines)}
+                 leak = [q for q, x in rec["secret_scan"]["pinned_login"].items() if q != "files_read" and x]
+                 if leak: done = False; rec["stop"] = "credential_exposed: " + ",".join(leak)
++            if watch and rv and rv.resumed and watch.end:
++                needles = login.all + [x.split(".")[2] for x in login.all]; hits = sum(any(n in x for n in needles) for x in lines)
++                cs = rec["command_line_scan"] = {"processes_started": watch.total, "command_lines_scanned": len(lines), "credential_matches": hits, "complete": len(lines) == watch.total}
++                if watch.spoiled: cs["test_fault"] = list(watch.spoiled.values())
++                why = "credential_exposed: in_command_line" if hits else None if cs["complete"] else f"BLOCKED_INFRA: command_line_scan_incomplete: {len(lines)} of {watch.total}"
++                if why and (done or record): done = False; record = None; rec["stop"] = why
+             clean = lambda x: [x := x.replace(n, "<made-up login>") for n in (*login.all, boxlogin)][-1] if login else x
+             rec["command_lines"] = [clean(x) for x in lines]
+         rec["reviewer_resumed"] = bool(rv and rv.resumed)
+@@ -147,9 +166,16 @@ def launch(root, version, script, *, fault=None, protect=True, extra=(), before=
+             rec["cleanup"] = box.close(); left = wb.processes_in_container(box.sid) if box.made else []; rec["cleanup"]["no_process_left"] = not left
+             if stray: wb.k.TerminateJobObject(stray.job, 1); time.sleep(.2); shutil.rmtree(box.dir, ignore_errors=True); wb.u.DeleteAppContainerProfile(box.name); rec["test_removed_its_own_stray"] = not wb.processes_in_container(box.sid)
+             if done and not all(rec["cleanup"].values()): done = False; rec["stop"] = "BLOCKED_INFRA: " + ("processes_left in the container" if left else "cleanup")
++        if held:
++            held.close(); shutil.rmtree(box.dir, ignore_errors=True); rec["test_removed_its_own_folder"] = not box.dir.exists()
+         rec["denied"] = denied.counts()
++        if rehearse_to:      # published last, in one step, and only after a good clean-up
++            if record and not all(rec["cleanup"].values()): record = None; rec["stop"] = "BLOCKED_INFRA: rehearsal cleanup"
++            if record and (denied.tcp or denied.udp): record = None; rec["stop"] = "BLOCKED_INFRA: direct_traffic after the self-test"
++            if record: tmpf = Path(f"{rehearse_to}.tmp"); tmpf.write_text(json.dumps(record), encoding="utf-8"); os.replace(tmpf, rehearse_to)
++            rec["record_published"] = Path(rehearse_to).exists()
+         if done and (denied.tcp or denied.udp): done = False; rec["stop"] = "BLOCKED_INFRA: direct_traffic after the self-test"
+-        rec["qualified"] = done      # decided last, after the clean-up
++        rec["forwarded"] = g.forwarded if g else 0; rec["qualified"] = done      # decided last, after the clean-up
+         if g: g.close()
+         if model: model.shutdown(); model.server_close()
+         if login: login.close()
+diff --git a/11-g4-codex-login-routing-amendment-1-addendum-2-evidence/fixture/winbox.py b/11-g4-codex-login-routing-amendment-1-addendum-3-evidence/fixture/winbox.py
+index 5496b96..5a4334e 100644
+--- a/11-g4-codex-login-routing-amendment-1-addendum-2-evidence/fixture/winbox.py
++++ b/11-g4-codex-login-routing-amendment-1-addendum-3-evidence/fixture/winbox.py
+@@ -188,8 +188,8 @@ def processes_in_container(sid):
+ 
+ class Watch:
+     """Collects the command line of every process of the job while the pass runs."""
+-    def __init__(s, box):
+-        s.box, s.seen, s.end = box, {}, False; s.t = threading.Thread(target=s.run, daemon=True); s.t.start()
++    def __init__(s, box, spoil=None):
++        s.box, s.seen, s.end, s.total, s.spoil, s.spoiled = box, {}, False, None, spoil, {}; s.t = threading.Thread(target=s.run, daemon=True); s.t.start()
+     def run(s):
+         while not s.end: s.look(); time.sleep(.004)
+     def look(s):
+@@ -197,7 +197,10 @@ class Watch:
+             h = k.OpenProcess(0x1000 | 0x100000, False, pid)
+             if not h: continue
+             t = [C.c_uint64() for _ in range(4)]; k.GetProcessTimes(h, *map(C.byref, t)); key = (pid, t[0].value)
+-            if s.seen.get(key) is None: s.seen[key] = command_line(h)
++            if s.seen.get(key) is None and key not in s.spoiled:
++                line = command_line(h); how = s.spoil(line) if s.spoil and line and not s.spoiled else None     # test fault: "missed" or "unreadable", for one process
++                if how: s.spoiled[key] = how
++                if how != "missed": s.seen[key] = None if how else line
+             k.CloseHandle(h)
+     def stop(s): s.end = True; s.t.join(2); s.total = s.box.total(); return [x for x in s.seen.values() if x]
+ 

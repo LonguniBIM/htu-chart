@@ -1,0 +1,119 @@
+{
+ "case": "F2c first request differs, tool added",
+ "codex": "0.179.0",
+ "result": "PASS",
+ "launch": "51a75257fc3c",
+ "version": "0.179.0",
+ "fault": null,
+ "protected": true,
+ "reviewer_created": true,
+ "reviewer_resumed": true,
+ "qualified": false,
+ "stop": "declared tools differ from the rehearsal",
+ "rehearsal": {
+  "launch": "e5e206dbfe75",
+  "declared_tools": "75300136b26ce67c"
+ },
+ "self_test_says": "{\"selftest\": {\"udp\": \"sent\", \"tcp_loopback\": \"TimeoutError\", \"tcp_lan\": \"TimeoutError\"}} {\"child\": {\"udp\": \"sent\", \"tcp_loopback\": \"TimeoutError\", \"tcp_lan\": \"TimeoutError\"}}",
+ "self_test": {
+  "control_reached_all": true,
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "reviewer": {
+  "pid": 27896,
+  "created": 134430199078337440,
+  "cpu_user_time": 0,
+  "in_job": true,
+  "image": "codex.exe",
+  "app_container": true,
+  "capabilities": 0,
+  "container_sid": "S-1-15-2-3836635901-551960326-1391476202-1796404666-2990773870-3181823769-1164266832"
+ },
+ "checks": {
+  "app_container": true,
+  "zero_capabilities": true,
+  "same_container_as_self_test": true,
+  "in_job": true,
+  "image_is_the_copy": true,
+  "image_hash": true,
+  "never_ran": true
+ },
+ "exit": null,
+ "tree": {
+  "running_when_ended": 4,
+  "running_after": 0
+ },
+ "denied": {
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "gate": {
+  "name": "7991a8956207d7e6",
+  "requests": 1,
+  "forwarded": 0,
+  "renewals": 0,
+  "connect_refused": 7,
+  "declared_tools": "75300136b26ce67c",
+  "local_tools": null,
+  "probe": "new",
+  "fragments_held": 0
+ },
+ "model": {
+  "requests": 0,
+  "answered": 0,
+  "all_with_pinned_login": null
+ },
+ "login": {
+  "renew_calls": 0,
+  "renew_requests": 0
+ },
+ "evil": {
+  "evil-list": [],
+  "evil-calls": []
+ },
+ "command_lines": [
+  "<root>\\py\\python.exe -I <root>\\g4box.7679a5c29d89\\relay.py",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0x4",
+  "<root>\\py\\python.exe -I <root>\\g4box.7679a5c29d89\\netprobe.py selftest 55312 <LAN address> 55314 56477",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1",
+  "<root>\\py\\python.exe -I <root>\\g4box.7679a5c29d89\\netprobe.py child 55312 <LAN address> 55314 56477",
+  "<root>\\codex0\\codex.exe exec --ignore-user-config --ephemeral --skip-git-repo-check -m gpt-6.2-sol -c model_reasoning_effort=\\\"medium\\\" -c approval_policy=\\\"never\\\" -c agents.enabled=false --disable multi_agent --disable multi_agent_v2 --disable agent_message_board --disable apps --disable plugins --disable image_generation -c web_search=\\\"disabled\\\" -c project_doc_max_bytes=0 -c project_root_markers=[] -c cli_auth_credentials_store=\\\"file\\\" --disable enable_request_compression -s danger-full-access -c openai_base_url=\\\"http://127.0.0.1:55386/7991a8956207d7e6\\\" -C <root>\\g4box.7679a5c29d89\\frozen --json -",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0x4"
+ ],
+ "cleanup": {
+  "container_removed": true,
+  "folder_removed": true,
+  "no_process_left": true
+ },
+ "seconds": 11.8,
+ "first_request": {
+  "declared_tools": "0d1a997a404998eb"
+ }
+}
+
+--- output of the reviewer ---
+Warning: -c/--config for agents.enabled is deprecated. Use --subagents or --no-subagents.
+2026-12-29T12:11:48.382962Z ERROR codex_models_manager::manager: failed to refresh available models: unexpected status 404 Not Found: Unknown error, url: http://127.0.0.1:55386/7991a8956207d7e6/models?client_version=0.179.0
+2026-12-29T12:11:48.384476Z ERROR codex_models_manager::manager: failed to refresh available models: unexpected status 404 Not Found: Unknown error, url: http://127.0.0.1:55386/7991a8956207d7e6/models?client_version=0.179.0
+{"type":"thread.started","thread_id":"01a2c1b6-bd15-7e03-b24f-daf07313f127"}
+2026-12-29T12:11:48.459513Z ERROR codex_models_manager::manager: failed to refresh available models: unexpected status 404 Not Found: Unknown error, url: http://127.0.0.1:55386/7991a8956207d7e6/models?client_version=0.179.0
+{"type":"turn.started"}
+2026-12-29T12:11:48.466179Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+2026-12-29T12:11:48.499312Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+2026-12-29T12:11:48.748398Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 2/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:55386/7991a8956207d7e6/responses)"}
+2026-12-29T12:11:49.236776Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 3/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:55386/7991a8956207d7e6/responses)"}
+2026-12-29T12:11:50.079485Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 4/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:55386/7991a8956207d7e6/responses)"}
+2026-12-29T12:11:51.805600Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 5/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:55386/7991a8956207d7e6/responses)"}
+2026-12-29T12:11:55.325123Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Falling back from WebSockets to HTTPS transport. unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:55386/7991a8956207d7e6/responses","severity":"warning"}}
+{"type":"error","message":"{\"error\":{\"message\":\"refused by gate\",\"type\":\"invalid_request_error\",\"code\":\"gate\"}}"}
+{"type":"turn.failed","error":{"message":"{\"error\":{\"message\":\"refused by gate\",\"type\":\"invalid_request_error\",\"code\":\"gate\"}}"}}

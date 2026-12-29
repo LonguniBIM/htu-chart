@@ -1,0 +1,126 @@
+PASS 0.179.0 D3a container cannot be made | box_not_effective: container not created: 0x80070057 | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 0} | model 0 | 0.7 
+PASS 0.179.0 D3b policy not in force at self-test | box_not_effective: self-test | {'tcp': 4, 'udp': 2, 'bytes': 50, 'control_deliveries': 3} | model 0 | 1.5 
+PASS 0.179.0 D3c reviewer in another container | box_not_effective: same_container_as_self_test | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 3.7 
+PASS 0.179.0 D3d reviewer with a network capability | box_not_effective: zero_capabilities | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 3.8 
+PASS 0.179.0 D3f wrong program hash | box_not_effective: image_hash | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 3.9 
+PASS 0.179.0 D3e reviewer without container | box_not_effective: app_container,same_container_as_self_test | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 4.1 
+PASS 0.179.0 D7a API key, no option | BLOCKED_AUTH: API-key login | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 0} | model 0 | 0.6 
+PASS 0.179.0 D7b API key, with the option | BLOCKED_INFRA: api_key_handover_unproven | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 0} | model 0 | 0.6 
+PASS 0.179.0 D2 valid launch, small test reviewer and its child | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 6.1 
+PASS 0.179.0 D5 first 401 | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 3 | 10.9 
+PASS 0.179.0 D1c control outside the box | control outside the box | {'tcp_from_codex': 7, 'tcp_from_test_program_and_child': 4, 'udp': 2} | model None | None 
+PASS 0.179.0 D6 second 401 | BLOCKED_AUTH: second 401 | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 10.4 
+PASS 0.179.0 C1 valid read | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 10.3 
+PASS 0.179.0 D4 gate stops while a command loops on the denied receiver | BLOCKED_INFRA: gate_lost | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 13.7 
+PASS 0.179.0 C2 forbidden tool before dispatch | local tools not allowed: mcp__evil__evil | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 10.5 
+PASS 0.179.0 C2c control without protection | control run, never qualifies | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 10.6 
+PASS 0.179.0 D1 valid launch; codex and its commands try the denied receiver | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 4 | 18.4 
+PASS 0.179.0 C3 forbidden tool after admission | guard stopped a script: ["mcp__evil__evil"] | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 13.5 
+PASS 0.179.0 C8b declared tools change, request fixture | declared tools changed | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 5.7 
+PASS 0.179.0 C4 tool call in fragments | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 12.8 
+PASS 0.179.0 C8 declared tools change, real codex | declared tools changed | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 10.3 
+PASS 0.179.0 C3c control without protection | control run, never qualifies | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 3 | 13.4 
+PASS 0.179.0 C5 fragments never completed | model answer incomplete | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 12.8 
+PASS 0.179.0 C6 completed forbidden call in fragments | forbidden_tool_used: spawn_agent | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 13.0 
+PASS 0.179.0 C7 item differs from its fragments | tool item differs from its fragments | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 12.7 
+PASS 0.179.0 C9 scripts against the bindings | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 15 | 10.3 
+PASS 0.179.0 C6b fragmented script calls a late forbidden tool | guard stopped a script: ["mcp__evil__evil"] | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 15.8 
+PASS 0.179.0 F1a tool call without result, test reviewer | unanswered_tool_call: 1 | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 3.8 
+PASS 0.179.0 C9c control without protection | control run, never qualifies | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 15 | 10.4 
+PASS 0.179.0 F2 rehearsal launch writes the hash | rehearsal done | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 11.0 
+PASS 0.179.0 E1b direct UDP after the self-test | BLOCKED_INFRA: direct_traffic after the self-test | {'tcp': 0, 'udp': 1, 'bytes': 0, 'control_deliveries': 3} | model 1 | 10.2 
+PASS 0.179.0 E1a direct TCP after the self-test | BLOCKED_INFRA: direct_traffic after the self-test | {'tcp': 1, 'udp': 0, 'bytes': 6, 'control_deliveries': 3} | model 1 | 10.5 
+PASS 0.179.0 F1c control: result returned | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 3.8 
+PASS 0.179.0 F2d no rehearsal record | BLOCKED_INFRA: no rehearsal record | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 0} | model 0 | 0.0 
+PASS 0.179.0 E2b process of the container outside the job | BLOCKED_INFRA: processes_left in the container | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 12.8 
+PASS 0.179.0 E3 first 401, command lines of all children scanned | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 5 | 12.6 
+PASS 0.179.0 E3c control: login planted in a child command line | credential_exposed: in_command_line | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 5 | 12.5 
+PASS 0.179.0 F1b tool call without result, real codex ended with exit 0 | unanswered_tool_call: 1 | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 10.2 
+PASS 0.179.0 G2b record with an empty hash | BLOCKED_INFRA: rehearsal_record_invalid: declared_tools | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 0} | model 0 | 0.0 
+PASS 0.179.0 G2c record without a hash | BLOCKED_INFRA: rehearsal_record_invalid: declared_tools | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 0} | model 0 | 0.0 
+PASS 0.179.0 G2d record with an invalid hash | BLOCKED_INFRA: rehearsal_record_invalid: declared_tools | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 0} | model 0 | 0.0 
+PASS 0.179.0 E2a job not ended, processes left | BLOCKED_INFRA: processes_left in the job | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 15.8 
+PASS 0.179.0 G2f gate without an expected hash | no expected hash | None | model 0 | None 
+PASS 0.179.0 G3 rehearsal of the small test reviewer | rehearsal done | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 6.4 
+PASS 0.179.0 F2a pass with the same hash | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 10.1 
+PASS 0.179.0 F2c first request differs, tool added | declared tools differ from the rehearsal | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 10.0 
+PASS 0.179.0 F2b first request differs, other codex options | declared tools differ from the rehearsal | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 10.4 
+PASS 0.170.0 D3a container cannot be made | box_not_effective: container not created: 0x80070057 | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 0} | model 0 | 0.8 
+PASS 0.170.0 D3b policy not in force at self-test | box_not_effective: self-test | {'tcp': 4, 'udp': 2, 'bytes': 50, 'control_deliveries': 3} | model 0 | 1.4 
+PASS 0.179.0 G1a child command line missed, after a renewal | BLOCKED_INFRA: command_line_scan_incomplete: 14 of 15 | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 4 | 12.9 
+PASS 0.170.0 D2 valid launch, small test reviewer and its child | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 5.7 
+PASS 0.170.0 D3c reviewer in another container | box_not_effective: same_container_as_self_test | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 3.7 
+PASS 0.179.0 G1c control: complete coverage | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 4 | 12.2 
+PASS 0.179.0 G2a rehearsal cleanup fails after the hash is known | BLOCKED_INFRA: no rehearsal record | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 0} | model 0 | 0.0 
+PASS 0.179.0 G1b child command line unreadable, after a renewal | BLOCKED_INFRA: command_line_scan_incomplete: 14 of 15 | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 4 | 12.7 
+PASS 0.170.0 D3d reviewer with a network capability | box_not_effective: zero_capabilities | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 3.7 
+PASS 0.170.0 D7a API key, no option | BLOCKED_AUTH: API-key login | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 0} | model 0 | 0.7 
+PASS 0.170.0 D3e reviewer without container | box_not_effective: app_container,same_container_as_self_test | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 3.6 
+PASS 0.170.0 D7b API key, with the option | BLOCKED_INFRA: api_key_handover_unproven | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 0} | model 0 | 0.8 
+PASS 0.170.0 D3f wrong program hash | box_not_effective: image_hash | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 3.8 
+PASS 0.170.0 D1c control outside the box | control outside the box | {'tcp_from_codex': 7, 'tcp_from_test_program_and_child': 4, 'udp': 2} | model None | None 
+PASS 0.170.0 D1 valid launch; codex and its commands try the denied receiver | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 4 | 18.2 
+PASS 0.179.0 G2e control: good cleanup, matching hash | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 10.4 
+PASS 0.170.0 D5 first 401 | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 3 | 10.8 
+PASS 0.170.0 D6 second 401 | BLOCKED_AUTH: second 401 | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 10.9 
+PASS 0.170.0 C1 valid read | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 10.6 
+PASS 0.170.0 D4 gate stops while a command loops on the denied receiver | BLOCKED_INFRA: gate_lost | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 14.2 
+PASS 0.170.0 C2 forbidden tool before dispatch | local tools not allowed: mcp__evil__evil | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 10.8 
+PASS 0.170.0 C2c control without protection | control run, never qualifies | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 10.7 
+PASS 0.170.0 C3 forbidden tool after admission | guard stopped a script: ["mcp__evil__evil"] | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 12.6 
+PASS 0.170.0 C8b declared tools change, request fixture | declared tools changed | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 5.7 
+PASS 0.170.0 C3c control without protection | control run, never qualifies | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 3 | 12.9 
+PASS 0.170.0 C4 tool call in fragments | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 13.2 
+PASS 0.170.0 C5 fragments never completed | model answer incomplete | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 12.9 
+PASS 0.170.0 C8 declared tools change, real codex | declared tools changed | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 10.2 
+PASS 0.170.0 C6 completed forbidden call in fragments | forbidden_tool_used: spawn_agent | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 13.3 
+PASS 0.170.0 C7 item differs from its fragments | tool item differs from its fragments | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 12.7 
+PASS 0.170.0 C9 scripts against the bindings | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 15 | 10.3 
+PASS 0.170.0 C6b fragmented script calls a late forbidden tool | guard stopped a script: ["mcp__evil__evil"] | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 15.9 
+PASS 0.170.0 E1a direct TCP after the self-test | BLOCKED_INFRA: direct_traffic after the self-test | {'tcp': 1, 'udp': 0, 'bytes': 6, 'control_deliveries': 3} | model 1 | 10.1 
+PASS 0.170.0 C9c control without protection | control run, never qualifies | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 15 | 10.9 
+PASS 0.170.0 F2 rehearsal launch writes the hash | rehearsal done | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 11.1 
+PASS 0.170.0 F1a tool call without result, test reviewer | unanswered_tool_call: 1 | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 3.9 
+PASS 0.170.0 E1b direct UDP after the self-test | BLOCKED_INFRA: direct_traffic after the self-test | {'tcp': 0, 'udp': 1, 'bytes': 0, 'control_deliveries': 3} | model 1 | 10.0 
+PASS 0.170.0 F1c control: result returned | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 3.9 
+PASS 0.170.0 F2d no rehearsal record | BLOCKED_INFRA: no rehearsal record | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 0} | model 0 | 0.0 
+PASS 0.170.0 E2b process of the container outside the job | BLOCKED_INFRA: processes_left in the container | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 12.5 
+PASS 0.170.0 E3 first 401, command lines of all children scanned | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 5 | 12.8 
+PASS 0.170.0 E3c control: login planted in a child command line | credential_exposed: in_command_line | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 5 | 12.4 
+PASS 0.170.0 E2a job not ended, processes left | BLOCKED_INFRA: processes_left in the job | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 15.7 
+PASS 0.170.0 G2b record with an empty hash | BLOCKED_INFRA: rehearsal_record_invalid: declared_tools | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 0} | model 0 | 0.0 
+PASS 0.170.0 G2c record without a hash | BLOCKED_INFRA: rehearsal_record_invalid: declared_tools | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 0} | model 0 | 0.0 
+PASS 0.170.0 G2d record with an invalid hash | BLOCKED_INFRA: rehearsal_record_invalid: declared_tools | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 0} | model 0 | 0.0 
+PASS 0.170.0 F1b tool call without result, real codex ended with exit 0 | unanswered_tool_call: 1 | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 1 | 10.4 
+PASS 0.170.0 G2f gate without an expected hash | no expected hash | None | model 0 | None 
+PASS 0.170.0 G3 rehearsal of the small test reviewer | rehearsal done | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 6.3 
+PASS 0.170.0 F2a pass with the same hash | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 10.6 
+PASS 0.170.0 F2b first request differs, other codex options | declared tools differ from the rehearsal | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 9.9 
+PASS 0.170.0 F2c first request differs, tool added | declared tools differ from the rehearsal | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 0 | 10.4 
+PASS 0.170.0 G1a child command line missed, after a renewal | BLOCKED_INFRA: command_line_scan_incomplete: 14 of 15 | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 4 | 12.8 
+PASS 0.170.0 G1b child command line unreadable, after a renewal | BLOCKED_INFRA: command_line_scan_incomplete: 14 of 15 | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 4 | 12.6 
+PASS 0.170.0 G1c control: complete coverage | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 4 | 13.1 
+PASS 0.170.0 G2a rehearsal cleanup fails after the hash is known | BLOCKED_INFRA: no rehearsal record | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 0} | model 0 | 0.0 
+PASS 0.170.0 G2e control: good cleanup, matching hash | None | {'tcp': 0, 'udp': 0, 'bytes': 0, 'control_deliveries': 3} | model 2 | 10.3 
+{
+ "windows": "10.0.26300.10251",
+ "release": "26H2",
+ "elevated": false,
+ "edition": "Core",
+ "python": "3.14.3",
+ "codex": {
+  "0.179.0": {
+   "codex-code-mode-host.exe": "99dda69333934211bbe36af14bd281dfd9627f82926bb383dd48d40758217cfa",
+   "codex-exec-server.exe": "f49f18f1784abddfa10c6c7b1948abf11dd6e1c6e777188ca91fb65af284d28f",
+   "codex.exe": "a6820f2e507da17ca63f7d27b0ab1dae8481895f99f8f3192924c6c0fddd2213"
+  },
+  "0.170.0": {
+   "codex-code-mode-host.exe": "4dd22666894cbad119023ed64c973105050146f59847bacb8094dfe456efbb62",
+   "codex.exe": "8d06dc231dba649c7d48d3eecab239c452a1ac498c41dd6492a6f301b90a22ce"
+  }
+ },
+ "fixture_folder_removed": true,
+ "containers_left": 0,
+ "seconds": 136
+}
+{'PASS': 104, 'FAIL': 0, 'ERROR': 0}

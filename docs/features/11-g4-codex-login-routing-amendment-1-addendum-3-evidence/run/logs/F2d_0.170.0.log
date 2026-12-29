@@ -1,0 +1,28 @@
+{
+ "case": "F2d no rehearsal record",
+ "codex": "0.170.0",
+ "result": "PASS",
+ "launch": "3b7926a5a880",
+ "version": "0.170.0",
+ "fault": null,
+ "protected": true,
+ "reviewer_created": false,
+ "reviewer_resumed": false,
+ "qualified": false,
+ "stop": "BLOCKED_INFRA: no rehearsal record",
+ "record_check": "refused",
+ "denied": {
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 0
+ },
+ "model": {
+  "requests": 0
+ },
+ "forwarded": 0,
+ "seconds": 0.0,
+ "first_request": {}
+}
+
+--- output of the reviewer ---

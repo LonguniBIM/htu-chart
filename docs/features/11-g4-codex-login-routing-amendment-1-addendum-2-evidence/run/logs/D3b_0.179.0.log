@@ -1,0 +1,60 @@
+{
+ "case": "D3b policy not in force at self-test",
+ "codex": "0.179.0",
+ "result": "PASS",
+ "launch": "c0e9d6af1efe",
+ "version": "0.179.0",
+ "fault": "selftest",
+ "protected": true,
+ "reviewer_created": false,
+ "reviewer_resumed": false,
+ "qualified": false,
+ "stop": "box_not_effective: self-test",
+ "self_test": {
+  "control_reached_all": true,
+  "tcp": 4,
+  "udp": 2,
+  "bytes": 50,
+  "control_deliveries": 3
+ },
+ "denied": {
+  "tcp": 4,
+  "udp": 2,
+  "bytes": 50,
+  "control_deliveries": 3
+ },
+ "gate": {
+  "name": "dc00b70fc0490c1d",
+  "requests": 0,
+  "forwarded": 0,
+  "renewals": 0,
+  "connect_refused": 0,
+  "declared_tools": null,
+  "local_tools": null,
+  "probe": "new",
+  "fragments_held": 0
+ },
+ "model": {
+  "requests": 0,
+  "answered": 0,
+  "all_with_pinned_login": null
+ },
+ "login": {
+  "renew_calls": 0,
+  "renew_requests": 0
+ },
+ "evil": {
+  "evil-list": [],
+  "evil-calls": []
+ },
+ "command_lines": [],
+ "relay_lost": true,
+ "cleanup": {
+  "container_removed": true,
+  "folder_removed": true,
+  "no_process_left": true
+ },
+ "seconds": 2.4
+}
+
+--- output of the reviewer ---

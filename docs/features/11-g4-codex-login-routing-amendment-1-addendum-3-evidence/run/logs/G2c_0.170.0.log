@@ -1,0 +1,43 @@
+{
+ "case": "G2c record without a hash",
+ "codex": "0.170.0",
+ "result": "PASS",
+ "launch": "a247387e8959",
+ "version": "0.170.0",
+ "fault": null,
+ "protected": true,
+ "reviewer_created": false,
+ "reviewer_resumed": false,
+ "qualified": false,
+ "stop": "BLOCKED_INFRA: rehearsal_record_invalid: declared_tools",
+ "record_check": "refused",
+ "denied": {
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 0
+ },
+ "model": {
+  "requests": 0
+ },
+ "forwarded": 0,
+ "seconds": 0.0,
+ "record_given": {
+  "complete": true,
+  "launch": "390da9d0c4e7",
+  "codex": "0.170.0",
+  "program": "8d06dc231dba649c7d48d3eecab239c452a1ac498c41dd6492a6f301b90a22ce",
+  "local_tools": [
+   "apply_patch",
+   "clock__curr_time",
+   "exec_command",
+   "list_mcp_resource_templates",
+   "list_mcp_resources",
+   "read_mcp_resource",
+   "view_image",
+   "write_stdin"
+  ]
+ }
+}
+
+--- output of the reviewer ---

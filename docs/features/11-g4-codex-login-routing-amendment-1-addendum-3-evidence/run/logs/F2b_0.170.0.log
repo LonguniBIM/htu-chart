@@ -1,0 +1,127 @@
+{
+ "case": "F2b first request differs, other codex options",
+ "codex": "0.170.0",
+ "result": "PASS",
+ "launch": "2cfc169847a5",
+ "version": "0.170.0",
+ "fault": null,
+ "protected": true,
+ "reviewer_created": true,
+ "reviewer_resumed": true,
+ "qualified": false,
+ "stop": "declared tools differ from the rehearsal",
+ "record_check": "valid",
+ "rehearsal": {
+  "launch": "390da9d0c4e7",
+  "declared_tools": "c3969fe7e67edf74"
+ },
+ "self_test_says": "{\"selftest\": {\"udp\": \"sent\", \"tcp_lan\": \"TimeoutError\", \"tcp_loopback\": \"TimeoutError\"}} {\"child\": {\"udp\": \"sent\", \"tcp_lan\": \"TimeoutError\", \"tcp_loopback\": \"TimeoutError\"}}",
+ "self_test": {
+  "control_reached_all": true,
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "reviewer": {
+  "pid": 42560,
+  "created": 134430208990040323,
+  "cpu_user_time": 0,
+  "in_job": true,
+  "image": "codex.exe",
+  "app_container": true,
+  "capabilities": 0,
+  "container_sid": "S-1-15-2-2383318434-3976102584-133377431-219904569-2040320260-4135962665-4198136101"
+ },
+ "checks": {
+  "app_container": true,
+  "zero_capabilities": true,
+  "same_container_as_self_test": true,
+  "in_job": true,
+  "image_is_the_copy": true,
+  "image_hash": true,
+  "never_ran": true
+ },
+ "exit": 1,
+ "tree": {
+  "running_when_ended": 2,
+  "running_after": 0
+ },
+ "denied": {
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "gate": {
+  "name": "8a9b7b0f1aa8ce51",
+  "requests": 1,
+  "forwarded": 0,
+  "renewals": 0,
+  "connect_refused": 7,
+  "declared_tools": "7173c33d604aaf15",
+  "expected": "c3969fe7e67edf74",
+  "local_tools": null,
+  "probe": "new",
+  "fragments_held": 0
+ },
+ "model": {
+  "requests": 0,
+  "answered": 0,
+  "all_with_pinned_login": null
+ },
+ "login": {
+  "renew_calls": 0,
+  "renew_requests": 0
+ },
+ "evil": {
+  "evil-list": [],
+  "evil-calls": []
+ },
+ "command_line_scan": {
+  "processes_started": 7,
+  "command_lines_scanned": 7,
+  "credential_matches": 0,
+  "complete": true
+ },
+ "command_lines": [
+  "<root>\\py\\python.exe -I <root>\\g4box.88a5649f4ef4\\relay.py",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0x4",
+  "<root>\\py\\python.exe -I <root>\\g4box.88a5649f4ef4\\netprobe.py selftest 50441 <LAN address> 50442 63995",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1",
+  "<root>\\py\\python.exe -I <root>\\g4box.88a5649f4ef4\\netprobe.py child 50441 <LAN address> 50442 63995",
+  "<root>\\codex1\\codex.exe exec --ignore-user-config --ephemeral --skip-git-repo-check -m gpt-6.2-sol -c model_reasoning_effort=\\\"medium\\\" -c approval_policy=\\\"never\\\" -c agents.enabled=false --disable multi_agent --disable multi_agent_v2 --disable agent_message_board --disable apps --disable plugins --disable image_generation -c web_search=\\\"disabled\\\" -c project_doc_max_bytes=0 -c project_root_markers=[] -c cli_auth_credentials_store=\\\"file\\\" --disable enable_request_compression -s danger-full-access -c agents.enabled=true --enable multi_agent --enable multi_agent_v2 -c openai_base_url=\\\"http://127.0.0.1:50458/8a9b7b0f1aa8ce51\\\" -C <root>\\g4box.88a5649f4ef4\\frozen --json -",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0x4"
+ ],
+ "cleanup": {
+  "container_removed": true,
+  "folder_removed": true,
+  "no_process_left": true
+ },
+ "forwarded": 0,
+ "seconds": 9.9,
+ "first_request": {
+  "declared_tools": "7173c33d604aaf15"
+ }
+}
+
+--- output of the reviewer ---
+2026-12-29T12:28:19.352251Z ERROR codex_models_manager::manager: failed to refresh available models: unexpected status 404 Not Found: Unknown error, url: http://127.0.0.1:50458/8a9b7b0f1aa8ce51/models?client_version=0.170.0
+2026-12-29T12:28:19.358547Z ERROR codex_models_manager::manager: failed to refresh available models: unexpected status 404 Not Found: Unknown error, url: http://127.0.0.1:50458/8a9b7b0f1aa8ce51/models?client_version=0.170.0
+{"type":"thread.started","thread_id":"01a2c1c5-dc1b-7471-964c-d6072573af3b"}
+2026-12-29T12:28:19.385047Z ERROR codex_models_manager::manager: failed to refresh available models: unexpected status 404 Not Found: Unknown error, url: http://127.0.0.1:50458/8a9b7b0f1aa8ce51/models?client_version=0.170.0
+{"type":"turn.started"}
+2026-12-29T12:28:19.403285Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+2026-12-29T12:28:19.440084Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+2026-12-29T12:28:19.682162Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 2/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:50458/8a9b7b0f1aa8ce51/responses)"}
+2026-12-29T12:28:20.148628Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 3/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:50458/8a9b7b0f1aa8ce51/responses)"}
+2026-12-29T12:28:20.973574Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 4/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:50458/8a9b7b0f1aa8ce51/responses)"}
+2026-12-29T12:28:22.490239Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 5/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:50458/8a9b7b0f1aa8ce51/responses)"}
+2026-12-29T12:28:25.422444Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Falling back from WebSockets to HTTPS transport. unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:50458/8a9b7b0f1aa8ce51/responses"}}
+{"type":"error","message":"{\"error\":{\"message\":\"refused by gate\",\"type\":\"invalid_request_error\",\"code\":\"gate\"}}"}
+{"type":"turn.failed","error":{"message":"{\"error\":{\"message\":\"refused by gate\",\"type\":\"invalid_request_error\",\"code\":\"gate\"}}"}}

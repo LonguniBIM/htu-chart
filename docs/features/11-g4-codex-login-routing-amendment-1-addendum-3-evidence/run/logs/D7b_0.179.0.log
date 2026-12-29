@@ -1,0 +1,35 @@
+{
+ "case": "D7b API key, with the option",
+ "codex": "0.179.0",
+ "result": "PASS",
+ "launch": "aee641e916e6",
+ "version": "0.179.0",
+ "fault": null,
+ "protected": true,
+ "reviewer_created": false,
+ "reviewer_resumed": false,
+ "qualified": false,
+ "stop": "BLOCKED_INFRA: api_key_handover_unproven",
+ "record_check": "valid",
+ "rehearsal": {
+  "launch": "9e9b09f44501",
+  "declared_tools": "75300136b26ce67c"
+ },
+ "denied": {
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 0
+ },
+ "model": {
+  "requests": 0
+ },
+ "login": {
+  "renew_calls": 0,
+  "renew_requests": 0
+ },
+ "forwarded": 0,
+ "seconds": 0.6
+}
+
+--- output of the reviewer ---

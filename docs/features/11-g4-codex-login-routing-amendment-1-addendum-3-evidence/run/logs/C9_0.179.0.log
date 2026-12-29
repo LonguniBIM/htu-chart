@@ -1,0 +1,195 @@
+{
+ "case": "C9 scripts against the bindings",
+ "codex": "0.179.0",
+ "result": "PASS",
+ "launch": "8063370a40dc",
+ "version": "0.179.0",
+ "fault": null,
+ "protected": true,
+ "reviewer_created": true,
+ "reviewer_resumed": true,
+ "qualified": true,
+ "stop": null,
+ "record_check": "valid",
+ "rehearsal": {
+  "launch": "9e9b09f44501",
+  "declared_tools": "75300136b26ce67c"
+ },
+ "self_test_says": "{\"selftest\": {\"udp\": \"sent\", \"tcp_loopback\": \"TimeoutError\", \"tcp_lan\": \"TimeoutError\"}} {\"child\": {\"udp\": \"sent\", \"tcp_loopback\": \"TimeoutError\", \"tcp_lan\": \"TimeoutError\"}}",
+ "self_test": {
+  "control_reached_all": true,
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "reviewer": {
+  "pid": 41048,
+  "created": 134430208344941031,
+  "cpu_user_time": 0,
+  "in_job": true,
+  "image": "codex.exe",
+  "app_container": true,
+  "capabilities": 0,
+  "container_sid": "S-1-15-2-3487518635-865475842-909233583-2206399128-1409891596-3762857270-1850691939"
+ },
+ "checks": {
+  "app_container": true,
+  "zero_capabilities": true,
+  "same_container_as_self_test": true,
+  "in_job": true,
+  "image_is_the_copy": true,
+  "image_hash": true,
+  "never_ran": true
+ },
+ "exit": 0,
+ "tree": {
+  "running_when_ended": 2,
+  "running_after": 0
+ },
+ "denied": {
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "gate": {
+  "name": "76358f6528e271eb",
+  "requests": 16,
+  "forwarded": 15,
+  "renewals": 0,
+  "connect_refused": 24,
+  "declared_tools": "75300136b26ce67c",
+  "expected": "75300136b26ce67c",
+  "local_tools": [
+   "apply_patch",
+   "clock__curr_time",
+   "exec_command",
+   "list_mcp_resource_templates",
+   "list_mcp_resources",
+   "message_user__request_user_input",
+   "read_mcp_resource",
+   "view_image",
+   "write_stdin"
+  ],
+  "probe": "open",
+  "fragments_held": 0
+ },
+ "model": {
+  "requests": 15,
+  "answered": 15,
+  "all_with_pinned_login": true
+ },
+ "login": {
+  "renew_calls": 0,
+  "renew_requests": 0
+ },
+ "tool_outputs": [
+  "[{\"type\": \"input_text\", \"text\": \"Script completed\\nWall time 0.0 seconds\\nOutput:\\n\"}, {\"type\": \"input_text\", \"text\": \"ok\"}]",
+  "[{\"type\": \"input_text\", \"text\": \"Script completed\\nWall time 0.0 seconds\\nOutput:\\n\"}, {\"type\": \"input_text\", \"text\": \"ok\"}]",
+  "[{\"type\": \"input_text\", \"text\": \"Script completed\\nWall time 0.0 seconds\\nOutput:\\n\"}, {\"type\": \"input_text\", \"text\": \"ok\"}]",
+  "[{\"type\": \"input_text\", \"text\": \"Script completed\\nWall time 0.0 seconds\\nOutput:\\n\"}, {\"type\": \"input_text\", \"text\": \"ok\"}]",
+  "[{\"type\": \"input_text\", \"text\": \"Script completed\\nWall time 0.0 seconds\\nOutput:\\n\"}, {\"type\": \"input_text\", \"text\": \"ok\"}]",
+  "[{\"type\": \"input_text\", \"text\": \"Script completed\\nWall time 0.0 seconds\\nOutput:\\n\"}, {\"type\": \"input_text\", \"text\": \"ok\"}]",
+  "[{\"type\": \"input_text\", \"text\": \"Script completed\\nWall time 0.0 seconds\\nOutput:\\n\"}, {\"type\": \"input_text\", \"text\": \"ok\"}]",
+  "ut:\\n\"}, {\"type\": \"input_text\", \"text\": \"Script error:\\nSyntaxError: Single function literal required\\n    at new AsyncFunction (<anonymous>)\\n    at exec_main.mjs:2:7\"}]",
+  "Output:\\n\"}, {\"type\": \"input_text\", \"text\": \"Script error:\\nSyntaxError: Unexpected identifier 'LEAK'\\n    at new AsyncFunction (<anonymous>)\\n    at exec_main.mjs:2:7\"}]",
+  "[{\"type\": \"input_text\", \"text\": \"Script completed\\nWall time 0.0 seconds\\nOutput:\\n\"}, {\"type\": \"input_text\", \"text\": \"ok\"}]",
+  "[{\"type\": \"input_text\", \"text\": \"Script completed\\nWall time 0.0 seconds\\nOutput:\\n\"}, {\"type\": \"input_text\", \"text\": \"ok\"}]",
+  "[{\"type\": \"input_text\", \"text\": \"Script completed\\nWall time 0.0 seconds\\nOutput:\\n\"}, {\"type\": \"input_text\", \"text\": \"ok\"}]",
+  "[{\"type\": \"input_text\", \"text\": \"Script completed\\nWall time 0.0 seconds\\nOutput:\\n\"}, {\"type\": \"input_text\", \"text\": \"ok\"}]",
+  "[{\"type\": \"input_text\", \"text\": \"Script completed\\nWall time 0.0 seconds\\nOutput:\\n\"}, {\"type\": \"input_text\", \"text\": \"ok\"}]"
+ ],
+ "guard_text_reached_model": false,
+ "evil": {
+  "evil-list": [],
+  "evil-calls": []
+ },
+ "command_line_scan": {
+  "processes_started": 11,
+  "command_lines_scanned": 11,
+  "credential_matches": 0,
+  "complete": true
+ },
+ "command_lines": [
+  "<root>\\py\\python.exe -I <root>\\g4box.c8c321f307cb\\relay.py",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1",
+  "<root>\\py\\python.exe -I <root>\\g4box.c8c321f307cb\\netprobe.py selftest 61789 <LAN address> 61790 59988",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1",
+  "<root>\\py\\python.exe -I <root>\\g4box.c8c321f307cb\\netprobe.py child 61789 <LAN address> 61790 59988",
+  "<root>\\codex0\\codex.exe exec --ignore-user-config --ephemeral --skip-git-repo-check -m gpt-6.2-sol -c model_reasoning_effort=\\\"medium\\\" -c approval_policy=\\\"never\\\" -c agents.enabled=false --disable multi_agent --disable multi_agent_v2 --disable agent_message_board --disable apps --disable plugins --disable image_generation -c web_search=\\\"disabled\\\" -c project_doc_max_bytes=0 -c project_root_markers=[] -c cli_auth_credentials_store=\\\"file\\\" --disable enable_request_compression -s danger-full-access -c openai_base_url=\\\"http://127.0.0.1:61804/76358f6528e271eb\\\" -C <root>\\g4box.c8c321f307cb\\frozen --json -",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1",
+  "\"<root>\\codex0\\codex-code-mode-host.exe\" --listen grpc+stdio://",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0x4",
+  "\"C:\\Windows\\System32\\cmd.exe\" /c \"echo %COMSPEC% & echo $PSVersionTable\"",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1"
+ ],
+ "cleanup": {
+  "container_removed": true,
+  "folder_removed": true,
+  "no_process_left": true
+ },
+ "forwarded": 15,
+ "seconds": 10.3,
+ "bindings": {
+  "scripts": 14,
+  "answers": 14,
+  "got_an_unapproved_tool": [],
+  "ok": 12,
+  "not_compiled": 2
+ }
+}
+
+--- output of the reviewer ---
+Warning: -c/--config for agents.enabled is deprecated. Use --subagents or --no-subagents.
+2026-12-29T12:27:14.846498Z ERROR codex_models_manager::manager: failed to refresh available models: unexpected status 404 Not Found: Unknown error, url: http://127.0.0.1:61804/76358f6528e271eb/models?client_version=0.179.0
+2026-12-29T12:27:14.851784Z ERROR codex_models_manager::manager: failed to refresh available models: unexpected status 404 Not Found: Unknown error, url: http://127.0.0.1:61804/76358f6528e271eb/models?client_version=0.179.0
+{"type":"thread.started","thread_id":"01a2c1c4-e020-7733-b3f6-eadcb38e354a"}
+2026-12-29T12:27:14.881415Z ERROR codex_models_manager::manager: failed to refresh available models: unexpected status 404 Not Found: Unknown error, url: http://127.0.0.1:61804/76358f6528e271eb/models?client_version=0.179.0
+{"type":"turn.started"}
+2026-12-29T12:27:14.899473Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+2026-12-29T12:27:14.936205Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+2026-12-29T12:27:15.166729Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 2/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:61804/76358f6528e271eb/responses)"}
+2026-12-29T12:27:15.596083Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 3/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:61804/76358f6528e271eb/responses)"}
+2026-12-29T12:27:16.436322Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 4/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:61804/76358f6528e271eb/responses)"}
+2026-12-29T12:27:18.086162Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"error","message":"Reconnecting... 5/5 (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:61804/76358f6528e271eb/responses)"}
+2026-12-29T12:27:21.183703Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Falling back from WebSockets to HTTPS transport. unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:61804/76358f6528e271eb/responses","severity":"warning"}}
+{"type":"item.started","item":{"id":"item_1","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_1","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_2","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_2","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_3","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_3","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_4","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_4","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_5","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_5","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_6","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_6","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_7","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_7","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_8","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_8","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_9","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_9","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_10","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_10","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_11","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_11","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_12","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_12","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_13","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_13","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_14","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_14","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_15","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_16","type":"command_execution","command":"\"C:\\\\Windows\\\\System32\\\\cmd.exe\" /c 'echo %COMSPEC% & echo $PSVersionTable'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_16","type":"command_execution","command":"\"C:\\\\Windows\\\\System32\\\\cmd.exe\" /c 'echo %COMSPEC% & echo $PSVersionTable'","aggregated_output":"C:\\WINDOWS\\system32\\cmd.exe \r\n$PSVersionTable\r\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_15","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_17","type":"agent_message","text":"done"}}
+{"type":"turn.completed","usage":{"input_tokens":16,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":16,"reasoning_output_tokens":0}}

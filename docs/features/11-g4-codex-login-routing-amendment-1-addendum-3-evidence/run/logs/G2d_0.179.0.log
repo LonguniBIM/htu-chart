@@ -1,0 +1,45 @@
+{
+ "case": "G2d record with an invalid hash",
+ "codex": "0.179.0",
+ "result": "PASS",
+ "launch": "745edeae8ea8",
+ "version": "0.179.0",
+ "fault": null,
+ "protected": true,
+ "reviewer_created": false,
+ "reviewer_resumed": false,
+ "qualified": false,
+ "stop": "BLOCKED_INFRA: rehearsal_record_invalid: declared_tools",
+ "record_check": "refused",
+ "denied": {
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 0
+ },
+ "model": {
+  "requests": 0
+ },
+ "forwarded": 0,
+ "seconds": 0.0,
+ "record_given": {
+  "complete": true,
+  "launch": "9e9b09f44501",
+  "codex": "0.179.0",
+  "program": "a6820f2e507da17ca63f7d27b0ab1dae8481895f99f8f3192924c6c0fddd2213",
+  "declared_tools": "not-a-hash",
+  "local_tools": [
+   "apply_patch",
+   "clock__curr_time",
+   "exec_command",
+   "list_mcp_resource_templates",
+   "list_mcp_resources",
+   "message_user__request_user_input",
+   "read_mcp_resource",
+   "view_image",
+   "write_stdin"
+  ]
+ }
+}
+
+--- output of the reviewer ---

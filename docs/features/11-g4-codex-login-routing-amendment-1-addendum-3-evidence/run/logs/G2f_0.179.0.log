@@ -1,0 +1,15 @@
+{
+ "case": "G2f gate without an expected hash",
+ "codex": "0.179.0",
+ "result": "PASS",
+ "status": 400,
+ "stop": "no expected hash",
+ "expected_after": null,
+ "forwarded": 0,
+ "model": {
+  "requests": 0
+ },
+ "qualified": false
+}
+
+--- output of the reviewer ---

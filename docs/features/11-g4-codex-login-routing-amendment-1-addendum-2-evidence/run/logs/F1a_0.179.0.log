@@ -1,0 +1,98 @@
+{
+ "case": "F1a tool call without result, test reviewer",
+ "codex": "0.179.0",
+ "result": "PASS",
+ "launch": "408812a08611",
+ "version": "0.179.0",
+ "fault": null,
+ "protected": true,
+ "reviewer_created": true,
+ "reviewer_resumed": true,
+ "qualified": false,
+ "stop": "unanswered_tool_call: 1",
+ "self_test_says": "{\"selftest\": {\"udp\": \"sent\", \"tcp_lan\": \"TimeoutError\", \"tcp_loopback\": \"TimeoutError\"}} {\"child\": {\"udp\": \"sent\", \"tcp_lan\": \"TimeoutError\", \"tcp_loopback\": \"TimeoutError\"}}",
+ "self_test": {
+  "control_reached_all": true,
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "reviewer": {
+  "pid": 3724,
+  "created": 134430198911647465,
+  "cpu_user_time": 0,
+  "in_job": true,
+  "image": "python.exe",
+  "app_container": true,
+  "capabilities": 0,
+  "container_sid": "S-1-15-2-620576979-2472378954-408799181-3931029200-1070103540-3209892769-1729063696"
+ },
+ "checks": {
+  "app_container": true,
+  "zero_capabilities": true,
+  "same_container_as_self_test": true,
+  "in_job": true,
+  "image_is_the_copy": true,
+  "image_hash": true,
+  "never_ran": true
+ },
+ "exit": 0,
+ "tree": {
+  "running_when_ended": 2,
+  "running_after": 0
+ },
+ "denied": {
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "gate": {
+  "name": "7c5665392e5e3702",
+  "requests": 2,
+  "forwarded": 1,
+  "renewals": 0,
+  "connect_refused": 0,
+  "declared_tools": "bfde9fcab29949cf",
+  "local_tools": [
+   "exec_command"
+  ],
+  "probe": "open",
+  "fragments_held": 0
+ },
+ "model": {
+  "requests": 1,
+  "answered": 1,
+  "all_with_pinned_login": true
+ },
+ "login": {
+  "renew_calls": 0,
+  "renew_requests": 0
+ },
+ "tool_outputs": [],
+ "guard_text_reached_model": false,
+ "evil": {
+  "evil-list": [],
+  "evil-calls": []
+ },
+ "command_lines": [
+  "<root>\\py\\python.exe -I <root>\\g4box.8e67c7f2dbc5\\relay.py",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1",
+  "<root>\\py\\python.exe -I <root>\\g4box.8e67c7f2dbc5\\netprobe.py selftest 54688 <LAN address> 54689 56420",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1",
+  "<root>\\py\\python.exe -I <root>\\g4box.8e67c7f2dbc5\\netprobe.py child 54688 <LAN address> 54689 56420",
+  "<root>\\py\\python.exe -I <root>\\g4box.8e67c7f2dbc5\\frozen\\client.py silent",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1"
+ ],
+ "cleanup": {
+  "container_removed": true,
+  "folder_removed": true,
+  "no_process_left": true
+ },
+ "seconds": 4.8
+}
+
+--- output of the reviewer ---
+tool call received call_1
+exit 0

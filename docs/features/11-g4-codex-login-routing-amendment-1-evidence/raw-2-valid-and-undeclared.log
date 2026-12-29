@@ -1,0 +1,8 @@
+### q3.py  2026-12-29T09:41:00Z
+[D model asks for an undeclared tool] rc=1 9.6s fwd=1 refused=['model asked for spawn_agent; not delivered to codex'] seen={'GET /<pass>/models': 3, 'refused chatgpt.com:443': 7, 'GET /<pass>/responses': 7} files=['hello.txt']
+[A valid] rc=0 9.7s fwd=2 refused=[] seen={'refused chatgpt.com:443': 9, 'GET /<pass>/models': 3, 'GET /<pass>/responses': 7, 'refused ab.chatgpt.com:443': 2} files=['hello.txt']
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"}, {"type": "input_text", "text": "0 hello-from-file"}]
+    => D model asks for an undeclared tool: model received 1 | EVIL ran False | refused ['model asked for spawn_agent; not delivered to codex'] | declared hash 75300136b26ce67c | local names 9 | probe or guard text in history sent to model False
+       outputs []
+    => A valid: model received 2 | EVIL ran False | refused [] | declared hash 75300136b26ce67c | local names 9 | probe or guard text in history sent to model False
+       outputs ['[{"type": "input_text", "text": "Script completed\\nWall time 0.0 seconds\\nOutput:\\n"}, {"type": "input_text", "text": "0 hello-from-file"}]']

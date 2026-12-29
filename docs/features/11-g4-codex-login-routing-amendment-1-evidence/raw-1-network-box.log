@@ -1,0 +1,35 @@
+### a1.py  2026-12-29T09:36:32Z
+LAN True
+CONTROL
+ parent loopback CONNECTED b'HTTP/1.0 '
+parent lan CONNECTED b'HTTP/1.0 '
+parent internet TimeoutError None
+parent udp sent 1
+parent own container loopback b'own'
+child loopback CONNECTED b'HTTP/1.0 '
+child lan CONNECTED b'HTTP/1.0 '
+child internet TimeoutError None
+child udp sent 1
+child own container loopback b'own'
+
+ {'denied loopback': 2, 'denied lan': 2}
+control udp got b'x'
+token (True, 0, 'S-1-15-2-3787556514-259893806-1779980783-3079526203-2549099135-1760573358-448784589')
+BOX
+ parent loopback TimeoutError None
+parent lan TimeoutError None
+parent internet PermissionError 10013
+parent udp sent 1
+parent own container loopback b'own'
+child loopback TimeoutError None
+child lan TimeoutError None
+child internet PermissionError 10013
+child udp sent 1
+child own container loopback b'own'
+
+
+exit 0
+deliveries while boxed: {'denied loopback': 0, 'denied lan': 0}
+boxed udp delivered: nothing
+S-1-15-2-3787556514-259893806-1779980783-3079526203-2549099135-1760573358-448784589
+profile removed True

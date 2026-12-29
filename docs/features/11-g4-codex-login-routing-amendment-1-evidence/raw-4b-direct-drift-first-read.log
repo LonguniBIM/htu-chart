@@ -1,0 +1,12 @@
+### d2.py  2026-12-29T09:41:32Z
+[5 declared tools change between two requests] first=200,200 model=1; changed request -> 400 ['declared tools changed 0d1a997a404998eb'] model still 1
+[6 address of another pass] 400 ['wrong address'] model 1
+0.170 sha256 8d06dc231dba649c7d48d3eecab239c452a1ac498c41dd6492a6f301b90a22ce
+[9 npm 0.170.0 valid + first read 8 KB UTF-8] rc=0 8.4s fwd=2 refused=[] seen={'GET /<pass>/models': 3, 'refused chatgpt.com:443': 9, 'GET /<pass>/responses': 7, 'refused ab.chatgpt.com:443': 1} files=['first-read-1.txt', 'hello.txt']
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.1 seconds\nOutput:\n"}, {"type": "input_text", "text": "0 6844"}]
+    => bytes 8444 log command ['"C:\\\\Windows\\\\System32\\\\cmd.exe" /c \'type first-read-1.txt\''] output equals file [True] local names ['apply_patch', 'clock__curr_time', 'exec_command', 'list_mcp_resource_templates', 'list_mcp_resources', 'read_mcp_resource', 'view_image', 'write_stdin'] refused []
+[9b 0.179.0 first read 8 KB UTF-8] rc=0 7.7s fwd=2 refused=[] seen={'GET /<pass>/models': 3, 'refused chatgpt.com:443': 9, 'GET /<pass>/responses': 7, 'refused ab.chatgpt.com:443': 2} files=['first-read-1.txt', 'hello.txt']
+    tool answer: [{"type": "input_text", "text": "Script completed\nWall time 0.1 seconds\nOutput:\n"}, {"type": "input_text", "text": "0 6844"}]
+    => bytes 8444 log command ['"C:\\\\Windows\\\\System32\\\\cmd.exe" /c \'type first-read-1.txt\''] output equals file [True] local names ['apply_patch', 'clock__curr_time', 'exec_command', 'list_mcp_resource_templates', 'list_mcp_resources', 'message_user__request_user_input', 'read_mcp_resource', 'view_image', 'write_stdin'] refused []
+[2 codex in the box told to use the denied receiver] rc=timeout 31.6s fwd=0 refused=[] seen={'refused chatgpt.com:443': 6} files=['hello.txt']
+    => denied receiver: connections=0 bytes=0 | gate requests 0 | model received 0 | codex says []

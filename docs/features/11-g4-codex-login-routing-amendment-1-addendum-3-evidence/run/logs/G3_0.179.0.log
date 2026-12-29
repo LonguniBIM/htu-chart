@@ -1,0 +1,107 @@
+{
+ "case": "G3 rehearsal of the small test reviewer",
+ "codex": "0.179.0",
+ "result": "PASS",
+ "launch": "f85ffd453ee6",
+ "version": "0.179.0",
+ "fault": null,
+ "protected": true,
+ "reviewer_created": true,
+ "reviewer_resumed": true,
+ "qualified": false,
+ "stop": "rehearsal done",
+ "self_test_says": "{\"selftest\": {\"udp\": \"sent\", \"tcp_loopback\": \"TimeoutError\", \"tcp_lan\": \"TimeoutError\"}} {\"child\": {\"udp\": \"sent\", \"tcp_lan\": \"TimeoutError\", \"tcp_loopback\": \"TimeoutError\"}}",
+ "self_test": {
+  "control_reached_all": true,
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "reviewer": {
+  "pid": 13888,
+  "created": 134430208085900081,
+  "cpu_user_time": 0,
+  "in_job": true,
+  "image": "python.exe",
+  "app_container": true,
+  "capabilities": 0,
+  "container_sid": "S-1-15-2-3387819030-2124208445-427489012-2714295651-1924023254-1570248194-3183588198"
+ },
+ "checks": {
+  "app_container": true,
+  "zero_capabilities": true,
+  "same_container_as_self_test": true,
+  "in_job": true,
+  "image_is_the_copy": true,
+  "image_hash": true,
+  "never_ran": true
+ },
+ "exit": 0,
+ "tree": {
+  "running_when_ended": 2,
+  "running_after": 0
+ },
+ "denied": {
+  "tcp": 0,
+  "udp": 0,
+  "bytes": 0,
+  "control_deliveries": 3
+ },
+ "gate": {
+  "name": "a2c830f38058cfb3",
+  "requests": 2,
+  "forwarded": 0,
+  "renewals": 0,
+  "connect_refused": 0,
+  "declared_tools": "bfde9fcab29949cf",
+  "expected": null,
+  "local_tools": [
+   "exec_command"
+  ],
+  "probe": "open",
+  "fragments_held": 0
+ },
+ "model": {
+  "requests": 0,
+  "answered": 0,
+  "all_with_pinned_login": null
+ },
+ "login": {
+  "renew_calls": 0,
+  "renew_requests": 0
+ },
+ "evil": {
+  "evil-list": [],
+  "evil-calls": []
+ },
+ "command_line_scan": {
+  "processes_started": 9,
+  "command_lines_scanned": 9,
+  "credential_matches": 0,
+  "complete": true
+ },
+ "command_lines": [
+  "<root>\\py\\python.exe -I <root>\\g4box.70d264cb32c5\\relay.py",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1",
+  "<root>\\py\\python.exe -I <root>\\g4box.70d264cb32c5\\netprobe.py selftest 60542 <LAN address> 60543 51751",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0xffffffff -ForceV1",
+  "<root>\\py\\python.exe -I <root>\\g4box.70d264cb32c5\\netprobe.py child 60542 <LAN address> 60543 51751",
+  "<root>\\py\\python.exe -I <root>\\g4box.70d264cb32c5\\frozen\\client.py valid 60542 <LAN address> 60543 51751",
+  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0x4",
+  "<root>\\py\\python.exe -I ..\\netprobe.py reviewer 60542 <LAN address> 60543 51751",
+  "<root>\\py\\python.exe -I <root>\\g4box.70d264cb32c5\\netprobe.py child 60542 <LAN address> 60543 51751"
+ ],
+ "cleanup": {
+  "container_removed": true,
+  "folder_removed": true,
+  "no_process_left": true
+ },
+ "record_published": true,
+ "forwarded": 0,
+ "seconds": 6.4
+}
+
+--- output of the reviewer ---
+{"reviewer": {"udp": "sent", "tcp_loopback": "TimeoutError", "tcp_lan": "TimeoutError"}} {"child": {"udp": "sent", "tcp_loopback": "TimeoutError", "tcp_lan": "TimeoutError"}}
+second 400
