@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import pytest
+
 from harness.scripts.codex_box import (
     Box,
     CommandLineWatcher,
@@ -177,3 +179,20 @@ def test_t26_command_line_watcher_and_container_cleanup(tmp_path: Path) -> None:
     finally:
         cleanup = box.close()
         assert all(cleanup.values())
+
+
+def test_p202_win32_query_failures_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P2-02: failed EnumProcesses / QueryInformationJobObject must raise instead of returning empty/0."""
+    from harness.scripts import codex_box
+
+    monkeypatch.setattr(codex_box._psapi, "EnumProcesses", lambda *a: 0)
+    with pytest.raises(OSError, match="EnumProcesses"):
+        codex_box.processes_in_container("S-1-15-2-1-2-3-4-5-6-7")
+
+    fake_box = codex_box.Box.__new__(codex_box.Box)
+    fake_box.job = 12345
+    monkeypatch.setattr(codex_box._k32, "QueryInformationJobObject", lambda *a: 0)
+    with pytest.raises(OSError, match="QueryInformationJobObject"):
+        fake_box.active_processes()
+    with pytest.raises(OSError, match="QueryInformationJobObject"):
+        fake_box.total_processes()

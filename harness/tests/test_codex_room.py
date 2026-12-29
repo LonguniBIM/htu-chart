@@ -14641,7 +14641,7 @@ def test_t19_review_contract_and_codex_qualification_reuse_rules(tmp_path: Path)
     )
     assert rc1 != rc_diff_lock
 
-    good_qual = {
+    minimal_qual = {
         "codex_version": "0.179.0",
         "tool_list_sha256": "a" * 64,
         "auth_mode": "chatgpt",
@@ -14653,17 +14653,80 @@ def test_t19_review_contract_and_codex_qualification_reuse_rules(tmp_path: Path)
             "gate": {"gate_name": "deadbeef12345678", "forwarded": 2},
         },
     }
+    # P1-02 / P2-03: incomplete minimal transport proof MUST be rejected
+    assert crr._is_valid_codex_qualification(minimal_qual) is False
+
+    good_qual = {
+        **minimal_qual,
+        "transport": {
+            "qualified": True,
+            "token_checks": {
+                "app_container": True,
+                "zero_capabilities": True,
+                "same_container_as_self_test": True,
+                "in_job": True,
+                "image_is_the_copy": True,
+                "image_hash": True,
+                "never_ran": True,
+            },
+            "self_test": {
+                "control_reached_all": True,
+                "tcp": 0,
+                "udp": 0,
+                "bytes": 0,
+                "control_deliveries": 3,
+            },
+            "tree": {"running_after": 0},
+            "denied": {"tcp": 0, "udp": 0, "bytes": 0},
+            "command_line_scan": {"complete": True, "credential_matches": 0},
+            "cleanup": {
+                "container_removed": True,
+                "folder_removed": True,
+                "no_process_left": True,
+                "program_copy_removed": True,
+            },
+            "gate": {
+                "gate_name": "deadbeef12345678",
+                "forwarded": 2,
+                "probe_state": "open",
+                "open_calls": 0,
+                "completed_responses": 2,
+                "failure": None,
+            },
+        },
+    }
     assert crr._is_valid_codex_qualification(good_qual) is True
     assert crr._is_valid_codex_qualification({**good_qual, "gate1_ok": False}) is False
     assert (
         crr._is_valid_codex_qualification(
-            {**good_qual, "transport": {"qualified": False, "gate": {"gate_name": "x", "forwarded": 2}}}
+            {
+                **good_qual,
+                "transport": {**good_qual["transport"], "qualified": False},
+            }
         )
         is False
     )
     assert (
         crr._is_valid_codex_qualification(
-            {**good_qual, "transport": {"qualified": True, "gate": {"gate_name": "x", "forwarded": 0}}}
+            {
+                **good_qual,
+                "transport": {
+                    **good_qual["transport"],
+                    "gate": {**good_qual["transport"]["gate"], "forwarded": 0},
+                },
+            }
+        )
+        is False
+    )
+    assert (
+        crr._is_valid_codex_qualification(
+            {
+                **good_qual,
+                "transport": {
+                    **good_qual["transport"],
+                    "cleanup": {**good_qual["transport"]["cleanup"], "program_copy_removed": False},
+                },
+            }
         )
         is False
     )

@@ -826,7 +826,7 @@ def check_first_read(
     expected_command: str,
     expected_content: str,
 ) -> tuple[bool, str | None]:
-    """Gate 1: verify an exact completed command executed ``expected_command`` and matched output."""
+    """Gate 1: verify the very first completed command executed ``expected_command`` and matched output."""
     want_cmd = _normalize_shell_command(expected_command)
     want_out = _normalize_text(expected_content)
     for line in raw_log_text.splitlines():
@@ -845,13 +845,14 @@ def check_first_read(
         if item.get("type") != "command_execution":
             continue
         if item.get("status") not in (None, "completed"):
-            continue
+            return False, "no_source_read"
         if item.get("exit_code") != 0:
-            continue
+            return False, "no_source_read"
         actual_cmd = _normalize_shell_command(str(item.get("command") or ""))
         actual_out = _normalize_text(str(item.get("aggregated_output") or item.get("output") or ""))
         if actual_cmd == want_cmd and actual_out == want_out:
             return True, None
+        return False, "no_source_read"
     return False, "no_source_read"
 
 
@@ -955,7 +956,7 @@ class LoginHelper:
         self.pinned_home: str | None = None
 
     def start(self, *, use_gate_base_url: bool = True) -> dict[str, Any]:
-        gate_base = f"http://127.0.0.1:{self.gate.port}/backend-api"
+        gate_base = f"http://127.0.0.1:{self.gate.port}/{self.gate.key}/backend-api"
         cmd = [*self.command_prefix]
         if self.credentials_store:
             cmd.extend(["-c", f'cli_auth_credentials_store="{self.credentials_store}"'])
@@ -1380,14 +1381,18 @@ def run_boxed_codex_launch(
         if watcher is not None and not watcher.ended:
             scanned_lines = watcher.stop()
 
-        # U1: command-line scan coverage & credential scan
+        # U1: command-line scan coverage & credential scan (initial + any renewed credentials)
         needles: list[str] = list(secret_needles or [])
+        if gate is not None:
+            for gn in gate.seen_secret_needles:
+                if gn and gn not in needles:
+                    needles.append(gn)
         if auth_header:
             tok = auth_header[0].removeprefix("Bearer ").strip()
-            if tok:
+            if tok and tok not in needles:
                 needles.append(tok)
                 parts = tok.split(".")
-                if len(parts) == 3 and parts[2]:
+                if len(parts) == 3 and parts[2] and parts[2] not in needles:
                     needles.append(parts[2])
         if watcher is not None and res.reviewer_resumed:
             hits = sum(any(n in line for n in needles) for line in scanned_lines) if needles else 0
@@ -1429,7 +1434,19 @@ def run_boxed_codex_launch(
                     "processes_left" if not res.cleanup.get("no_process_left") else "cleanup"
                 )
 
-        shutil.rmtree(codex_copy_dir, ignore_errors=True)
+        for _ in range(10):
+            shutil.rmtree(codex_copy_dir, ignore_errors=True)
+            if not codex_copy_dir.exists():
+                break
+            time.sleep(0.05)
+        program_copy_removed = not codex_copy_dir.exists()
+        res.cleanup["program_copy_removed"] = program_copy_removed
+        if not program_copy_removed and (provisional_ok or record_mem is not None):
+            provisional_ok = False
+            record_mem = None
+            res.status = "BLOCKED_INFRA"
+            res.reason = "cleanup"
+
         res.denied = denied.counts()
         denied.close()
 
@@ -1455,6 +1472,9 @@ def run_boxed_codex_launch(
             res.reason = "direct_traffic"
 
         res.qualified = bool(provisional_ok and mode == "review")
+        res.transport["command_line_scan"] = dict(res.command_line_scan)
+        res.transport["denied"] = dict(res.denied)
+        res.transport["cleanup"] = dict(res.cleanup)
         if gate is not None:
             res.transport["gate"] = gate.transport_record()
             gate.close()

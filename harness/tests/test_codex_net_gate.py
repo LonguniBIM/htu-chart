@@ -646,3 +646,62 @@ def test_sse_error_event_sanitized_and_pending_fragment_still_fails_closed() -> 
         gate2.close()
         model2.shutdown()
         model2.server_close()
+
+
+def test_p201_login_check_requires_gate_key_and_p103_records_renewed_needles() -> None:
+    """P2-01: unkeyed login_check request returns 403 without capturing creds. P1-03: renewed bearer tracked in memory."""
+    gate = NetGate(mode="login_check", target_url="http://127.0.0.1:9")
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", gate.port, timeout=5)
+        conn.request(
+            "GET",
+            "/backend-api/wham/usage",
+            headers={
+                "authorization": "Bearer spoofed-token",
+                "chatgpt-account-id": "spoof-acct",
+            },
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 403
+        assert gate.captured_auth_header is None
+    finally:
+        gate.close()
+
+    req = _sample_request()
+    th = compute_declared_tool_hash(req)
+    model = _start_fake_model([{"say": "ok"}], fail_401=1)
+    gate2 = NetGate(
+        mode="review",
+        target_url=f"http://127.0.0.1:{model.server_port}/responses",
+        auth_header=("Bearer INIT-TOK", "acct-init"),
+        renew_fn=lambda: ("Bearer RENEWED-TOK-999", "acct-renewed"),
+        expected_tool_hash=th,
+    )
+    try:
+        _post(gate2.port, f"/{gate2.key}/responses", req)
+        req2 = dict(
+            req,
+            input=[
+                *req["input"],
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": gate2.probe_call_id,
+                    "output": f'{gate2.mark}["exec_command"]',
+                },
+            ],
+        )
+        code, _ = _post(gate2.port, f"/{gate2.key}/responses", req2)
+        assert code == 200
+        assert "INIT-TOK" in gate2.seen_secret_needles
+        assert "RENEWED-TOK-999" in gate2.seen_secret_needles
+        assert "acct-renewed" in gate2.seen_secret_needles
+        # Transport record must NEVER contain any secret needle
+        rec_text = json.dumps(gate2.transport_record())
+        assert "INIT-TOK" not in rec_text
+        assert "RENEWED-TOK-999" not in rec_text
+    finally:
+        gate2.close()
+        model.shutdown()
+        model.server_close()

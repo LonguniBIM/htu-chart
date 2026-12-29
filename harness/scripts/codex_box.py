@@ -326,7 +326,10 @@ def processes_in_container(sid: str) -> list[int]:
     _require_windows()
     ids = (_D * 8192)()
     needed = _D()
-    _psapi.EnumProcesses(ids, ctypes.sizeof(ids), ctypes.byref(needed))
+    if not _psapi.EnumProcesses(ids, ctypes.sizeof(ids), ctypes.byref(needed)):
+        raise OSError("EnumProcesses failed")
+    if needed.value >= ctypes.sizeof(ids):
+        raise OSError("EnumProcesses buffer overflow")
     found: list[int] = []
     for pid in ids[: needed.value // 4]:
         h = _k32.OpenProcess(0x1000, False, int(pid))
@@ -948,25 +951,42 @@ class Box:
         if not self.job:
             return 0
         acct = _JobAcct()
-        _k32.QueryInformationJobObject(self.job, 1, ctypes.byref(acct), ctypes.sizeof(acct), None)
+        if not _k32.QueryInformationJobObject(
+            self.job, 1, ctypes.byref(acct), ctypes.sizeof(acct), None
+        ):
+            raise OSError("QueryInformationJobObject(active) failed")
         return int(acct.active)
 
     def total_processes(self) -> int:
         if not self.job:
             return 0
         acct = _JobAcct()
-        _k32.QueryInformationJobObject(self.job, 1, ctypes.byref(acct), ctypes.sizeof(acct), None)
+        if not _k32.QueryInformationJobObject(
+            self.job, 1, ctypes.byref(acct), ctypes.sizeof(acct), None
+        ):
+            raise OSError("QueryInformationJobObject(total) failed")
         return int(acct.total)
 
     def end_tree(self) -> tuple[int, int]:
         """Terminate all processes in the job and wait up to 5s for active count == 0."""
-        before = self.active_processes()
+        try:
+            before = self.active_processes()
+        except OSError:
+            before = -1
         if self.job:
             _k32.TerminateJobObject(self.job, 1)
         deadline = time.time() + 5.0
-        while self.active_processes() > 0 and time.time() < deadline:
+        while time.time() < deadline:
+            try:
+                if self.active_processes() == 0:
+                    return before, 0
+            except OSError:
+                return before, -1
             time.sleep(0.05)
-        return before, self.active_processes()
+        try:
+            return before, self.active_processes()
+        except OSError:
+            return before, -1
 
     def close(self) -> dict[str, bool]:
         """Close handles, delete AppContainer profile, remove temp dir, and check stray PIDs."""
@@ -984,7 +1004,12 @@ class Box:
             if not self.dir.exists():
                 break
             time.sleep(0.1)
-        left = processes_in_container(self.sid) if self.made else []
+        no_process_left = False
+        try:
+            left = processes_in_container(self.sid) if self.made else []
+            no_process_left = len(left) == 0
+        except OSError:
+            no_process_left = False
         if self.sid_ptr.value:
             _advapi32.FreeSid(self.sid_ptr)
             self.sid_ptr = _P()
@@ -993,7 +1018,7 @@ class Box:
         return {
             "container_removed": bool(container_removed),
             "folder_removed": not self.dir.exists(),
-            "no_process_left": len(left) == 0,
+            "no_process_left": no_process_left,
         }
 
 

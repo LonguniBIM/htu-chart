@@ -9,7 +9,7 @@ Focus ruthlessly on:
 5. Upstream fork isolation: ../lightweight-charts/ must never be modified.
 Return ONLY valid JSON matching the provided output schema with lens="security_and_invariants" and the exact reviewed revision_sha.
 
-Windows UTF-8 shell rule: when printing files via shell commands on Windows, use `cmd /d /c type <path>` (or `type <path>` in `cmd.exe`); `git` and `python` output is also UTF-8 safe.
+Windows UTF-8 shell rule: when printing files via shell commands on Windows, use `cmd /d /c type <path>` (or `type <path>` in `cmd.exe`); `git` and `python` output is also UTF-8 safe. Inside the read-only Windows AppContainer shell, `dir /b` and `rg` may fail (`Access is denied.` / missing); use `for %f in (*) do @echo %f` for files, `for /d %d in (*) do @echo %d` for folders, and `findstr /n` for text search.
 
 # Codex Room Review — Pass 2 (Security, Prop Firm Read-Only & Reliability F01–F08 / R01–R06)
 

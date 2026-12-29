@@ -972,9 +972,8 @@ def sync_role(
     if not dry_run:
         runtime_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write_text(runtime_dir / "config.toml", rendered_toml)
-        if auth_present:
-            _atomic_copy_file(auth_src, runtime_dir / "auth.json")
-            receipt["auth_copied"] = True
+        # TP-20261229-02 (SEC-002 / D8): never copy auth.json into a second on-disk home.
+        _ = auth_present
         import json
 
         _atomic_write_text(runtime_dir / "sync-receipt.json", json.dumps(receipt, indent=2) + "\n")

@@ -263,8 +263,8 @@ class TestGate1AndGate2:
         assert spec.path.is_file()
         assert spec.expected_content.startswith(f"READ-PROOF {spec.secret}\n")
 
-        # Valid cmd.exe prefix alongside a failed command
-        log_ok = "\n".join(
+        # P1-01: a prior command before the designated first-read MUST fail Gate 1
+        log_not_first = "\n".join(
             [
                 self._event(
                     {
@@ -283,6 +283,20 @@ class TestGate1AndGate2:
                     }
                 ),
             ]
+        )
+        assert check_first_read(log_not_first, spec.command, spec.expected_content) == (
+            False,
+            "no_source_read",
+        )
+
+        # Valid cmd.exe prefix as the very first completed command
+        log_ok = self._event(
+            {
+                "type": "command_execution",
+                "command": f'"C:\\Windows\\System32\\cmd.exe" /c \'{spec.command}\'',
+                "exit_code": 0,
+                "aggregated_output": spec.expected_content.replace("\n", "\r\n"),
+            }
         )
         assert check_first_read(log_ok, spec.command, spec.expected_content) == (True, None)
 

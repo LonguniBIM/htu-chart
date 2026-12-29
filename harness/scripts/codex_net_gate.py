@@ -370,10 +370,24 @@ class NetGate:
         self.delivered_tools: list[tuple[float, str]] = []
         self.captured_auth_header: tuple[str, str] | None = None
         self.captured_account_ids: list[str] = []
-        self._lock = threading.Lock()
+        # In-memory only list of credential strings seen (initial + renewed) for cmdline scan.
+        self.seen_secret_needles: list[str] = []
+        self._lock = threading.RLock()
+        if auth_header:
+            self._record_secret_needles(auth_header)
 
         self._srv = _serve_http(_GateHTTPHandler, gate=self)
         self.port = int(self._srv.server_port)
+
+    def _record_secret_needles(self, hdr: tuple[str, str]) -> None:
+        tok = hdr[0].removeprefix("Bearer ").strip()
+        if tok and tok not in self.seen_secret_needles:
+            self.seen_secret_needles.append(tok)
+            parts = tok.split(".")
+            if len(parts) == 3 and parts[2] and parts[2] not in self.seen_secret_needles:
+                self.seen_secret_needles.append(parts[2])
+        if hdr[1] and len(hdr[1]) >= 6 and hdr[1] not in self.seen_secret_needles:
+            self.seen_secret_needles.append(hdr[1])
 
     def record_refused_connect(self, target_host: str) -> None:
         with self._lock:
@@ -397,9 +411,14 @@ class NetGate:
         """Forward login-helper requests to ChatGPT backend and capture auth header in memory."""
         raw_len = int(handler.headers.get("content-length", 0))
         body = handler.rfile.read(raw_len) if raw_len > 0 else b""
+        key_prefix = f"/{self.key}/"
+        if not handler.path.startswith(key_prefix):
+            handler._reply(403, b'{"error":"unauthorized_login_proxy"}')
+            return
+        stripped_path = handler.path[len(f"/{self.key}") :]
         auth = handler.headers.get("authorization")
         acct = handler.headers.get("chatgpt-account-id")
-        path_only = handler.path.split("?", 1)[0]
+        path_only = stripped_path.split("?", 1)[0]
         if (
             auth
             and auth.startswith("Bearer ")
@@ -413,7 +432,7 @@ class NetGate:
                     self.captured_account_ids.append(acct)
 
         base = self.target_url.rstrip("/")
-        rel_path = handler.path
+        rel_path = stripped_path
         if rel_path.startswith("/backend-api"):
             rel_path = rel_path[len("/backend-api") :]
         upstream_url = f"{base}{rel_path}"
@@ -590,6 +609,7 @@ class NetGate:
                     if not new_hdr:
                         raise GateRefused("BLOCKED_AUTH: no renewed login")
                     self._auth_header = new_hdr
+                    self._record_secret_needles(new_hdr)
                     conn, resp = self._forward_upstream(body)
                     if resp.status == 401:
                         resp.read()

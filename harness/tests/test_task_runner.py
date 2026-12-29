@@ -6953,3 +6953,21 @@ def test_release_pre_dispatch_reservation_idempotent_owner_and_state_preserved(
         assert rel2["released"] is False
         assert rel2["already_released"] is True
         assert task_runner.load_ledger(ledger_path)["g4_invocations_by_sha"][base_sha] == 0
+
+        # P1-04 / P2-04: crash window after ledger+tracker saved but before .reclaimed.json written
+        (att_dir / ".reclaimed.json").unlink()
+        assert not (att_dir / ".reclaimed.json").exists()
+        rel3 = task_runner.release_pre_dispatch_reservation(
+            res_id,
+            tracker_path=t_path,
+            ledger_path=ledger_path,
+            out_dir=att_dir,
+            candidate_sha=base_sha,
+            reason="BLOCKED_AUTH:login_required",
+            owner_pid=os.getpid(),
+            repo_root=tmp_path,
+        )
+        assert rel3["already_released"] is True
+        assert (att_dir / ".reclaimed.json").is_file()
+        repaired = json.loads((att_dir / ".reclaimed.json").read_text(encoding="utf-8"))
+        assert repaired["reason"] == "BLOCKED_AUTH:login_required"

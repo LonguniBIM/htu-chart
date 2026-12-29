@@ -1261,7 +1261,7 @@ def _write_pass_provenance(
 
 
 def _is_valid_codex_qualification(qual: Any) -> bool:
-    """Validate codex pass qualification and per-pass transport proof (Spec 3.7, A4)."""
+    """Validate codex pass qualification and complete per-pass transport proof (Spec 3.7, A4)."""
     if not isinstance(qual, dict):
         return False
     if qual.get("gate1_ok") is not True or qual.get("gate2_ok") is not True:
@@ -1275,12 +1275,72 @@ def _is_valid_codex_qualification(qual: Any) -> bool:
     transport = qual.get("transport")
     if not isinstance(transport, dict) or transport.get("qualified") is not True:
         return False
+    token_checks = transport.get("token_checks")
+    required_token_keys = (
+        "app_container",
+        "zero_capabilities",
+        "same_container_as_self_test",
+        "in_job",
+        "image_is_the_copy",
+        "image_hash",
+        "never_ran",
+    )
+    if not isinstance(token_checks, dict) or any(
+        token_checks.get(k) is not True for k in required_token_keys
+    ):
+        return False
+    self_test = transport.get("self_test")
+    if (
+        not isinstance(self_test, dict)
+        or self_test.get("control_reached_all") is not True
+        or self_test.get("tcp") != 0
+        or self_test.get("udp") != 0
+        or self_test.get("bytes") != 0
+        or not is_strict_int(self_test.get("control_deliveries"))
+        or int(self_test["control_deliveries"]) < 1
+    ):
+        return False
+    tree = transport.get("tree")
+    if not isinstance(tree, dict) or tree.get("running_after") != 0:
+        return False
+    denied = transport.get("denied")
+    if (
+        not isinstance(denied, dict)
+        or denied.get("tcp") != 0
+        or denied.get("udp") != 0
+        or denied.get("bytes") != 0
+    ):
+        return False
+    cmdline_scan = transport.get("command_line_scan")
+    if (
+        not isinstance(cmdline_scan, dict)
+        or cmdline_scan.get("complete") is not True
+        or cmdline_scan.get("credential_matches") != 0
+    ):
+        return False
+    cleanup = transport.get("cleanup")
+    if (
+        not isinstance(cleanup, dict)
+        or cleanup.get("container_removed") is not True
+        or cleanup.get("folder_removed") is not True
+        or cleanup.get("no_process_left") is not True
+        or cleanup.get("program_copy_removed") is not True
+    ):
+        return False
     gate = transport.get("gate")
     if not isinstance(gate, dict):
         return False
     if not isinstance(gate.get("gate_name"), str) or not gate["gate_name"]:
         return False
     if not is_strict_int(gate.get("forwarded")) or int(gate["forwarded"]) < 1:
+        return False
+    if (
+        gate.get("probe_state") != "open"
+        or gate.get("open_calls") != 0
+        or not is_strict_int(gate.get("completed_responses"))
+        or int(gate["completed_responses"]) < 1
+        or gate.get("failure") is not None
+    ):
         return False
     return True
 

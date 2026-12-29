@@ -3520,6 +3520,20 @@ def release_pre_dispatch_reservation(
             else None
         )
         if t_ent is None and l_ent is None:
+            # Repair missing .reclaimed.json if a prior call crashed after ledger+tracker saves.
+            if out_dir is not None:
+                marker_path = out_dir.resolve() / ".reclaimed.json"
+                if not marker_path.is_file():
+                    _atomic_write_json(
+                        marker_path,
+                        {
+                            "reservation_id": reservation_id,
+                            "candidate_sha": candidate_sha,
+                            "pid": eff_pid,
+                            "reclaimed_at_utc": now_iso,
+                            "reason": reason,
+                        },
+                    )
             return {
                 "released": False,
                 "already_released": True,
