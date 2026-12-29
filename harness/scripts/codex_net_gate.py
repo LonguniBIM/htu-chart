@@ -643,6 +643,7 @@ class NetGate:
         buf = b""
         pending: dict[int, dict[str, Any]] = {}
         done = False
+        saw_error = False
         while True:
             chunk = resp.read1(4096)
             if not chunk:
@@ -663,9 +664,16 @@ class NetGate:
                     continue
                 if filtered.get("type") == "response.completed":
                     done = True
+                elif filtered.get("type") == "error":
+                    saw_error = True
                 handler.wfile.write(format_sse(filtered))
                 handler.wfile.flush()
         if not done:
+            if saw_error and not pending:
+                # Upstream terminated this stream with a sanitized error event and no
+                # held tool fragment was open; let codex.exe run its built-in retry
+                # without counting this as a completed response or poisoning the box.
+                return
             raise GateRefused("model answer incomplete")
         self.completed_responses += 1
 
@@ -738,6 +746,27 @@ class NetGate:
             # openai_chatgpt_moderation_metadata (including empty tool_call dicts).
             # Drop it instead of forwarding so nothing inside can reach codex.exe.
             return None
+        if etype == "error":
+            # OpenAI Responses API emits transient mid-stream {"type": "error", ...}
+            # events; forward only data-only error fields so codex.exe can perform
+            # its built-in reconnect without allowing any tool/item injection.
+            err_out: dict[str, Any] = {"type": "error"}
+            if isinstance(event.get("sequence_number"), int) and not isinstance(
+                event.get("sequence_number"), bool
+            ):
+                err_out["sequence_number"] = event["sequence_number"]
+            for key in ("code", "message"):
+                val = event.get(key)
+                if isinstance(val, str):
+                    err_out[key] = val
+            raw_err = event.get("error")
+            if isinstance(raw_err, dict):
+                err_out["error"] = {
+                    k: raw_err[k]
+                    for k in ("type", "code", "message", "param")
+                    if k in raw_err and (raw_err[k] is None or isinstance(raw_err[k], str))
+                }
+            return err_out
         if PASS_EVENTS_RE.match(etype):
             return event
         raise GateRefused("unknown event " + etype)

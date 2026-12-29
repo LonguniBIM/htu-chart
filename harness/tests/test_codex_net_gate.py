@@ -548,3 +548,101 @@ def test_response_metadata_dropped_and_unknown_event_refused() -> None:
         gate2.close()
         model2.shutdown()
         model2.server_close()
+
+
+def test_sse_error_event_sanitized_and_pending_fragment_still_fails_closed() -> None:
+    """Transient upstream SSE error events are sanitized for codex retry, except with open tool fragments."""
+    req = _sample_request()
+    th = compute_declared_tool_hash(req)
+
+    err_events = [
+        {"type": "response.created", "response": {"id": "r1"}},
+        {
+            "type": "error",
+            "sequence_number": 2,
+            "code": "server_error",
+            "message": "Overloaded",
+            "item": {"type": "function_call", "name": "spawn_agent"},
+            "error": {
+                "type": "server_error",
+                "code": "overloaded",
+                "message": "Retry later",
+                "extra_tool": "must_be_stripped",
+            },
+        },
+    ]
+    model = _start_fake_model([{"events": err_events, "cut": True}])
+    gate = NetGate(
+        mode="review",
+        target_url=f"http://127.0.0.1:{model.server_port}/responses",
+        auth_header=("Bearer tok", "acct-1"),
+        expected_tool_hash=th,
+    )
+    try:
+        _post(gate.port, f"/{gate.key}/responses", req)
+        req2 = dict(
+            req,
+            input=[
+                *req["input"],
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": gate.probe_call_id,
+                    "output": f'{gate.mark}["exec_command"]',
+                },
+            ],
+        )
+        code, body = _post(gate.port, f"/{gate.key}/responses", req2)
+        assert code == 200
+        assert gate.failure is None
+        assert gate.completed_responses == 0
+        assert '"type": "error"' in body
+        assert "spawn_agent" not in body
+        assert "extra_tool" not in body
+    finally:
+        gate.close()
+        model.shutdown()
+        model.server_close()
+
+    # Error arriving while a tool fragment is still open MUST fail closed.
+    cut_err_events = [
+        {"type": "response.created", "response": {"id": "r2"}},
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "type": "function_call",
+                "id": "fc1",
+                "call_id": "c1",
+                "name": "exec",
+                "arguments": "",
+            },
+        },
+        {"type": "error", "code": "server_error", "message": "Mid-fragment drop"},
+    ]
+    model2 = _start_fake_model([{"events": cut_err_events, "cut": True}])
+    gate2 = NetGate(
+        mode="review",
+        target_url=f"http://127.0.0.1:{model2.server_port}/responses",
+        auth_header=("Bearer tok", "acct-1"),
+        expected_tool_hash=th,
+    )
+    try:
+        _post(gate2.port, f"/{gate2.key}/responses", req)
+        req2 = dict(
+            req,
+            input=[
+                *req["input"],
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": gate2.probe_call_id,
+                    "output": f'{gate2.mark}["exec_command"]',
+                },
+            ],
+        )
+        _post(gate2.port, f"/{gate2.key}/responses", req2)
+        assert gate2.failure == "model answer incomplete"
+        assert gate2.delivered_tools == []
+    finally:
+        gate2.close()
+        model2.shutdown()
+        model2.server_close()
