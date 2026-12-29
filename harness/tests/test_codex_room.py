@@ -14667,3 +14667,52 @@ def test_t19_review_contract_and_codex_qualification_reuse_rules(tmp_path: Path)
         )
         is False
     )
+
+
+def test_p202_resume_from_enforces_review_contract_and_qualification(tmp_path: Path) -> None:
+    """P1-002/P2-02: _try_load_reusable_pass rejects legacy or unqualified codex pass when expected_review_contracts is supplied."""
+    from harness.scripts import codex_room_review as crr
+
+    sha = "a" * 40
+    schema = json.loads(crr.SCHEMA_PATH.read_text(encoding="utf-8"))
+    exp_prov = {
+        "candidate_sha": sha,
+        "base_sha": "b" * 40,
+        "packet_sha256": "1" * 64,
+        "policy_sha256": "2" * 64,
+        "schema_sha256": "3" * 64,
+        "lens": "correctness_and_tests",
+        "frozen_tree_sha256": "4" * 64,
+    }
+    payload = _sample_pass(sha, "correctness_and_tests", "APPROVE", [])
+    (tmp_path / "pass1.json").write_text(json.dumps(payload), encoding="utf-8")
+    # Legacy provenance missing review_contract_sha256 and qualification
+    legacy_prov = {**exp_prov, "backend": "codex", "model": "gpt-6.2-sol"}
+    (tmp_path / "pass1.provenance.json").write_text(json.dumps(legacy_prov), encoding="utf-8")
+
+    want_contracts = {"codex": "f" * 64, "agy": "e" * 64}
+    assert (
+        crr._try_load_reusable_pass(
+            tmp_path,
+            "pass1",
+            exp_prov,
+            schema,
+            (),
+            expected_review_contracts=want_contracts,
+        )
+        is None
+    )
+    # Also ensure full provenance with matching contract but missing transport qualification is refused
+    no_qual_prov = {**legacy_prov, "review_contract_sha256": "f" * 64}
+    (tmp_path / "pass1.provenance.json").write_text(json.dumps(no_qual_prov), encoding="utf-8")
+    assert (
+        crr._try_load_reusable_pass(
+            tmp_path,
+            "pass1",
+            exp_prov,
+            schema,
+            (),
+            expected_review_contracts=want_contracts,
+        )
+        is None
+    )

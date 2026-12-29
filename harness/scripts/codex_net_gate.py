@@ -565,7 +565,12 @@ class NetGate:
                     if self.renewals > 0:
                         raise GateRefused("BLOCKED_AUTH: second 401")
                     self.renewals += 1
-                    new_hdr = self._renew_fn() if self._renew_fn else None
+                    try:
+                        new_hdr = self._renew_fn() if self._renew_fn else None
+                    except Exception as exc:
+                        raise GateRefused(
+                            f"BLOCKED_AUTH: renewal failed ({type(exc).__name__})"
+                        ) from exc
                     if not new_hdr:
                         raise GateRefused("BLOCKED_AUTH: no renewed login")
                     self._auth_header = new_hdr

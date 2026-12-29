@@ -416,3 +416,42 @@ class TestNetGateEnforcement:
             {"tool_hash": th, "check_auth": True},
         )
         assert not ok_sk and status_sk == "BLOCKED_AUTH" and reason_sk == "api_route_refused"
+
+
+def test_p1005_netgate_catches_renewal_exception_and_fails_closed() -> None:
+    """P1-005: exceptions from renew_fn must fail closed via GateRefused instead of escaping do_POST."""
+    req = _sample_request()
+    th = compute_declared_tool_hash(req)
+
+    def _boom() -> tuple[str, str]:
+        raise RuntimeError("helper crashed")
+
+    model = _start_fake_model([{"say": "never"}], fail_401=1)
+    gate = NetGate(
+        mode="review",
+        target_url=f"http://127.0.0.1:{model.server_port}/responses",
+        auth_header=("Bearer OLD", "acct-1"),
+        renew_fn=_boom,
+        expected_tool_hash=th,
+    )
+    try:
+        _post(gate.port, f"/{gate.key}/responses", req)
+        req2 = dict(
+            req,
+            input=[
+                *req["input"],
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": gate.probe_call_id,
+                    "output": f'{gate.mark}["exec_command"]',
+                },
+            ],
+        )
+        code, _ = _post(gate.port, f"/{gate.key}/responses", req2)
+        assert code == 400
+        assert gate.failure is not None
+        assert "BLOCKED_AUTH: renewal failed" in gate.failure
+    finally:
+        gate.close()
+        model.shutdown()
+        model.server_close()

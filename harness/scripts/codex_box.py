@@ -26,6 +26,8 @@ from typing import Any, Callable
 
 BOX_NAME_PREFIX = "g4box."
 GRANT_LOCK = threading.Lock()
+_ACTIVE_BOX_LOCK = threading.Lock()
+_ACTIVE_BOX_NAMES: set[str] = set()
 
 RELAY_SCRIPT = """\
 import os, socket, struct, sys, threading
@@ -350,7 +352,8 @@ def cleanup_stale_containers(*, exclude_names: set[str] | None = None) -> dict[s
     packages = Path(local_app) / "Packages"
     if not packages.is_dir():
         return {"removed": 0, "skipped_active": 0}
-    excluded = exclude_names or set()
+    with _ACTIVE_BOX_LOCK:
+        excluded = set(exclude_names or ()) | set(_ACTIVE_BOX_NAMES)
     removed = 0
     skipped = 0
     for entry in packages.glob(f"{BOX_NAME_PREFIX}*"):
@@ -768,22 +771,31 @@ class Box:
         self.py = str(python_exe)
         self.relay_proc: SuspendedProcess | None = None
         self.relay_port: int | None = None
+        with _ACTIVE_BOX_LOCK:
+            _ACTIVE_BOX_NAMES.add(self.name)
 
-        hr = _userenv.CreateAppContainerProfile(
-            self.name, self.name, "temporary g4 review box", None, 0, ctypes.byref(self.sid_ptr)
-        )
-        if hr != 0:
-            raise OSError(f"container not created: {hr & 0xFFFFFFFF:#x}")
-        self.made = True
-        self.sid = sid_to_str(self.sid_ptr)
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self.job = _k32.CreateJobObjectW(None, None)
-        if not self.job:
-            raise OSError("CreateJobObjectW failed")
-        limit = _JobLimit()
-        limit.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if not _k32.SetInformationJobObject(self.job, 9, ctypes.byref(limit), ctypes.sizeof(limit)):
-            raise OSError("SetInformationJobObject failed")
+        try:
+            hr = _userenv.CreateAppContainerProfile(
+                self.name, self.name, "temporary g4 review box", None, 0, ctypes.byref(self.sid_ptr)
+            )
+            if hr != 0:
+                raise OSError(f"container not created: {hr & 0xFFFFFFFF:#x}")
+            self.made = True
+            self.sid = sid_to_str(self.sid_ptr)
+            self.dir.mkdir(parents=True, exist_ok=True)
+            self.job = _k32.CreateJobObjectW(None, None)
+            if not self.job:
+                raise OSError("CreateJobObjectW failed")
+            limit = _JobLimit()
+            limit.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not _k32.SetInformationJobObject(
+                self.job, 9, ctypes.byref(limit), ctypes.sizeof(limit)
+            ):
+                raise OSError("SetInformationJobObject failed")
+        except Exception:
+            with _ACTIVE_BOX_LOCK:
+                _ACTIVE_BOX_NAMES.discard(self.name)
+            raise
 
     def grant_read(self, path: str | Path) -> None:
         with GRANT_LOCK:
@@ -972,6 +984,8 @@ class Box:
         if self.sid_ptr.value:
             _advapi32.FreeSid(self.sid_ptr)
             self.sid_ptr = _P()
+        with _ACTIVE_BOX_LOCK:
+            _ACTIVE_BOX_NAMES.discard(self.name)
         return {
             "container_removed": bool(container_removed),
             "folder_removed": not self.dir.exists(),

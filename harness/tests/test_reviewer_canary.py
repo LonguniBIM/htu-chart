@@ -678,3 +678,51 @@ def test_d6_case1_clean_feature_uses_exact_fraction_under_low_decimal_prec() -> 
     args = _build_parser().parse_args(["--backend", "codex"])
     assert args.backend == "codex"
     assert args.model is None
+
+
+def test_p1006_run_canary_codex_expected_parallel_uses_primary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-006: run_canary(..., backend='codex', candidate_policy=...) computes expected_parallel from primary route."""
+    from harness.scripts import codex_room_sync, reviewer_canary
+
+    pol = tmp_path / "policy.json"
+    pol.write_text(
+        json.dumps(
+            {
+                "excluded_model_prefixes": list(codex_room_sync.MANDATORY_EXCLUDED_MODEL_PREFIXES),
+                "roles": {
+                    "independent_reviewer": {"primary": "gpt-6.2-sol", "parallel_passes": True},
+                    "independent_reviewer_fallbacks": {
+                        "qualified_routes": ["gemini-4-neon-medium"],
+                        "route_settings": {
+                            "gemini-4-neon-medium": {"parallel_passes": False}
+                        },
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _fake_eval(spec, **kw):
+        return {
+            "case_id": spec.case_id,
+            "passed": True,
+            "execution_contract_sha256": "a" * 64,
+            "unsupported_count": 0,
+            "pass_overlap_observed": True,
+            "expected_parallel": True,
+            "failure_reasons": [],
+        }
+
+    monkeypatch.setattr(reviewer_canary, "_evaluate_case", _fake_eval)
+    rc, summary = reviewer_canary.run_canary(
+        candidate_model="gpt-6.2-sol",
+        out_dir=tmp_path / "out",
+        candidate_policy=pol,
+        backend="codex",
+    )
+    assert rc == 0
+    assert summary["expected_parallel"] is True
+    assert summary["pass_overlap_observed"] is True

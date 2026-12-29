@@ -950,6 +950,7 @@ class LoginHelper:
         self.proc: subprocess.Popen[str] | None = None
         self._queue: queue.Queue[str] = queue.Queue()
         self._req_id = 0
+        self._call_lock = threading.RLock()
         self.renew_calls = 0
 
     def start(self) -> dict[str, Any]:
@@ -986,44 +987,51 @@ class LoginHelper:
     def call(
         self, method: str, params: dict[str, Any] | None = None, *, timeout: float | None = None
     ) -> dict[str, Any]:
-        if self.proc is None or self.proc.stdin is None:
-            raise LaunchError("BLOCKED_INFRA", "preflight_failed", "login helper not started")
-        self._req_id += 1
-        req_id = self._req_id
-        payload = json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}})
-        try:
-            self.proc.stdin.write(payload + "\n")
-            self.proc.stdin.flush()
-        except OSError as exc:
-            raise LaunchError("BLOCKED_INFRA", "preflight_failed", f"helper write failed: {exc}") from exc
-        deadline = time.time() + (timeout or self.timeout_sec)
-        while time.time() < deadline:
-            if self.proc.poll() is not None:
-                break
+        with self._call_lock:
+            if self.proc is None or self.proc.stdin is None:
+                raise LaunchError("BLOCKED_INFRA", "preflight_failed", "login helper not started")
+            self._req_id += 1
+            req_id = self._req_id
+            payload = json.dumps(
+                {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
+            )
             try:
-                raw = self._queue.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            try:
-                msg = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(msg, dict) and msg.get("id") == req_id and "method" not in msg:
-                if "error" in msg:
-                    return {"_error": msg["error"]}
-                res = msg.get("result")
-                return res if isinstance(res, dict) else {"value": res}
-        raise LaunchError("BLOCKED_INFRA", "preflight_failed", f"timeout waiting for {method}")
+                self.proc.stdin.write(payload + "\n")
+                self.proc.stdin.flush()
+            except OSError as exc:
+                raise LaunchError(
+                    "BLOCKED_INFRA", "preflight_failed", f"helper write failed: {exc}"
+                ) from exc
+            deadline = time.time() + (timeout or self.timeout_sec)
+            while time.time() < deadline:
+                if self.proc.poll() is not None:
+                    break
+                try:
+                    raw = self._queue.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(msg, dict) and msg.get("id") == req_id and "method" not in msg:
+                    if "error" in msg:
+                        return {"_error": msg["error"]}
+                    res = msg.get("result")
+                    return res if isinstance(res, dict) else {"value": res}
+            raise LaunchError("BLOCKED_INFRA", "preflight_failed", f"timeout waiting for {method}")
 
     def capture_auth_header(self) -> tuple[str, str] | None:
-        self.gate.captured_auth_header = None
-        self.call("account/rateLimits/read")
-        return self.gate.captured_auth_header
+        with self._call_lock:
+            self.gate.captured_auth_header = None
+            self.call("account/rateLimits/read")
+            return self.gate.captured_auth_header
 
     def renew_auth_header(self) -> tuple[str, str] | None:
-        self.renew_calls += 1
-        self.call("account/read", {"refreshToken": True})
-        return self.capture_auth_header()
+        with self._call_lock:
+            self.renew_calls += 1
+            self.call("account/read", {"refreshToken": True})
+            return self.capture_auth_header()
 
     def close(self) -> None:
         if self.proc is not None:
@@ -1140,6 +1148,10 @@ def run_boxed_codex_launch(
     provisional_ok = False
     scanned_lines: list[str] = []
 
+    box_out_file: Path | None = None
+    box_schema_file: Path | None = None
+    writer_thread: threading.Thread | None = None
+
     try:
         try:
             box = Box(work_root, py_exe)
@@ -1152,17 +1164,23 @@ def run_boxed_codex_launch(
 
         home_dir = box.dir / "home"
         tmp_dir = box.dir / "tmp"
+        out_stage_dir = box.dir / "out"
+        schema_stage_dir = box.dir / "schema"
         home_dir.mkdir(exist_ok=True)
         tmp_dir.mkdir(exist_ok=True)
         (home_dir / "auth.json").write_text(make_box_login_file(box_token), encoding="utf-8")
+        if output_schema is not None:
+            schema_stage_dir.mkdir(exist_ok=True)
+            box_schema_file = schema_stage_dir / output_schema.name
+            shutil.copy2(output_schema, box_schema_file)
         box.grant_read(box.dir)
         box.grant_modify(home_dir)
         box.grant_modify(tmp_dir)
+        # P2-01: keep reviewer -o strictly inside box.dir/out; NEVER grant Modify on out_dir or live repo
         if output_file is not None:
-            output_file.parent.mkdir(parents=True, exist_ok=True)
-            box.grant_modify(output_file.parent)
-        if output_schema is not None:
-            box.grant_read(output_schema.parent)
+            out_stage_dir.mkdir(exist_ok=True)
+            box_out_file = out_stage_dir / output_file.name
+            box.grant_modify(out_stage_dir)
 
         sys_env = {k: v for k, v in os.environ.items() if k.upper() in _BOX_SYS_ENV_KEYS}
         box_env = {
@@ -1212,8 +1230,8 @@ def run_boxed_codex_launch(
             reasoning_effort=reasoning_effort,
             openai_base_url=f"{relay_url}/{gate.key}",
             cwd=frozen_dir,
-            output_schema=output_schema,
-            output_file=output_file,
+            output_schema=box_schema_file,
+            output_file=box_out_file,
             credentials_store="file",
             box_verified=True,
         )
@@ -1248,12 +1266,25 @@ def run_boxed_codex_launch(
                 "BLOCKED_INFRA", "box_not_effective", "token checks failed: " + ",".join(failed)
             )
 
-        # Write prompt and resume the exact checked handle (S1 step 5)
-        if prompt_bytes:
-            rv.stdin.write(prompt_bytes)
+        # P1-001: resume the exact verified handle FIRST, then stream prompt_bytes on a writer
+        # thread so prompts > 4 KB (Windows anonymous pipe buffer) never deadlock before resume.
         rv.resume()
         res.reviewer_resumed = True
-        rv.stdin.close()
+
+        def _write_prompt() -> None:
+            try:
+                if prompt_bytes:
+                    rv.stdin.write(prompt_bytes)
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    rv.stdin.close()
+                except (OSError, ValueError):
+                    pass
+
+        writer_thread = threading.Thread(target=_write_prompt, daemon=True)
+        writer_thread.start()
 
         reader = threading.Thread(target=lambda: out_chunks.append(rv.stdout.read()), daemon=True)
         reader.start()
@@ -1357,6 +1388,14 @@ def run_boxed_codex_launch(
                 res.reason = (
                     f"command_line_scan_incomplete: {len(scanned_lines)} of {total_started}"
                 )
+
+        if writer_thread is not None:
+            writer_thread.join(2.0)
+
+        if box is not None and box_out_file is not None and output_file is not None:
+            if box_out_file.is_file() and not box_out_file.is_symlink():
+                output_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(box_out_file, output_file)
 
         if box is not None:
             res.cleanup = box.close()
@@ -1723,6 +1762,26 @@ def run_codex_preflight(
     cred_store = (
         cfg_inner.get("cli_auth_credentials_store") if isinstance(cfg_inner, dict) else None
     )
+
+    # P2-05: fail closed BEFORE rehearsal or returning "ok" if no ChatGPT auth header was captured
+    if not data.get("auth_header"):
+        helper.close()
+        return {
+            "status": "no_login_header",
+            "gate_status": "BLOCKED_AUTH",
+            "reason": "no_login_header",
+            "message": (
+                "Codex login helper reported chatgpt account but did not emit an authorization "
+                "header through the local gate. Open AI Quota or run `codex login` and retry."
+            ),
+            "route": active_route.route,
+            "route_fallback_reason": route_fallback_reason,
+            "codex_version": codex_version,
+            "tested_version": tested_version,
+            "checked_home_label": home_label,
+            "auth_mode": "chatgpt",
+            "removed_login_variables": removed_vars,
+        }
 
     tool_list_sha256: str | None = None
     rehearsal_result: dict[str, Any] | None = None

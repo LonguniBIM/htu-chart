@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -379,3 +380,132 @@ class TestGate1AndGate2:
             self._event({"type": "mystery_future_tool"})
         )
         assert not ok_unk and status_unk == "BLOCKED_INFRA" and "unclassified_item" in str(reason_unk)
+
+
+class TestG4Round1Fixes:
+    """Regression tests for G4 Round 1 findings (P1-001, P1-004, P1-005, P2-01, P2-04, P2-05)."""
+
+    def test_p201_and_p1001_large_prompt_and_output_isolation(self, tmp_path: Path) -> None:
+        from harness.scripts.codex_box import Box, SuspendedProcess, prepare_python_copy
+
+        py_exe = prepare_python_copy(tmp_path / "py")
+        box = Box(tmp_path, py_exe)
+        try:
+            box.grant_read(py_exe.parent)
+            box.grant_read(box.dir)
+            out_stage = box.dir / "out"
+            out_stage.mkdir()
+            box.grant_modify(out_stage)
+            home = box.dir / "home"
+            tmp = box.dir / "tmp"
+            home.mkdir()
+            tmp.mkdir()
+            box.grant_modify(home)
+            box.grant_modify(tmp)
+
+            # P1-001: 24 KB prompt (> 4 KB Windows pipe buffer) written AFTER resume must not deadlock
+            payload = b"X" * 24576
+            env = {
+                "PATH": r"C:\Windows\System32;C:\Windows",
+                "TEMP": str(tmp),
+                "TMP": str(tmp),
+                "USERPROFILE": str(home),
+                "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
+            }
+            p = SuspendedProcess(
+                [str(py_exe), "-I", "-c", "import sys; print(len(sys.stdin.buffer.read()))"],
+                env,
+                box.dir,
+                box.job,
+                box.sid_ptr,
+            )
+            p.resume()
+            import threading
+
+            def _writer() -> None:
+                p.stdin.write(payload)
+                p.stdin.close()
+
+            wt = threading.Thread(target=_writer, daemon=True)
+            wt.start()
+            out = p.stdout.read().decode("utf-8", "replace").strip()
+            wt.join(3.0)
+            p.close_handles()
+            assert out == str(len(payload))
+        finally:
+            box.end_tree()
+            box.close()
+
+    def test_p1004_active_box_excluded_from_cleanup_stale(self, tmp_path: Path) -> None:
+        from harness.scripts import codex_box
+
+        py_exe = codex_box.prepare_python_copy(tmp_path / "py")
+        box = codex_box.Box(tmp_path, py_exe)
+        try:
+            assert box.name in codex_box._ACTIVE_BOX_NAMES
+            # Even with 0 processes running in the box, cleanup_stale_containers MUST skip it
+            res = codex_box.cleanup_stale_containers()
+            assert res["skipped_active"] >= 1
+            assert box.name in codex_box._ACTIVE_BOX_NAMES
+        finally:
+            box.close()
+            assert box.name not in codex_box._ACTIVE_BOX_NAMES
+
+    def test_p205_preflight_fails_closed_on_missing_auth_header(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from harness.scripts import codex_launch
+
+        exe = tmp_path / "codex.exe"
+        exe.write_bytes(b"fake-codex")
+
+        class _FakeHelper:
+            def __init__(self, *a, **kw) -> None:
+                self.proc = type("P", (), {"pid": 123, "poll": lambda s: None})()
+                self.gate = type("G", (), {"captured_auth_header": None})()
+
+            def start(self):
+                return {"codexHome": str(tmp_path)}
+
+            def call(self, method: str, params=None):
+                if method == "account/read":
+                    return {"account": {"type": "chatgpt", "planType": "plus"}}
+                if method == "configRequirements/read":
+                    return {"requirements": None}
+                if method == "config/read":
+                    return {
+                        "config": {
+                            "approval_policy": "never",
+                            "web_search": "disabled",
+                            "project_doc_max_bytes": 0,
+                            "project_root_markers": [],
+                            "agents": {"enabled": False},
+                            "model": "gpt-6.2-sol",
+                            "model_reasoning_effort": "medium",
+                            "features": {f: False for f in DISABLED_FEATURES},
+                        },
+                        "layers": [],
+                    }
+                return {}
+
+            def close(self) -> None:
+                return None
+
+        monkeypatch.setattr(codex_launch, "LoginHelper", _FakeHelper)
+        monkeypatch.setattr(codex_launch, "find_real_program", lambda pid: (exe, file_sha256(exe)))
+        monkeypatch.setattr(codex_launch, "_parse_codex_version", lambda p, e: "0.179.0")
+        pf = codex_launch.run_codex_preflight(
+            route_mode="native",
+            platform_name="win32",
+            local_appdata=str(tmp_path),
+            user_path="",
+            native_resolver=lambda: [str(exe)],
+            work_root=tmp_path / "work",
+            frozen_dir=tmp_path,
+            rehearsal_record_path=tmp_path / "reh.json",
+            skip_rehearsal=False,
+        )
+        assert pf["status"] == "no_login_header"
+        assert pf["gate_status"] == "BLOCKED_AUTH"
+        assert pf["reason"] == "no_login_header"
+        assert not (tmp_path / "reh.json").exists()

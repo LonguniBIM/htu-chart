@@ -796,7 +796,7 @@ def run_canary(
         return 2, {"passed": False, "error": msg}
 
     staged_policy_sha256: str | None = None
-    expected_parallel = False
+    expected_parallel = backend == "codex"
     resolved_candidate_policy: Path | None = None
     if candidate_policy is not None:
         resolved_candidate_policy = candidate_policy.resolve()
@@ -811,12 +811,23 @@ def run_canary(
             print(f"[reviewer_canary] BLOCKED: {msg}", file=sys.stderr)
             return 2, {"passed": False, "error": msg}
         staged_policy_sha256 = cand_sha
-        expected_parallel = resolve_reviewer_route_plan(
+        cand_plan = resolve_reviewer_route_plan(
             cand_data,
             cand_excl,
-            fallback_model_override=candidate_model,
-            allow_unqualified_fallback=True,
-        ).fallbacks[0].parallel_passes
+            fallback_model_override=candidate_model if backend == "agy" else None,
+            allow_unqualified_fallback=(backend == "agy"),
+        )
+        active_route = cand_plan.primary if backend == "codex" else cand_plan.fallbacks[0]
+        expected_parallel = active_route.parallel_passes
+    else:
+        default_plan = resolve_reviewer_route_plan(
+            None,
+            MANDATORY_EXCLUDED_MODEL_PREFIXES,
+            fallback_model_override=candidate_model if backend == "agy" else None,
+            allow_unqualified_fallback=(backend == "agy"),
+        )
+        active_route = default_plan.primary if backend == "codex" else default_plan.fallbacks[0]
+        expected_parallel = active_route.parallel_passes
 
     out_dir = out_dir.resolve()
     report_path = out_dir / "canary-report.json"

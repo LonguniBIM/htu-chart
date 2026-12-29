@@ -6942,6 +6942,60 @@ def _execute_after_preflight(
     prior_unreused_findings: dict[str, dict[str, Any]] = {}
     resume_block_errors: list[str] = []
     pending_reused_writes: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+
+    # Compute contract hashes BEFORE the --resume-from loop (P1-002, P2-02)
+    review_script_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    sync_script_path = Path(__file__).resolve().with_name("codex_room_sync.py")
+    sync_script_sha256 = (
+        hashlib.sha256(sync_script_path.read_bytes()).hexdigest()
+        if sync_script_path.is_file()
+        else hashlib.sha256(b"").hexdigest()
+    )
+    script_dir = Path(__file__).resolve().parent
+    codex_launch_path = script_dir / "codex_launch.py"
+    codex_net_gate_path = script_dir / "codex_net_gate.py"
+    codex_box_path = script_dir / "codex_box.py"
+    codex_launch_sha256 = (
+        hashlib.sha256(codex_launch_path.read_bytes()).hexdigest()
+        if codex_launch_path.is_file()
+        else hashlib.sha256(b"").hexdigest()
+    )
+    codex_net_gate_sha256 = (
+        hashlib.sha256(codex_net_gate_path.read_bytes()).hexdigest()
+        if codex_net_gate_path.is_file()
+        else hashlib.sha256(b"").hexdigest()
+    )
+    codex_box_sha256 = (
+        hashlib.sha256(codex_box_path.read_bytes()).hexdigest()
+        if codex_box_path.is_file()
+        else hashlib.sha256(b"").hexdigest()
+    )
+    lock_prof_sha256 = hashlib.sha256(
+        f"{codex_launch_sha256}:{codex_net_gate_sha256}:{sys.platform}".encode("utf-8")
+    ).hexdigest()
+    pass1_prompt_sha256 = hashlib.sha256((PROMPTS_DIR / "pass1-correctness.md").read_bytes()).hexdigest()
+    pass2_prompt_sha256 = hashlib.sha256((PROMPTS_DIR / "pass2-security.md").read_bytes()).hexdigest()
+    prompt_sha_by_pass = {"pass1": pass1_prompt_sha256, "pass2": pass2_prompt_sha256}
+    review_contract_by_pass_backend = {
+        p_name: {
+            "codex": compute_review_contract_sha256(
+                "codex",
+                review_script_sha256=review_script_sha256,
+                prompt_sha256=prompt_sha_by_pass[p_name],
+                codex_launch_sha256=codex_launch_sha256,
+                codex_net_gate_sha256=codex_net_gate_sha256,
+                codex_box_sha256=codex_box_sha256,
+                lock_profile_sha256=lock_prof_sha256,
+            ),
+            "agy": compute_review_contract_sha256(
+                "agy",
+                review_script_sha256=review_script_sha256,
+                prompt_sha256=prompt_sha_by_pass[p_name],
+            ),
+        }
+        for p_name in ("pass1", "pass2")
+    }
+
     if resume_dir is not None:
         resume_consolidated = task_runner._read_optional_json_dict(
             resume_dir / "consolidated-review.json"
@@ -6957,6 +7011,7 @@ def _execute_after_preflight(
                 expected_prov_by_pass[pass_name],
                 schema,
                 effective_prefixes,
+                expected_review_contracts=review_contract_by_pass_backend[pass_name],
             )
             if loaded is not None:
                 loaded_payload, loaded_prov = loaded
@@ -7049,57 +7104,6 @@ def _execute_after_preflight(
     stage_extra_errors: list[str] = []
     route_models_by_tag: dict[str, str] = {}
 
-    review_script_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-    sync_script_path = Path(__file__).resolve().with_name("codex_room_sync.py")
-    sync_script_sha256 = (
-        hashlib.sha256(sync_script_path.read_bytes()).hexdigest()
-        if sync_script_path.is_file()
-        else hashlib.sha256(b"").hexdigest()
-    )
-    script_dir = Path(__file__).resolve().parent
-    codex_launch_path = script_dir / "codex_launch.py"
-    codex_net_gate_path = script_dir / "codex_net_gate.py"
-    codex_box_path = script_dir / "codex_box.py"
-    codex_launch_sha256 = (
-        hashlib.sha256(codex_launch_path.read_bytes()).hexdigest()
-        if codex_launch_path.is_file()
-        else hashlib.sha256(b"").hexdigest()
-    )
-    codex_net_gate_sha256 = (
-        hashlib.sha256(codex_net_gate_path.read_bytes()).hexdigest()
-        if codex_net_gate_path.is_file()
-        else hashlib.sha256(b"").hexdigest()
-    )
-    codex_box_sha256 = (
-        hashlib.sha256(codex_box_path.read_bytes()).hexdigest()
-        if codex_box_path.is_file()
-        else hashlib.sha256(b"").hexdigest()
-    )
-    lock_prof_sha256 = hashlib.sha256(
-        f"{codex_launch_sha256}:{codex_net_gate_sha256}:{sys.platform}".encode("utf-8")
-    ).hexdigest()
-    pass1_prompt_sha256 = hashlib.sha256((PROMPTS_DIR / "pass1-correctness.md").read_bytes()).hexdigest()
-    pass2_prompt_sha256 = hashlib.sha256((PROMPTS_DIR / "pass2-security.md").read_bytes()).hexdigest()
-    prompt_sha_by_pass = {"pass1": pass1_prompt_sha256, "pass2": pass2_prompt_sha256}
-    review_contract_by_pass_backend = {
-        p_name: {
-            "codex": compute_review_contract_sha256(
-                "codex",
-                review_script_sha256=review_script_sha256,
-                prompt_sha256=prompt_sha_by_pass[p_name],
-                codex_launch_sha256=codex_launch_sha256,
-                codex_net_gate_sha256=codex_net_gate_sha256,
-                codex_box_sha256=codex_box_sha256,
-                lock_profile_sha256=lock_prof_sha256,
-            ),
-            "agy": compute_review_contract_sha256(
-                "agy",
-                review_script_sha256=review_script_sha256,
-                prompt_sha256=prompt_sha_by_pass[p_name],
-            ),
-        }
-        for p_name in ("pass1", "pass2")
-    }
     codex_audit_meta: dict[str, Any] = {}
     codex_pass_transport: dict[str, Any] = {}
     codex_pass_gates: dict[str, Any] = {}
@@ -8047,79 +8051,80 @@ def _execute_after_preflight(
             if login_helper is not None:
                 login_helper.close()
 
-    v1 = _call_verify_role("pass1", args.runtime_root, git_top)
-    v2 = _call_verify_role("pass2", args.runtime_root, git_top)
-    if not (v1["ok"] and v2["ok"]):
-        preflight_err = (
-            "Codex Room runtime failed safety/model preflight: "
-            f"pass1={v1.get('errors', [])}; pass2={v2.get('errors', [])}"
-        )
-        print(f"[codex_room_review] {preflight_err}", file=sys.stderr)
-        active_backend = "codex"
-        forced_gate_status = "BLOCKED"
-        stage_extra_errors.append(preflight_err)
-        return _finalize_and_exit()
-
-    codex_prefix: list[str] | None = None
-    try:
-        codex_prefix = resolve_codex_command()
-    except FileNotFoundError:
-        if args.backend == "codex":
-            msg = "[codex_room_review] Codex CLI (`codex`) not found on PATH."
-            print(msg, file=sys.stderr)
-            forced_gate_status = "BLOCKED_INFRA"
-            stage_extra_errors.append(msg)
-            return _finalize_and_exit()
-        fallback_reason = "codex_cli_not_found"
-        _mark_pool_exhausted(primary_route.model, backend_name="codex")
-
-    if codex_prefix is not None and window_guard_enabled and any(
-        not s.is_complete for s in states.values()
-    ):
-        probe_role = "pass1" if not states["pass1"].is_complete else "pass2"
-        probe_rt = args.runtime_root / f"topstep-review-{probe_role}"
-        if not probe_rt.is_dir():
-            probe_rt = args.runtime_root
-        rl_result = probe_codex_rate_limits(codex_prefix, probe_rt)
-        rl_exhausted, rl_reason, rl_snapshot = evaluate_codex_window_exhaustion(
-            rl_result, threshold_pct=window_exhausted_pct
-        )
-        if rl_snapshot is not None:
-            (out_dir / "codex-ratelimits-preflight.json").write_text(
-                json.dumps(rl_snapshot, indent=2) + "\n",
-                encoding="utf-8",
+    if not _use_boxed_codex:
+        v1 = _call_verify_role("pass1", args.runtime_root, git_top)
+        v2 = _call_verify_role("pass2", args.runtime_root, git_top)
+        if not (v1["ok"] and v2["ok"]):
+            preflight_err = (
+                "Codex Room runtime failed safety/model preflight: "
+                f"pass1={v1.get('errors', [])}; pass2={v2.get('errors', [])}"
             )
-        if rl_exhausted and rl_reason:
-            _mark_pool_exhausted(primary_route.model, backend_name="codex")
-            if args.backend == "codex":
-                forced_gate_status = "BLOCKED_INFRA"
-                stage_extra_errors.append(rl_reason)
-                return _finalize_and_exit()
-            fallback_reason = rl_reason
-            codex_prefix = None
-
-    if codex_prefix is not None:
-        outcome, st_errs, failed_passes = _run_provider_stage(
-            "codex", codex_prefix, primary_route.model, route_spec=primary_route
-        )
-        if outcome == "OK":
-            if states["pass1"].backend and states["pass1"].backend != "codex":
-                active_backend = states["pass1"].backend
-                active_model = states["pass1"].model
+            print(f"[codex_room_review] {preflight_err}", file=sys.stderr)
+            active_backend = "codex"
+            forced_gate_status = "BLOCKED"
+            stage_extra_errors.append(preflight_err)
             return _finalize_and_exit()
-        if outcome == "QUOTA_EXHAUSTED":
-            _mark_pool_exhausted(primary_route.model, backend_name="codex")
+
+        codex_prefix: list[str] | None = None
+        try:
+            codex_prefix = resolve_codex_command()
+        except FileNotFoundError:
             if args.backend == "codex":
+                msg = "[codex_room_review] Codex CLI (`codex`) not found on PATH."
+                print(msg, file=sys.stderr)
                 forced_gate_status = "BLOCKED_INFRA"
+                stage_extra_errors.append(msg)
+                return _finalize_and_exit()
+            fallback_reason = "codex_cli_not_found"
+            _mark_pool_exhausted(primary_route.model, backend_name="codex")
+
+        if codex_prefix is not None and window_guard_enabled and any(
+            not s.is_complete for s in states.values()
+        ):
+            probe_role = "pass1" if not states["pass1"].is_complete else "pass2"
+            probe_rt = args.runtime_root / f"topstep-review-{probe_role}"
+            if not probe_rt.is_dir():
+                probe_rt = args.runtime_root
+            rl_result = probe_codex_rate_limits(codex_prefix, probe_rt)
+            rl_exhausted, rl_reason, rl_snapshot = evaluate_codex_window_exhaustion(
+                rl_result, threshold_pct=window_exhausted_pct
+            )
+            if rl_snapshot is not None:
+                (out_dir / "codex-ratelimits-preflight.json").write_text(
+                    json.dumps(rl_snapshot, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+            if rl_exhausted and rl_reason:
+                _mark_pool_exhausted(primary_route.model, backend_name="codex")
+                if args.backend == "codex":
+                    forced_gate_status = "BLOCKED_INFRA"
+                    stage_extra_errors.append(rl_reason)
+                    return _finalize_and_exit()
+                fallback_reason = rl_reason
+                codex_prefix = None
+
+        if codex_prefix is not None:
+            outcome, st_errs, failed_passes = _run_provider_stage(
+                "codex", codex_prefix, primary_route.model, route_spec=primary_route
+            )
+            if outcome == "OK":
+                if states["pass1"].backend and states["pass1"].backend != "codex":
+                    active_backend = states["pass1"].backend
+                    active_model = states["pass1"].model
+                return _finalize_and_exit()
+            if outcome == "QUOTA_EXHAUSTED":
+                _mark_pool_exhausted(primary_route.model, backend_name="codex")
+                if args.backend == "codex":
+                    forced_gate_status = "BLOCKED_INFRA"
+                    stage_extra_errors.extend(st_errs)
+                    return _finalize_and_exit()
+                fallback_reason = "; ".join(st_errs)
+                for tag in _archive_failed_codex_logs(out_dir, tuple(failed_passes)):
+                    route_models_by_tag[tag] = primary_model or EXPECTED_REVIEW_MODEL
+            else:
+                forced_gate_status = outcome
                 stage_extra_errors.extend(st_errs)
                 return _finalize_and_exit()
-            fallback_reason = "; ".join(st_errs)
-            for tag in _archive_failed_codex_logs(out_dir, tuple(failed_passes)):
-                route_models_by_tag[tag] = primary_model or EXPECTED_REVIEW_MODEL
-        else:
-            forced_gate_status = outcome
-            stage_extra_errors.extend(st_errs)
-            return _finalize_and_exit()
 
     if fallback_reason is not None and args.backend == "auto":
         for p_name, p_state in states.items():
@@ -8130,6 +8135,7 @@ def _execute_after_preflight(
                     expected_prov_by_pass[p_name],
                     schema,
                     effective_prefixes,
+                    expected_review_contracts=review_contract_by_pass_backend[p_name],
                 )
                 if (
                     loaded is None
