@@ -332,7 +332,7 @@ def processes_in_container(sid: str) -> list[int]:
         raise OSError("EnumProcesses buffer overflow")
     found: list[int] = []
     for pid in ids[: needed.value // 4]:
-        h = _k32.OpenProcess(0x1000, False, int(pid))
+        h = _k32.OpenProcess(0x1000 | 0x00100000, False, int(pid))
         if not h:
             continue
         try:
@@ -731,9 +731,26 @@ class CommandLineWatcher:
         return self._ended
 
     def _run(self) -> None:
-        while not self._ended:
-            self.poll_once()
-            time.sleep(0.004)
+        # On Windows, default sleep granularity is ~15.6ms, which can miss short-lived
+        # child processes inside a Box job. Request 1ms timer resolution while watching.
+        winmm = None
+        timer_set = False
+        if os.name == "nt":
+            try:
+                winmm = ctypes.WinDLL("winmm")
+                timer_set = winmm.timeBeginPeriod(1) == 0
+            except OSError:
+                winmm = None
+        try:
+            while not self._ended:
+                self.poll_once()
+                time.sleep(0.001)
+        finally:
+            if timer_set and winmm is not None:
+                try:
+                    winmm.timeEndPeriod(1)
+                except OSError:
+                    pass
 
     def poll_once(self) -> None:
         for pid in self.box.pids():
