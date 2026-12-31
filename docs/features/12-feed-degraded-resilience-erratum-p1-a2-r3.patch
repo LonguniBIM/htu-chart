@@ -1,0 +1,102 @@
+Erratum P1-A2, revision 3, to Feature 12 SPEC/PLAN v4: a restart does not release a fault
+Finding: post-fault release, restart exception (scoped review of revision 2). No other finding is changed.
+Baseline: main@ebd6a1d5a8fedf930a6e337b6b39e124c1800391
+Status: CANDIDATE for scoped design review of P1-A2. Implementation is NOT authorized.
+
+Apply order from the repository root, on SPEC/PLAN v4:
+  1. 12-feed-degraded-resilience-erratum-p1-a2.patch     b147d20ffa0ca97a5a8f1e90187f7c47ed3d0cb34b19911852337458d7ec6834
+  2. 12-feed-degraded-resilience-erratum-p1-a2-r2.patch  15c8471d3a84b395d8b9cfaa75111083c5a9a2c05ee55acfae9ffffa3be2107d
+  3. this file
+Command: git -c core.autocrlf=false apply <file>
+
+Base documents, v4 + 1 + 2 (SHA-256):
+  12-feed-degraded-resilience-spec-candidate-v4.md  eed41c2794e16b102c31b92f55f85aea3af1ff37f306067223f7ba7d3108c67f
+  12-feed-degraded-resilience-plan-candidate-v4.md  f9baaa4713bd8eccbfb28c1c54acb8dff8a727c0825eb7513630ee18ade59e9f
+Result (SHA-256):
+  12-feed-degraded-resilience-spec-candidate-v4.md  8a6779805ebc867a6d4bc007ffc4b551e3258e462bd05ce9e86a53462c63c690
+  12-feed-degraded-resilience-plan-candidate-v4.md  afa00f85ad1581c49e8373b8d7ab44a1f34f7d639f1800af4790346faed89323
+Result with the approved P1-A1 patch also applied, at any point (SHA-256):
+  12-feed-degraded-resilience-spec-candidate-v4.md  a1931b406d4300ce680aa71bd0722e4c068bd5c522c9eb4c5a7e85eab9e0d268
+  12-feed-degraded-resilience-plan-candidate-v4.md  fcb3a2a49dd47ed02af1c6fda725c73e15829343792b3e33fc24ffe7c288bb4e
+Dependency: P1-A1 must be merged before P1-A2 enters the main branch. No P1-A1 clause is changed.
+
+Changed clauses:
+  SPEC 5.5   "Verification after the fault": number after a restart, no release by restart or full pass
+  SPEC 5.5   New: "The record survives a restart"
+  SPEC 10    One row for the two new files
+  PLAN       P1-A2 Scope and Accept: restart sequence; Appendix B V-1b
+
+diff --git a/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md b/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md
+index 778b77c..6c0370e 100644
+--- a/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md
++++ b/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md
+@@ -78,3 +78,3 @@ Phase 2   P2-B -> P2-A -> P2-C -> P2-E -> P2-D -> P2-F -> soak -> P2-G
+ - Keep unresolved obligations across passes. Compute the verdict at the end of a pass.
+-- Store the fault number with each contradicting item. Release a minute only by verification after the fault (SPEC 5.5), at the commit of the repair that proves it.
++- Store the fault number with each contradicting item. Keep open items in `feed_fault_ledger.json`, written when the fault is recorded, loaded at start, with the number floor and the rule for an untrusted file (SPEC 5.5). Release a minute only by verification after the fault (SPEC 5.5), at the commit of the repair that proves it.
+ - Add `published_state`, `published_feed_state` and `alerts_held_reason` to the status, on REST and WebSocket. **`contracts[].state` and `feed_state` keep their operational value.** Only the feed label and its tooltip read the new fields.
+@@ -88,3 +88,3 @@ Phase 2   P2-B -> P2-A -> P2-C -> P2-E -> P2-D -> P2-F -> soak -> P2-G
+ - **Memory of faults:** a fault, then a valid reply that omits the same minute. A rejected tick still blocks; a failed request is cleared only over the range the valid reply covers.
+-- The verdict disappears on a new generation, any state write, hub loss, unhealthy storage and restart.
++- The verdict disappears on a new generation, any state write, hub loss, unhealthy storage and restart. **Open obligations of contradicting evidence do not.**
+ - **Display exception:** it ends after 60 s, on a fault during the retry, on a state write, on another retry and on a new generation. Each end reaches the browser without an operational change.
+@@ -112,2 +112,22 @@ Phase 2   P2-B -> P2-A -> P2-C -> P2-E -> P2-D -> P2-F -> soak -> P2-G
+   This runs for each contradicting cause, in the single-contract and the batch path.
++- **A restart releases nothing.** Each start is a new process on the same data folder. The label is checked, not only the list of obligations: another quiet minute keeps the contract operationally `DEGRADED`, so a lost obligation would show as `LIVE`.
++
++| Step | 14:50 | 14:52 | Label |
++|---|---|---|---|
++| Both bars are stored and `COMPLETE`. Then a fault is recorded for both, **without** a `CORRUPTED` mark and with an orderly stop | Blocked | Blocked | — |
++| **Restart.** The first full pass gets a valid reply without both minutes and records `COMPLETE` again from the cache | Blocked | Blocked | `DEGRADED` |
++| A second restart, same reply | Blocked | Blocked | `DEGRADED` |
++| The reply contains 14:50, but the generation changes, a newer repair overlaps or the commit fails | Blocked | Blocked | Not `LIVE` |
++| The reply contains 14:50, but 14:50 is rejected again after the request | Blocked | Blocked | Not `LIVE` |
++| A later repair receives and commits 14:50 only | **Released** | Blocked | `DEGRADED` |
++| Restart, reply without 14:52 | Released | Blocked | `DEGRADED` |
++| A later repair receives and commits 14:52 | Released | **Released** | `LIVE` when no other condition blocks |
++
++  Further cases:
++  - The process is killed right after the fault, before any other task runs; and between the commit of the bar and the removal of the entry. The minute is still blocked.
++  - Repair numbers were issued but never committed before the kill. The first repair after the restart has a greater number than the fault.
++  - The ledger is missing, damaged, or could not be written before the kill. The past is unproven; quiet minutes in it stay blocked. While a write fails there is no verdict, and the write is tried again.
++  - First start without either file, and a restart without any fault: the same label as without the ledger.
++  - **Control:** the same main sequence with obligations held in memory only shows `LIVE` after the first restart. The test must fail there.
++  - The alert comparison below includes a restart with an open obligation.
+ - **Alerts with the real service:** the real alert service, scanner, outbox and dispatcher with a fake Telegram, on P1-A1 and on P1-A1 + P1-A2 with the same input. Equal: allow or block, close tag, outbox rows, the number, text and send cycle of messages, and their order per contract. The order between two contracts in one send cycle is not fixed on P1-A1 either and is not compared. At least one input is sent, and at least one **live** close, not only a recovered one, is blocked while the label shows `LIVE`.
+@@ -324,3 +344,3 @@ Four other tests failed once under parallel load and pass alone: `test_bug4_per_
+ | V-1a | Is the `1m` rule feasible without changing alerts? | Scratch spike of the v4 design, 23 replays | **Passed on prototype code** (Z-2 to Z-4) | — |
+-| V-1b | Does the P1-A2 candidate keep every guard and every alert decision? | Replays, alert parity and full suite on the candidate, including the real alert service with a fake Telegram; status by REST at start, complete and partial WebSocket status; indicator refresh on and off the pane with operational `DEGRADED` and displayed `LIVE`; end of the 60 s display exception; label-only message with an unresolved contract and a retry in flight, with an operational control; old `COMPLETE`, fault, omitted reply, then verification after the fault | P1-A2 acceptance | Packet does not land |
++| V-1b | Does the P1-A2 candidate keep every guard and every alert decision? | Replays, alert parity and full suite on the candidate, faults across a restart with real processes, including the real alert service with a fake Telegram; status by REST at start, complete and partial WebSocket status; indicator refresh on and off the pane with operational `DEGRADED` and displayed `LIVE`; end of the 60 s display exception; label-only message with an unresolved contract and a retry in flight, with an operational control; old `COMPLETE`, fault, omitted reply, then verification after the fault | P1-A2 acceptance | Packet does not land |
+ | V-2 | Can the scoped store check refuse `COMPLETE` without a bar? | Check exact committed spans under the commit guard, over the suite and the listed write paths | 0 unexplained refusals; boundary cases behave as today | Fix the caller, not the check |
+diff --git a/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md b/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md
+index 8325c1f..1e73d68 100644
+--- a/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md
++++ b/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md
+@@ -302,3 +302,3 @@ The published state is `LIVE` while the operational state is `DEGRADED` only if
+ 
+-**Verification after the fault.** Each obligation of the class *contradicting evidence* stores a **fault number**: the newest repair number that the store has issued when the fault is recorded. Repair numbers are the existing `fence_seq`. They only increase and continue after a restart (`publication.py:164-174`). An affected minute is released only if **one** repair meets all of these:
++**Verification after the fault.** Each obligation of the class *contradicting evidence* stores a **fault number**: the newest repair number that the store has issued when the fault is recorded. Repair numbers are the existing `fence_seq`. They only increase while the app runs (`publication.py:164-174`). After a restart, the start number is restored as defined under "The record survives a restart". An affected minute is released only if **one** repair meets all of these:
+ 
+@@ -313,5 +313,16 @@ The published state is `LIVE` while the operational state is `DEGRADED` only if
+ - Only proven minutes are released; the rest of the range stays open. A fault recorded while a repair is running stays open after it, because its number is not smaller than that repair's.
+-- Obligations survive a new generation and further retries. Age never releases them. If the time of a fault is unknown, the whole requested range is blocked.
++- Obligations survive a new generation, further retries and **a restart**. Age never releases them. If the time of a fault is unknown, the whole requested range is blocked.
+ - The equal path of 5.3 opens no repair and has no number, so it does not release an obligation.
+-- **No extra request is made.** If no later recovery pass brings the minute, the label shows the operational state, as today, until one does or the app restarts. After a restart, the label shows the operational state until a full pass has finished.
++- **No extra request is made.** If no later recovery pass brings the minute, the label shows the operational state, as today, until one does. **Neither a restart nor a finished full pass releases it.** If the provider never returns the minute, that contract's label keeps following the operational state for the rest of Phase 1. Alerts are not affected.
++
++**The record survives a restart.** Each open obligation of the class *contradicting evidence* is kept in a small file, `feed_fault_ledger.json`, next to `close_intent_journal.json`. An entry holds provider, mode, contract, cause, minute or range, and fault number.
++
++- **Written at once.** The entry is written to disk (temporary file, `fsync`, replace, as for the close journal, `LFS:1644-1706`) in the same step that records the fault, before any other task runs. This covers faults seen by the live path as well as by a repair. A minute that is already listed is written again only if its fault number rises.
++- **Released last.** An entry is removed only after the four conditions above are met and the bar is committed. If the app stops between the commit and the removal, the entry stays, and a later repair proves the minute again.
++- **Loaded before use.** Entries are loaded before the first repair and the first verdict, and again when a contract is added back. The verdict itself is still not stored.
++- **Order across the restart.** The coverage tables hold only the numbers of repairs that wrote something (`sqlite_store.py:1644-1658`), so the counter could restart below a stored fault number. At start it is raised to at least the highest fault number in the file. Every repair after the restart therefore has a greater number than every fault before it, and no repair from before the restart can still finish.
++- **If the file cannot be trusted, the past is unproven.** A second file, `feed_fault_ledger.created`, records that the ledger has been set up. If it exists and the ledger is missing or unreadable, every in-session minute from the start of the contract's first `1m` request up to this start becomes an obligation with cause *unknown*. The new ledger lists them before any verdict, and each one is released only by the four conditions.
++- **If a write fails,** no verdict is given until a write succeeds; it is tried again on every watchdog tick. The outdated ledger is removed at once, so that a restart in this state falls under the rule above.
++- *Reply not usable* is not stored. It says nothing about a minute, and after a restart the first full pass needs its own valid reply for every range it requests.
++- Nothing operational reads either file: no alert, close tag, write, retry, request range or fence.
+ 
+@@ -609,2 +620,3 @@ Health flags are re-probed with the same backoff. Writes reopen only after all o
+ | Published state and its verdict | Never stored | None |
++| `feed_fault_ledger.json` and `.created` | Ignored | Remove both when reverting P1-A2, so that a later installation starts as a first one. A data restore takes both from the same backup as `metadata.db` |
+ | Activated calendar version | Ignored; old boundaries are computed | Data restore (section 9) |

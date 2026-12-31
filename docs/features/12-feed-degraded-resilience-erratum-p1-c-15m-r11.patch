@@ -1,0 +1,85 @@
+Erratum P1-C revision 11 to Feature 12 SPEC/PLAN v4.1: a list of contracts that was rebuilt after a loss is open until the Owner closes it
+Finding of the review of revision 10: PC-PKT-001, recovery of a lost restore inventory (S1). The rollback check uses the same rule.
+Kept: everything else of revisions 5 to 10, and the Owner's operating terms.
+Owner decision, 2026-12-31: after a data restore, contracts stay refused until the Owner confirms the start.
+Baseline: main@ebd6a1d5a8fedf930a6e337b6b39e124c1800391
+Status: CANDIDATE. Needs the reviewer's confirmation AND the Owner's approval of this text.
+Implementation is NOT authorized. Apply AFTER revisions 5, 6, 7, 8, 9 and 10, on a copy of v4.1:
+  r5  5c221520cb22764d474d6b84e933408e9f37264d40dd7c3eca73824f88460d7c
+  r6  d3d0471e51ca822b5ce97a23c7738662d3136eeb2e43d4b4917fde8b1d2cdbc5
+  r7  9ac2730399e6fde38546ce5ceab588931d66217ef3c73a89744d40712709fa46
+  r8  3206916aae44501cb86ff3e9b40d5c5f7a5a291e2b93edf75d64239a71fb8a46
+  r9  fa12e8830995f69c8164af4e8e0716edc0676dba62726e110b2b2b28cfd69d74
+  r10  e60e4240d0b74f409945d1f0605848bf937b3021a962a94c766d12efbad2795b
+
+Before (v4.1 with revisions 5 to 10, SHA-256):
+  12-feed-degraded-resilience-spec-v4.1.md  8cc8978c621e86c2bb5d78e21bc4cd3a9fb2753f75621bd67f5ef98905be66ad
+  12-feed-degraded-resilience-plan-v4.1.md  6f81282cfc079935fa9ef66e9ba1dc6528ca5183fc62207faf3ca71170db6e5a
+After this patch (SHA-256):
+  12-feed-degraded-resilience-spec-v4.1.md  7fe8bdd098f2aea125728f86216e32baf794c5f6d4e660cd5fa1876aa9935fd7
+  12-feed-degraded-resilience-plan-v4.1.md  7416c53c49ca20b47cae42828dcc798bf09ac9b82c7170311b33ce245d074727
+
+--- a/docs/features/12-feed-degraded-resilience-spec-v4.1.md
++++ b/docs/features/12-feed-degraded-resilience-spec-v4.1.md
+@@ -465,18 +465,24 @@
+ 
+ *After a data restore, the Owner confirms the start* (**decision of 2026-12-31**). This holds for **every** restore, also if nothing was activated since the backup and every origin survived. The state of a restore is recorded **outside** the replaced files, before the first of them changes.
+ 
+-*The restore record* is a file next to the data folder, `<data folder>.feed_restore.json`, like the marker of section 9. It has an ID of this restore, a state, the affected keys with the earliest known start of each, and the confirmed ones with their date. Each change is a new file, flushed and renamed.
++*The restore record* is a file next to the data folder, `<data folder>.feed_restore.json`, like the marker of section 9. It has an ID of this restore, a state, the affected keys with the earliest known start of each, whether the list is closed and each start is certain (below), and the confirmed ones with their date. Each change is a new file, flushed and renamed.
+ 
+ | Step, with the app stopped | Command | State afterwards |
+ |---|---|---|
+ | 1 | `begin` lists every key of the current data: origins, marker, stored bars of any timeframe, coverage, fences, journal. It keeps the earliest known start of each: origins, marker entries, and every start that the Owner confirmed before. It writes the record. **No file of the data folder is replaced before this has returned** | `REPLACING` |
+ | 2 | The files are replaced by the procedure of section 10 | `REPLACING` |
+ | 3 | `seal` adds the keys and starts of the restored data to the list. It never takes a key away and never makes a start later. Then it writes the ID to the marker, and in one transaction to the database: the ID to table `feed_scan_restore`, which has one row, and one row for each affected key, without a date, to table `feed_scan_ack` | `CONFIRMING` |
+-| 4 | `list` shows the affected keys. `confirm` takes keys and a date | `CONFIRMING`, then `DONE` when no affected key is left |
++| 4 | `list` shows the affected keys. `confirm` takes keys and a date | `CONFIRMING`, then `DONE` when the list is closed and no affected key is left |
+ 
+ - **The restore ID stands in three places:** the record, the marker and the database. **None of them has an ID:** no restore ever took place, and the ordinary startup applies. **In every other case all three must have the same ID,** and the keys in the record and in `feed_scan_ack` must be the same. If one place is missing, or has an older or another ID or list, every key is *restored* until the Owner has gone through `begin --found`. This rule comes before all others, also if every origin and marker entry agrees, and also after `DONE`. Only the exception for expired contracts stays (above). The state `DONE` alone proves nothing.
+ - **While `REPLACING`,** every key is *unknown*, the feed writes nothing, and the reason is `restore_in_progress`. An unreadable record has the same effect.
+-- **Affected** is every key in the list that is not expired, tracked or not. If the old data could not be read, the list is not complete. Then every key that is not confirmed is *restored*, until the Owner states with `confirm --no-other-keys` that nothing else was active.
++- **Affected** is every key in the list that is not expired, tracked or not.
++- **The list is closed or open.** `begin` writes a closed list only if all of this holds before any file is replaced: every source could be read completely; the three places agree, or none has an ID; database and marker have the same keys and origins, apart from entries that are only *planned*; no key is *lost*; and the list of the earlier record, if there is one, was closed. **In every other case the list is open, and always after `begin --found`.**
++  - Rows of `feed_scan_ack` only add keys and starts. **They never close a list,** also if they look complete, or if marker and database have the same ID: the newest restore can have known more.
++  - An open list stays open through a kill, `seal`, every confirmation and every later restore. A new ID does not close it.
++  - While it is open, **every** key that is not confirmed is *restored*, also one that no source shows. A key does not become *new* because the shown ones are confirmed.
++  - Only the Owner closes it, with `confirm --no-other-keys`. A key that is missing is named before with `confirm --add-key`: first in the record, then in the database. If this is interrupted, the lists differ, every key is refused, and the same command finishes it.
++- **A start is certain or not.** It is certain if `begin` took it into a closed list from complete sources, or if the Owner has confirmed it. In an open list an earlier start can be lost with the record, so every other start is uncertain. It stays uncertain in later restores, and closing the list does not change that. For an uncertain start `confirm` needs `--no-earlier-start` for each key: the Owner states that the key needs no earlier start than the given date. Without it the command refuses and changes nothing.
+ - **`list`** changes nothing. It shows for each key: its class, each known origin and where it comes from, the first and last closed bar of **every** native timeframe, and the latest permitted date. A key without a stored `15m` bar, or without any stored bar, is listed like the others.
+ - **The latest permitted date** is the earliest of: the origin in the database and in the marker; the earliest known start in the record; every start in `feed_scan_ack`, also of an earlier restore; the start of the earliest P1-C record that is left (floor, proof row, fence with a P1-C reason, journal entry). If none of these exists, it is the session 14 days before the earliest of the last closed bars of the native timeframes, because an activation after the backup could have reached back that far. If there is no bar either, the key stays refused until the Owner confirms with `--fresh` that it starts without history. Older ranges with another reason keep their own rows and refuse on their own.
+ - The command refuses a later date, a date that is not the start of a session, and one in the future. It has no default. It never changes a valid origin, a bar, coverage or a fence, and does nothing for an expired contract.
+@@ -489,9 +495,9 @@
+   **It counts only if the record and the database have the same ID, key and date.** After a kill in between, the key is still refused, and the same command finishes it.
+ - **It releases nothing.** The key becomes *known*. It stays refused until the scan from the earlier of origin and confirmed date, and the rows of S5, are committed. Other keys wait for their own confirmation.
+ - **A second restore,** during the first or after it, gets a new ID. Its list takes over all keys and the earliest start of each, also one that the Owner confirmed earlier than the origin. **The start is kept as a limit for the date, not as a permission:** no earlier confirmation counts.
+-- **A state found without a restore** (*lost*, or *restored* by the marker or by the three places) is confirmed in the same way. If the record is lost, the rows of `feed_scan_ack` for the ID of the database give the list. If they are missing too, the list is not complete. `begin --found` writes the record without a replacement of files and runs `seal` at once. After a kill in between, `seal` is run again.
++- **A state found without a restore** (*lost*, or *restored* by the marker or by the three places) is confirmed in the same way. `begin --found` unites the keys and the earliest starts of all sources that are left: record, marker, origins, and all rows of `feed_scan_ack`, also those of older restores. The list is open. `list` names the sources that are missing or do not agree. `begin --found` writes the record without a replacement of files and runs `seal` at once. After a kill in between, `seal` is run again.
+ - The record stays when it is `DONE`. The next `begin` replaces it.
+-- **Limits.** The app cannot see a loss that leaves no witness. (1) The record is lost after files were replaced and before `seal` wrote the ID to the marker, and neither the marker nor the database has an ID. (2) Someone replaces files without this procedure, and all three places and the origins still agree. The runbook forbids both, and `seal` refuses if there is no record. Where the data folder is a mount point (Docker), the file next to it does not survive a new container; `begin` refuses there, as the command of section 9 does.
++- **Limits.** The app cannot see a loss that leaves no witness. (1) The record is lost, or replaced by an older one, after files were replaced and before `seal` wrote the ID to the marker, and all places that are left agree as if there had been no newer restore. (2) Someone replaces files without this procedure, and all three places and the origins still agree. The runbook forbids both, and `seal` refuses if there is no record. Where the data folder is a mount point (Docker), the file next to it does not survive a new container; `begin` refuses there, as the command of section 9 does.
+ 
+ *The scan.*
+ - **Settled** means: native `15m`, trusted (N1). Native `5m`, trusted or `confirmed_empty`. Derived, current (N8). `1m`, a stored closed bar with `COMPLETE`, or a `PROVIDER_GAP` that the existing `1m` rules recorded from a valid reply. `1d`, a stored closed bar with `COMPLETE`. **A bucket that an entry of the write journal overlaps is not settled, whatever its coverage says** (S4, *acceptance*). If it cannot be determined, the bucket is not settled.
+@@ -1013,7 +1019,7 @@
+ | `native_15m_unproven` and `native_15m_source` fences | Treated as any finite fence | Counted like `storage_reopen`; see "Fences before reverting" |
+ | `native_15m_state` | Ignored | The old build does not record when trust ends, so the revert also deletes this table and the `15m` row of `feed_scan_floor`. A later P1-C start proves the window again |
+ | Finite entries of the write journal | Turned into a `journal_close_intent` fence, which the old recovery removes if it finds `COMPLETE`. A refused close would then be trusted | The rollback check refuses the revert while one is left, or if the journal cannot be read |
+-| `feed_scan_origin`, `feed_scan_ack`, `feed_scan_restore`, `feed_scan.created`, the restore record, and the `5m` rows of `feed_scan_floor` | Ignored. **The old build would also ignore an open restore.** The rollback check refuses the revert unless the three places of the restore ID agree and every affected key is confirmed, by the rule of 5.4.2, S1 | They stay. The old build neither reads nor changes them. A later P1-C start searches from the same origin, so the time in the old build is covered |
++| `feed_scan_origin`, `feed_scan_ack`, `feed_scan_restore`, `feed_scan.created`, the restore record, and the `5m` rows of `feed_scan_floor` | Ignored. **The old build would also ignore an open restore.** The rollback check refuses the revert unless the three places of the restore ID agree the list is closed, and every affected key is confirmed, by the rule of 5.4.2, S1 | They stay. The old build neither reads nor changes them. A later P1-C start searches from the same origin, so the time in the old build is covered |
+ | `confirmed_empty` reason on a `PROVIDER_GAP` row | Reason ignored | None |
+ | Published state and its verdict | Never stored | None |
+ | `feed_fault_ledger.json` and `.created` | Ignored | When reverting P1-A2, and after a data restore, remove the ledger and **keep** `.created`. Faults from the time in between are unknown, so a later start treats the past as unproven |
+--- a/docs/features/12-feed-degraded-resilience-plan-v4.1.md
++++ b/docs/features/12-feed-degraded-resilience-plan-v4.1.md
+@@ -234,6 +234,10 @@
+       - A key with `1m`, `5m` and `1d` bars but no `15m` bar; a key whose data the restore removed; unreadable old data, so the list is not complete; a key without any record. An expired key: nothing is changed, its fences still refuse, and history is readable after the complete read.
+       - `list` changes no byte. `confirm` refuses a date after the latest permitted one, one that is no session start, one in the future, and a wrong restore ID. A valid origin is never changed. The scan starts at the earlier of origin and confirmed date.
+       - **A place of the ID is lost.** `A` is confirmed, `B` is not, and all origins and marker entries agree. Then the record is removed, replaced by the one of an earlier restore, or gets another list; the same for the marker and the database; and again after `DONE`. Every key is refused by alert permission, release and the real `ChartContextService`. `begin --found` then leads to a complete confirmation. An installation without any restore starts as usual.
++      - **The list is open after a loss.** Restore R1 of `A` and `B` is finished, and database and marker are saved. Then `LATE` is activated. R2 begins with this backup, writes its ID to the marker, and is killed before it writes the database. The record is removed. `begin --found` shows only `A` and `B`. Both are confirmed. **`LATE` is still refused** by alert permission, release, the real `ChartContextService` and the rollback check, also after a restart and after one more restore. Then the Owner adds and confirms it, closes the list, and everything is usable.
++        - The same if the record is lost before `seal` and marker and database both say R1; if record and marker are lost; with a kill after each write of `--add-key` and `--no-other-keys`.
++        - A start that only the lost record knew: without `--no-earlier-start` the key stays refused, also in the next restore. With an earlier date the scan starts there.
++        - **Control:** an ordinary restore with complete sources has a closed list and needs neither statement. After it, a contract that was never seen is *new*.
+       - **A marker entry with another origin.** Without `--repair-marker` nothing changes. With it, the origin of the database stays, the earlier value limits the date, and a kill after each write is repeated to the end.
+       - **An earlier start.** The first restore was confirmed with a date before the origin. After a second restore from a backup without that confirmation, the key is refused, a later date is refused, and the scan starts at the earlier date.
+     - A write in progress when storage fails; a kill before the flag, during the scan and after the row; the scan run twice.

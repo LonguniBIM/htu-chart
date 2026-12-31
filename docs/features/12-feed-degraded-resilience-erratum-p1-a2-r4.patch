@@ -1,0 +1,91 @@
+Erratum P1-A2, revision 4, to Feature 12 SPEC/PLAN v4: Owner decision O-7 on the double storage failure
+Finding: post-fault release, stale readable ledger (scoped review of revision 3). No other finding is changed.
+Baseline: main@ebd6a1d5a8fedf930a6e337b6b39e124c1800391
+Status: CANDIDATE for scoped design review of P1-A2. Implementation is NOT authorized.
+
+Owner decision of 2026-12-30, O-7: the strict guarantee is relaxed for one case. The write of a fault fails,
+the removal of the old ledger fails too, and the app stops before a retry succeeds. Label only.
+
+Apply order from the repository root, on SPEC/PLAN v4:
+  1. 12-feed-degraded-resilience-erratum-p1-a2.patch     b147d20ffa0ca97a5a8f1e90187f7c47ed3d0cb34b19911852337458d7ec6834
+  2. 12-feed-degraded-resilience-erratum-p1-a2-r2.patch  15c8471d3a84b395d8b9cfaa75111083c5a9a2c05ee55acfae9ffffa3be2107d
+  3. 12-feed-degraded-resilience-erratum-p1-a2-r3.patch  d5f9aa104f9532c9d07ca4992eb4e8426f9eda563d9e71103951686c885fa156
+  4. this file
+Command: git -c core.autocrlf=false apply <file>
+
+Base documents, v4 + 1 + 2 + 3 (SHA-256):
+  12-feed-degraded-resilience-spec-candidate-v4.md  8a6779805ebc867a6d4bc007ffc4b551e3258e462bd05ce9e86a53462c63c690
+  12-feed-degraded-resilience-plan-candidate-v4.md  afa00f85ad1581c49e8373b8d7ab44a1f34f7d639f1800af4790346faed89323
+Result (SHA-256):
+  12-feed-degraded-resilience-spec-candidate-v4.md  ee7d905b3fecb07edc316649e243e2bee6214edf505c6d9b4393ae43d1515f9d
+  12-feed-degraded-resilience-plan-candidate-v4.md  e4311e250a5f1a2b50f4a9211ffdcbaa9160d921bcdc4925eb1603137c56f260
+Result with the approved P1-A1 patch also applied, at any point (SHA-256):
+  12-feed-degraded-resilience-spec-candidate-v4.md  f63273633b9a4da3abd9fdb744f046f7ea797d8e611d72449dd75e7ae763fd0a
+  12-feed-degraded-resilience-plan-candidate-v4.md  2503b1ee715930aec14f86e9d9dfae3c1e5c9ec8191a09a2e8778e7ca623c2a3
+Dependency: P1-A1 must be merged before P1-A2 enters the main branch. No P1-A1 clause is changed.
+
+Changed clauses:
+  SPEC, Owner decisions   New row O-7
+  SPEC 5.5   "The record survives a restart": exception O-7; an untrusted ledger covers all stored earlier minutes
+  SPEC 10    The ledger is untrusted after a revert and after a data restore
+  PLAN       P1-A2 Accept: double failure, older minute, revert and restore; Appendix B V-1b
+
+diff --git a/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md b/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md
+index 6c0370e..ad48748 100644
+--- a/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md
++++ b/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md
+@@ -35,3 +35,3 @@ Phase 2   P2-B -> P2-A -> P2-C -> P2-E -> P2-D -> P2-F -> soak -> P2-G
+ | P1-A1 | DR-001, 007, 008 | — | — | V-2, V-3a, five F03 tests unchanged | — |
+-| P1-A2 | DR-007, NEW-004 | P1-A1 | V-1a: done, new design (Z-2 to Z-4) | V-1b | O-2, O-6 approved |
++| P1-A2 | DR-007, NEW-004 | P1-A1 | V-1a: done, new design (Z-2 to Z-4) | V-1b | O-2, O-6, O-7 approved |
+ | P1-C | DR-004, 007 | P1-A1 | — | V-3b | O-1 approved |
+@@ -74,3 +74,3 @@ Phase 2   P2-B -> P2-A -> P2-C -> P2-E -> P2-D -> P2-F -> soak -> P2-G
+ 
+-### P1-A2 — The published state ignores quiet `1m` minutes **[O-2, O-6]**
++### P1-A2 — The published state ignores quiet `1m` minutes **[O-2, O-6, O-7]**
+ **Scope:** SPEC 5.5 only.
+@@ -128,3 +128,4 @@ Phase 2   P2-B -> P2-A -> P2-C -> P2-E -> P2-D -> P2-F -> soak -> P2-G
+   - Repair numbers were issued but never committed before the kill. The first repair after the restart has a greater number than the fault.
+-  - The ledger is missing, damaged, or could not be written before the kill. The past is unproven; quiet minutes in it stay blocked. While a write fails there is no verdict, and the write is tried again.
++  - The ledger is missing, damaged, or could not be written before the kill. The past is unproven; quiet minutes in it stay blocked. This includes a minute that is older than the range of the first request. While a write fails there is no verdict, and the write is tried again on each watchdog tick.
++  - After a revert and a later installation, and after a data restore, the past is unproven as well.
+   - First start without either file, and a restart without any fault: the same label as without the ledger.
+@@ -132,2 +133,13 @@ Phase 2   P2-B -> P2-A -> P2-C -> P2-E -> P2-D -> P2-F -> soak -> P2-G
+   - The alert comparison below includes a restart with an open obligation.
++- **Double failure [O-7].** Start with a valid old ledger. Record a fault on a minute that is `COMPLETE`, while the disk refuses both the write and the removal of the ledger:
++
++| Then | Expected |
++|---|---|
++| The app keeps running | Fault open in memory, no verdict, both errors logged |
++| The disk works again before the stop; next watchdog tick; kill; restart; reply without the minute | Ledger holds the fault. Minute blocked, label not `LIVE` |
++| **Kill before a retry succeeds;** restart; reply without the minute, `COMPLETE` again from the cache | **Accepted:** the label may show `LIVE`. The operational state is `DEGRADED` as on P1-A1 |
++| Same case, compared with P1-A1 on the same input, with the real alert service and a fake Telegram | Equal: operational state, permission, close tags, alert decisions, outbox rows, messages per contract and REST calls |
++| A new fault after that restart, with a working disk | Recorded and blocked as usual |
++
++  The test records the label in the third row as the accepted result. It fails if the label is wrong in any other row, or if anything operational differs.
+ - **Alerts with the real service:** the real alert service, scanner, outbox and dispatcher with a fake Telegram, on P1-A1 and on P1-A1 + P1-A2 with the same input. Equal: allow or block, close tag, outbox rows, the number, text and send cycle of messages, and their order per contract. The order between two contracts in one send cycle is not fixed on P1-A1 either and is not compared. At least one input is sent, and at least one **live** close, not only a recovered one, is blocked while the label shows `LIVE`.
+@@ -344,3 +356,3 @@ Four other tests failed once under parallel load and pass alone: `test_bug4_per_
+ | V-1a | Is the `1m` rule feasible without changing alerts? | Scratch spike of the v4 design, 23 replays | **Passed on prototype code** (Z-2 to Z-4) | — |
+-| V-1b | Does the P1-A2 candidate keep every guard and every alert decision? | Replays, alert parity and full suite on the candidate, faults across a restart with real processes, including the real alert service with a fake Telegram; status by REST at start, complete and partial WebSocket status; indicator refresh on and off the pane with operational `DEGRADED` and displayed `LIVE`; end of the 60 s display exception; label-only message with an unresolved contract and a retry in flight, with an operational control; old `COMPLETE`, fault, omitted reply, then verification after the fault | P1-A2 acceptance | Packet does not land |
++| V-1b | Does the P1-A2 candidate keep every guard and every alert decision? | Replays, alert parity and full suite on the candidate, faults across a restart with real processes, the double failure of O-7, including the real alert service with a fake Telegram; status by REST at start, complete and partial WebSocket status; indicator refresh on and off the pane with operational `DEGRADED` and displayed `LIVE`; end of the 60 s display exception; label-only message with an unresolved contract and a retry in flight, with an operational control; old `COMPLETE`, fault, omitted reply, then verification after the fault | P1-A2 acceptance | Packet does not land |
+ | V-2 | Can the scoped store check refuse `COMPLETE` without a bar? | Check exact committed spans under the commit guard, over the suite and the listed write paths | 0 unexplained refusals; boundary cases behave as today | Fix the caller, not the check |
+diff --git a/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md b/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md
+index 1e73d68..7ca3e52 100644
+--- a/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md
++++ b/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md
+@@ -55,2 +55,3 @@ Approved later on 2026-12-30, after the counter-review:
+ | O-6 | Phase 1 keeps today's alert condition, even when P1-A2 lets a contract show `LIVE`. A close that today is blocked, or tagged `SUPPRESSED` or `RECOVERED_HISTORICAL`, is still treated that way, and sending works as before. The comparison is P1-A1 against P1-A1 + P1-A2 on the same data. P1-A1 does not wait for P1-A2 or Phase 2. |
++| O-7 | **Accepted exception for P1-A2, label only.** If the disk refuses both the write of a fault to the ledger and the removal of the old ledger, and the app stops before a retry succeeds, that fault may be lost. After the restart the label may then show `LIVE` although the minute was never verified. A forced stop alone does not make the ledger untrusted. Alerts and operation are not affected (SPEC 5.5). |
+ 
+@@ -323,4 +324,5 @@ The published state is `LIVE` while the operational state is `DEGRADED` only if
+ - **Order across the restart.** The coverage tables hold only the numbers of repairs that wrote something (`sqlite_store.py:1644-1658`), so the counter could restart below a stored fault number. At start it is raised to at least the highest fault number in the file. Every repair after the restart therefore has a greater number than every fault before it, and no repair from before the restart can still finish.
+-- **If the file cannot be trusted, the past is unproven.** A second file, `feed_fault_ledger.created`, records that the ledger has been set up. If it exists and the ledger is missing or unreadable, every in-session minute from the start of the contract's first `1m` request up to this start becomes an obligation with cause *unknown*. The new ledger lists them before any verdict, and each one is released only by the four conditions.
++- **If the file cannot be trusted, the past is unproven.** A second file, `feed_fault_ledger.created`, records that the ledger has been set up. If it exists and the ledger is missing or unreadable, **every** in-session minute from the contract's oldest stored `1m` coverage up to this start becomes an obligation with cause *unknown*, also outside the range of the first request. The new ledger lists them before any verdict, and each one is released only by the four conditions. In practice the label then follows the operational state for the rest of Phase 1.
+ - **If a write fails,** no verdict is given until a write succeeds; it is tried again on every watchdog tick. The outdated ledger is removed at once, so that a restart in this state falls under the rule above.
++- **Accepted exception [O-7].** All three must happen: the write fails, the removal fails too, and the app stops before a retry succeeds. The old ledger then looks valid at the next start, and the fault is unknown. No other loss of a recorded fault is accepted. While the app is still running, the fault stays in memory and there is no verdict. The failed write and the failed removal are both logged as errors.
+ - *Reply not usable* is not stored. It says nothing about a minute, and after a restart the first full pass needs its own valid reply for every range it requests.
+@@ -620,3 +622,3 @@ Health flags are re-probed with the same backoff. Writes reopen only after all o
+ | Published state and its verdict | Never stored | None |
+-| `feed_fault_ledger.json` and `.created` | Ignored | Remove both when reverting P1-A2, so that a later installation starts as a first one. A data restore takes both from the same backup as `metadata.db` |
++| `feed_fault_ledger.json` and `.created` | Ignored | When reverting P1-A2, and after a data restore, remove the ledger and **keep** `.created`. Faults from the time in between are unknown, so a later start treats the past as unproven |
+ | Activated calendar version | Ignored; old boundaries are computed | Data restore (section 9) |

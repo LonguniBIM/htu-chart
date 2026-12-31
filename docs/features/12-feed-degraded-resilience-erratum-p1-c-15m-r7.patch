@@ -1,0 +1,320 @@
+Erratum P1-C revision 7 to Feature 12 SPEC/PLAN v4.1: origin, handoff, open part and interruption
+Findings: PC-PKT-001 (S1) and FIX-END (S2, S4, S5) of the review of revision 6, and the Phase 1 wording of STUCK.
+Kept: S3 except one sentence, N1 to N9 except the references needed here, the 60 s and 240 s limits,
+the canonical end, and the Owner's operating terms.
+New Owner decision, 2026-12-31: after an interruption, alerts and R04 are both refused until the bucket is proven.
+Baseline: main@ebd6a1d5a8fedf930a6e337b6b39e124c1800391
+Status: CANDIDATE. Needs the reviewer's confirmation AND the Owner's approval of this text.
+Implementation is NOT authorized. Apply AFTER 12-feed-degraded-resilience-erratum-p1-c-15m-r5.patch
+(SHA-256 5c221520cb22764d474d6b84e933408e9f37264d40dd7c3eca73824f88460d7c) and -r6.patch
+(SHA-256 d3d0471e51ca822b5ce97a23c7738662d3136eeb2e43d4b4917fde8b1d2cdbc5), on a copy of v4.1.
+
+Before (v4.1 with revisions 5 and 6, SHA-256):
+  12-feed-degraded-resilience-spec-v4.1.md  2aedca1153a3800a8a70dad67344e03892147d93fe6cd96bdc16f064f4e268d5
+  12-feed-degraded-resilience-plan-v4.1.md  e2ddf97841322509641ccc3c6ad3657410f95e4b4a45d8d016474c499f9837fd
+After this patch (SHA-256):
+  12-feed-degraded-resilience-spec-v4.1.md  d1b10383c941096e2ebe7439bcb58473a98ac539352f00c96dfb04f4129cc70a
+  12-feed-degraded-resilience-plan-v4.1.md  bd2c3fadcd0a87ac7233b21a60da89a6ba6494ac23206b9733bd95b148c36f4c
+
+--- a/docs/features/12-feed-degraded-resilience-spec-v4.1.md
++++ b/docs/features/12-feed-degraded-resilience-spec-v4.1.md
+@@ -251,11 +251,11 @@
+ | Coverage `CORRUPTED`, including `repair_in_progress` | Its range | Row `REPAIRING` |
+ | Expected native bucket after the scan floor that is not trusted (below) | That bucket | Added by the watermark scan (5.1) |
+ 
+-- **Phase 1 has no settlement table and needs none,** except the small proof table for native `15m` (5.4.1). The last row covers closes that were never recorded, because it comes from the calendar and not from the lost event.
++- **Phase 1 has no settlement table and needs none,** except the small proof table for native `15m` (5.4.1), the floors and the recorded origin of each contract (5.4.2, S1). The last row covers closes that were never recorded, because it comes from the calendar and not from the lost event.
+ - **Trusted** means `COMPLETE` coverage **and** a stored closed bar, both checked. `COMPLETE` without a bar is not trusted, and neither is `PROVIDER_GAP`. The only other settled case is a `5m` bucket whose `PROVIDER_GAP` row carries the reason `confirmed_empty`, written after a valid reply that also contains a later bar.
+-- **Scan floor.** Native `5m` and native `15m` each have a durable floor for each contract. The other timeframes have none; their range comes from 5.4.2. A floor starts at the earliest session of the last 14 days when P1-C first runs; older history is reported by P1-B. After that it only moves forward, over trusted buckets. The first run also covers these 14 days, so contracts stay `DEGRADED` until it ends; the time is measured first (PLAN P1-C). **There is no time limit on the scan:** after an outage of any length it starts at the floor.
++- **Scan floor.** Native `5m` and native `15m` each have a durable floor for each contract. The other timeframes have none; their range comes from 5.4.2. A floor starts at the earliest session of the last 14 days when P1-C first runs; older history is reported by P1-B. After that it only moves forward, over trusted buckets. The first run also covers these 14 days, so contracts stay `DEGRADED` until it ends; the time is measured first (PLAN P1-C). **There is no time limit on the scan:** after an outage of any length, the range of `storage_reopen` is searched from the recorded origin of the contract (5.4.2, S1).
+ - **Bounded work.** Before writes reopen, one finite fence with reason `storage_reopen` per contract and timeframe covers the range of 5.4.2. Each pass settles at most two sessions per contract and timeframe, oldest first, then shortens the fence. For native `5m` and `15m` the floor moves in the same transaction. Until the fence is gone the contract stays `DEGRADED` with reason `backfill_after_outage` and the remaining range.
+-- If the provider no longer has the data, the range stays fenced and becomes `STUCK`. Only the Owner can accept it as an exclusion.
++- If the provider no longer has the data, the range stays fenced. In Phase 1 the contract stays `DEGRADED` with that reason until the Owner decides. The state `STUCK` exists only in Phase 2.
+ - The conversion is repeatable: running it twice gives the same rows.
+ 
+ One shared function decides eligibility for every retirement, repair and backfill route. It rejects any contract for which `is_contract_definitely_expired` is true, and any untracked contract.
+@@ -285,7 +285,7 @@
+ - **Floor.** The durable scan floor of 5.4 also applies to `15m` and is stored beside the table, one value per contract.
+   - It starts at the earliest session of the last 14 days, when P1-C first runs or a contract is first tracked.
+   - It moves forward only over a continuous run of trusted buckets, in the transaction that ends discovery or removes their fence (N7). If all are trusted, it is the end of the newest due bucket.
+-  - A missing row never moves it. A restart reads it back. If the value is lost, it is set again to the start rule or to the oldest row, whichever is earlier.
++  - A missing row never moves it. A restart reads it back. If the value is lost or not valid, it is set again to the recorded origin of the contract (5.4.2, S1). If the origin is lost too, the contract stays refused.
+ - **Window.** From the earlier of the floor and 14 days ago, up to the newest due bucket (N6). After an outage of any length it therefore starts at the floor.
+ - **Check.** Expected buckets come from the canonical calendar, with early closes. They are compared with the table, the stored bars and coverage, one session at a time, oldest first. The derived check (N8) follows.
+ - **Covering fence.** Before the first read, one fence with reason `native_15m_unproven` is written for the whole window, without a bucket in grace (N4). When discovery ends, the protected removal (N7) replaces it, in one transaction, by the exact fences of N4.
+@@ -305,14 +305,14 @@
+ *The cut-off decides whether a contract may be used.* It needs no SQLite, no timer and no running task. For each contract and mode (`live_mode`), memory holds:
+ - `present_through`: up to here, every expected bucket has a stored closed bar or a **committed** fence;
+ - `frontier`: up to here, every expected bucket is trusted, or has a **committed** native fence, and every derived bucket that ends there is current, has a **committed** fence, or cannot be judged yet because a source has its own fence (N8);
+-- `holds`: one entry for each write that is about to add a protected fence (N7), set a row to `UNPROVEN`, or make coverage defective where N1 or N8 then requires a fence. The entry is made **before** the write waits for any lock, and is removed only **after** its commit;
++- `holds`: one entry for each write that is about to add a protected fence (N7), set a row to `UNPROVEN`, or make coverage defective where N1 or N8 then requires a fence. The entry is made **before** the write waits for any lock, and is removed only **after** its commit. An interruption of an open bucket makes an entry of its own (5.4.2, S5);
+ - `version`: the **decision version**. It changes each time a hold starts and each time one ends.
+ 
+ The contract is **refused** if one of these is true at the time of the question:
+ 
+ | Condition | Meaning |
+ |---|---|
+-| Nothing is in memory yet | Start of the app, or a newly tracked contract |
++| Nothing is in memory yet | Start of the app, or a newly tracked contract. This includes every contract and mode with a recorded origin until the startup steps of 5.4.2, S5, have ended |
+ | `holds` is not empty | A contradiction or a fence is not durable yet |
+ | `present_through` is before the end of the last expected bucket that ended 60 s ago or earlier | A bar is missing and no fence is committed |
+ | `frontier` is before the end of the last expected bucket that ended 240 s ago or earlier | A bucket is unconfirmed and no fence is committed |
+@@ -336,7 +336,7 @@
+ - **Why this is enough.** If the reader noted `version` before the hold started, `version` has moved. If it did so during the hold, it is refused. If it did so after the hold ended, the fence was already committed, and the reader's own later SQLite read sees it.
+ - **Every such write takes the hold.** The store does it around the transaction, in the methods that write these fences, rows and coverage, so that no caller can leave it out. This includes writes that only change coverage, and fences of derived bars.
+ - **A failed write keeps its hold.** It ends when a later write commits a fence over the same range, or when the range is freshly proven. That also moves `version`.
+-- **The limits stay the same.** The hold for a missing bar starts at 60 s and the hold for the deadline fence at 240 s, when these writes start, not earlier. Removing a fence and writing a proof take no hold.
++- **The limits stay the same.** The hold for a missing bar starts at 60 s and the hold for the deadline fence at 240 s, when these writes start, not earlier. A **known** interruption is a different case with its own hold and fence at once (5.4.2, S5). Removing a fence and writing a proof take no hold.
+ - **The number is never used twice.** Values come from one counter of the process, and the entry stays when a contract is no longer tracked. Journal epoch and `version` only grow, so their sum is equal only if neither has moved. `R04` needs no new comparison.
+ - **Contracts and modes that the feed does not track** have no live check, so the time limits do not apply to `R04` there. Holds and `version` do.
+ - **Lock.** The values of a contract are read and changed together under one small lock. It is always taken last, after the quality lock, SQLite, the scoped stamp and the journal, and nothing is awaited or locked inside it.
+@@ -373,7 +373,7 @@
+ - The table shows a native fence. A derived fence has the longer list of N8.
+ - Only proven buckets leave a fence. The rest keeps the same reason under a new ID. A fence written after step 1 stays.
+ - **Before a native fence is removed,** every closed derived bucket that contains one of its buckets is current, or has its own fence (N8).
+-- Time without an expected bucket needs no proof. It is dropped when no unproven bucket is left beside it. The open bucket in a `storage_reopen` fence follows 5.4.2, S4, for `15m` as well.
++- Time without an expected bucket needs no proof. It is dropped when no unproven bucket is left beside it. The open bucket in a `storage_reopen` fence follows 5.4.2, S4, for `15m` as well, through its own entry of the store.
+ - `unknown_floor` and `unreadable_journal` markers are unchanged.
+ 
+ **N8. Derived bars follow.** This covers `45m`, `1h`, `135m`, `4h` and `405m`.
+@@ -426,30 +426,48 @@
+ 
+ **Permanent omission.** A bucket that REST never returns keeps its contract blocked, also when it is older than 14 days. P1-C contains no way to accept it; that needs an Owner decision.
+ 
+-Expired and untracked contracts are rejected by the shared eligibility function. A row is pruned only if it is `PROVEN`, older than 14 days **and** below the floor.
++Expired and untracked contracts are rejected by the shared eligibility function. No row is pruned in Phase 1: the scan of 5.4.2, S1, starts at the origin and would read a missing row as an unproven bucket. This is one row per `15m` bucket, about 92 a day for each contract.
+ 
+ #### 5.4.2 Range and removal of `storage_reopen` **[P1-C]**
+ 
+ This section fixes where the fence of 8.3 starts and ends, and what may remove it. `T` is one timeframe of one contract and mode. The reason `storage_reopen` stays separate from `native_15m_unproven` and `native_15m_source`. The limits of 60 s and 240 s (N6) do not change.
+ 
+-**S1. Start.** The fence of `T` starts at the earliest of these three points. A floor of another timeframe alone is not enough, because `T` can have an older hole that the native floors have already passed.
++**Decision of the Owner, 2026-12-31:** when a restart or a lost connection interrupts an open bucket, alert permission, release **and** `R04` are refused for that contract and mode until the bucket is proven again (S5).
++
++**S1. Start.** The fence of `T` starts at the earlier of these two points. A native floor alone is not enough, because `T` can have an older hole that the floors have already passed.
+ 
+ | Point | Rule |
+ |---|---|
+-| Oldest unsettled bucket | Start of the first closed expected bucket of `T` in the scan window that is not settled |
+-| Native origin | Start of the first bucket of `T` that ends after the earlier of the two native floors |
++| Oldest unsettled bucket | Start of the first closed expected bucket of `T` that is not settled, searched **from the recorded origin** to the last canonical end of `T` |
+ | Failed write | Start of the bucket of `T` that contains the earliest range which a failed write or an overflow left in memory |
+ 
++If neither point exists and storage was blocked while a bucket of `T` was open, the start is the start of that open bucket, because trades can be lost during the reopening.
++
++*The recorded origin.* Table `feed_scan_origin` has one row per `(provider, live_mode, contract_id)` with `origin_ts`, the start of a CME session.
++- **First activation:** P1-C has no record of this contract and mode. One transaction writes the origin, at the earliest session of the last 14 days, together with both native floors. It commits before the contract gets its first fence, proof row or settlement from P1-C, and before it can be released. Older history is reported by P1-B. Older fences, journal entries and defective coverage keep their own rows and are worked off by their own range (5.4).
++- **Afterwards the row never changes.** No code moves, replaces or deletes it. The origin is therefore never later than a close that P1-C could have missed, whatever happened to a floor. A timeframe that is managed later uses the same origin. For each `T` the search begins with the first bucket that ends after the origin.
++- **A native floor is not used here,** not even as a limit. A floor can be missing, or valid and still ahead of a hole. It only orders the bounded work of 5.4 and N3.
++- **Lost origin.** The row or its table is missing or unreadable, or the value is in the future or not the start of a session, while any other P1-C record of the contract and mode exists: a floor, a row of `native_15m_state`, or a fence with a P1-C reason. This is **not** a first activation. Nothing new is written as origin, there is no 14-day window, and the contract stays refused and `DEGRADED` with reason `scan_origin_lost` until the Owner decides. If every P1-C record of the contract is lost at the same time, the case cannot be told apart from a first activation; the single transaction and the fact that nothing deletes these rows make this a loss of the database itself.
+ - **Settled** means: native `15m`, trusted (N1). Native `5m`, trusted or `confirmed_empty`. Derived, current (N8). `1m`, a stored closed bar with `COMPLETE`, or a `PROVIDER_GAP` that the existing `1m` rules recorded from a valid reply. `1d`, a stored closed bar with `COMPLETE`. If it cannot be determined, the bucket is not settled.
+-- **Scan window:** from the earlier of the two native floors and the start 14 days ago (5.4), to the last canonical end of `T`. Older holes are reported by P1-B.
+-- **A floor is used only if it is valid:** readable, not in the future, and on a canonical boundary of its timeframe. If one is not valid, the native origin is the start rule of N3.
+-- **Order.** The scan runs after step 2 of 8.3, so a floor commit or another write that was in progress has ended or was rejected. Floors move only over trusted buckets, so either outcome gives a correct start.
+-- **Earlier evidence stays.** An existing fence keeps its row, ID, reason and start, also after a second outage or a restart. A new fence never replaces it.
+-- **At every startup** the same scan runs, because a process that died while blocked leaves no other trace. There, a fence is written only if the scan finds an unsettled bucket. A clean start adds none.
++- **Order.** The scan runs after step 2 of 8.3, so a write that was in progress has ended or was rejected.
++- **Earlier evidence stays.** An existing fence keeps its row, ID, reason and start, also after a second outage or a restart. A new fence never replaces it. The same scan run twice writes no second row.
++- **At every startup** the same scan runs, because a process that died while blocked leaves no other trace. It also runs when a contract is tracked again, before the contract can be used. For closed buckets, a fence is written only if the scan finds an unsettled one. The open bucket follows S5.
++- **Cost.** The expected buckets of a calendar are computed once and shared by its contracts. The scan runs off the event loop.
+ 
+ **S2. End.** The fence ends at the canonical end of the bucket of `T` that is open now. If none is open (daily break, weekend, holiday, after an early close), it ends at the last canonical end of `T`. If nothing is left between start and end, no row is written.
+ - It never ends at "now". The existing protocol for open buckets accepts only a fence that ends after now (`LFS:2308-2315`), so a fence that ends at "now" would stay until the bucket closes.
+-- `now` is read once for all timeframes. Directly before writes reopen, it is read again while they are still blocked. If a bucket of `T` has ended since, the row is first extended to the end of the bucket that is open then. Otherwise a close during the scan would be lost.
++
++*Handoff to the writers.* Checking the end and enabling writes is **one step** under the small lock of N6, without a wait inside:
++
++| Check in this step | If it fails |
++|---|---|
++| The generation of this reopening is still the current one, and steps 1 to 3 of 8.3 still hold for it | Writes stay blocked; 8.3 starts again |
++| For every `T`, with the clock read **inside** the step: the bucket that is open now ends at or before the **committed** end of the row. If none is open, the last canonical end is at or before it. If `T` needed no row, no bucket of `T` has ended since the scan and none is open | Writes stay blocked. The rows are extended by the rule above and committed, then this step runs again |
++
++- "Committed" means that the transaction has returned. A row that was sent and not confirmed covers nothing.
++- A close that is not covered stays behind the gate. It is not stored, gets no `COMPLETE`, and publishes no bar, derived bar or signal. The extension covers its bucket, and REST settles it (S3).
++- Every bucket that was open or ended before this step is inside a committed row. Every later close belongs to a bucket that was covered while open (S3, S4), or that opened after writes were enabled and is an ordinary live close.
++- If the extension cannot be committed, writes stay blocked and the refusal in memory stays.
+ 
+ **S3. Closed part.** Everything up to the start of the open bucket needs a proof of its timeframe:
+ 
+@@ -466,23 +484,73 @@
+ - The cleanup of closed calendar time (`LFS:13676`) may drop only time without an expected bucket. It proves nothing.
+ - A fence that is newer, or has another reason, stays.
+ 
+-**S4. Open part.** It may be removed before the bucket closes, so that a contract does not wait for the end of a `405m` or `1d` bucket. All conditions hold in one attempt:
++- While the subscription is interrupted, removing a closed part first extends the row in the same transaction to the end of the bucket that is open then (S2). The last part is removed only after the subscription has resumed.
++
++**S4. Open part.** It may be removed before the bucket closes, so that a contract does not wait for the end of a `405m` or `1d` bucket.
++
++*The cut `c`* is a minute boundary, chosen at the capture and fixed for the attempt. It is not earlier than the end of **the last minute that can have lost ticks**: the minute in which writes reopened, or in which the subscription last resumed, whichever is later. That minute must be over.
++
++*The proof* covers the bucket from its start to now with parts that do not overlap and leave nothing out:
++
++| Part | Covers | Accepted source |
++|---|---|---|
++| Whole `15m` buckets, only if `T` is longer than `15m` | Each lies completely inside the bucket of `T` **and** ends at or before `c` | The trusted stored bar |
++| Single minutes | Every minute before `c` that is not in such a `15m` bucket | A closed bar in a valid `1m` reply that is not truncated and was requested after the capture |
++| Live part | From `c` to now | One separate running aggregate per `T`, started at `c`. Each trade with a time at or after `c` is added to it once, in the same step as to the open bar |
++
++- **A minute that REST omits is not proof here, however old it is.** It may be empty or lost. Its `15m` bucket can replace it only by the first row of the table.
++- A `15m` bar never supplies a part of a smaller bucket. The past of a `5m` or `15m` bucket consists only of its own minutes. A `15m` proof that arrives after the capture and reaches past `c` is not used in this attempt.
++- A trade with a time before `c` that arrives after the capture ends the attempt.
++
++*Capture.* The IDs, bounds and reason of the fence rows, revision and digest of each source bar with the scoped stamp, coverage, the generation, and the **continuity number** of the open bucket. This number changes with every interruption (S5), with every late trade before `c`, with every change of a source of the proof, and when the bucket closes or the aggregator is reset.
++
++*Install.* In one step on the event loop, without a wait: the continuity number is that of the capture, and the open bar in memory is set to the past plus the live part. From then on both receive the same trades.
++
++*Commit.* The locks are taken in the order of N7. Inside the transaction, all of this is checked again:
+ 
+ 1. The closed part is gone.
+-2. **The last minute that can have lost ticks is over.** This is the minute in which writes reopened, or in which the subscription last resumed, whichever is later.
+-3. **The past of the bucket is complete.** From the start of the bucket, its closed `15m` buckets are trusted without a break. Every minute after them, up to and including the minute of condition 2, is in a valid `1m` reply that is not truncated and was requested after the capture of condition 5. **A minute that REST omits does not count as empty here, however old it is.** It is settled when its `15m` bucket is proven.
+-4. The open bar in memory equals the aggregate of this past plus the ticks after it.
+-5. The captured fence IDs with their bounds, and the generation, are unchanged. The open bucket has no journal entry and no defective coverage.
+-
+-- Only the captured rows are removed. A newer or overlapping fence stays and needs its own attempt.
++2. The captured rows still exist with the same bounds and the reason `storage_reopen`.
++3. Revision, digest and stamp of every source bar are unchanged, and the `15m` sources are still trusted.
++4. The open bucket has no journal entry and no defective coverage, and no conflicting write is in flight.
++5. Generation and eligibility are those of the capture.
++6. Last, under the small lock of N6: the continuity number is unchanged, the bucket is still open by the calendar, and the open bar equals the past plus the live part.
++
++If one check fails, nothing changes and the next attempt starts at the capture. An event after check 6 takes its own hold and writes its own row (S5), which this removal does not know and does not remove.
++
++- **Own entry of the store.** Only this removal may take an open part away. It accepts `storage_reopen` rows of one `T`, by their captured IDs, and refuses the reasons `native_15m_unproven` and `native_15m_source`, a row with a closed part, and a caller without these checks. For `15m` it is the only exception to the receipt of N7. **It writes no `PROVEN` row and never moves a native floor.** The later close of the bucket needs its ordinary confirmation, with the limits of 60 s and 240 s.
++- A newer or overlapping fence, or one with another reason, stays.
+ - The open part of `1m` is never removed early.
+ - **If a condition is not met, the fence stays,** through a restart and through the close of the bucket. After the close it is a closed part (S3). A bar that ticks close meanwhile gets no `COMPLETE`. Alert permission, release and `R04` refuse, because the fence is there, and no derived bar is published from it.
++- **A source is corrected later.** If a `15m` bar that was part of such a proof gets another value while the bucket of `T` is still open, that write counts as an interruption of the bucket of `T` (S5): its hold covers `T`, and the row for `T` is in the same transaction.
+ - The contract is usable before the close only if all its other release conditions hold (5.5, N9).
+ 
+-**S5. Restart or reconnect after the removal.** The proof of S4 exists only together with the bar in memory. If that bar is lost or interrupted, the existing rule refuses to close the bucket from ticks (`LFS:7634-7642`, `:15368`).
+-- In the same step, before anything reads the result, that bucket gets a finite `storage_reopen` fence for `T`. Alert permission, release and `R04` then refuse until REST has settled it (S3).
+-- Native `15m` is the exception: N4 and N6 already cover its missing bar.
+-- If the fence cannot be written, the storage flag is set (8.3).
++**S5. Interrupted open bucket.** The bucket that was interrupted is the boundary, on an ordinary restart or reconnect as well as after a storage fault.
++
++*What interrupts a bucket.* Its open bar can no longer contain every trade:
++
++| Event | Interrupted | Not interrupted |
++|---|---|---|
++| The process starts | For each tracked contract and mode, the open bucket of every managed `T` that began before the first subscription of this process was confirmed | Nothing, if no bucket is open (break, weekend, holiday) |
++| The subscription of a contract ends or its connection is lost | The open bucket of every managed `T` of this contract and mode, and every bucket that begins until the subscription is confirmed again | Nothing, if no bucket was open during the whole gap. Nothing, if a second confirmed subscription overlapped the first without a gap |
++| Received trades are dropped (overflow, refused trade) or the aggregator is reset | The open buckets of this contract and mode | Other contracts, the other mode |
++| A tick close is refused for lack of a full bucket, and no row covers it | That bucket | Other timeframes |
++
++A connection that comes back within a second still interrupts its open buckets: the feed gives no proof that no trade was missed. A restart or reconnect **as such** creates no fence.
++
++*Order.* For each contract and mode:
++
++1. **In the step that notices the interruption,** before it returns to the event loop: one entry in `holds`, `version` and the continuity number move, and running S4 attempts end. From here on alert permission, release, `R04` admission and `R04` publication refuse. An `R04` calculation that already runs is refused at its publication, because `version` has moved. No derived bar and no signal is published from an affected bar.
++2. One transaction writes the missing `storage_reopen` rows, one for each affected `T`, from the start of its interrupted bucket to the end of S2. An existing row that covers the bucket is enough.
++3. The hold ends after this commit. If the write fails, the hold stays and the storage flag is set (8.3). It ends as in N6: only a later commit over the same range, or a fresh proof.
++4. When the subscription is confirmed again, a new hold is taken **before the first trade is used**. The rows are extended to the buckets that are open then, and the hold ends after that commit.
++
++*Restart.* The proof and the holds in memory are gone. Nothing has to be handed over by the old process: the open bucket of a starting process is **always** taken as interrupted, and a bucket that closed meanwhile is found by S1. Until the scan of S1 and the rows of this section are committed, every contract and mode with a recorded origin counts as "nothing in memory yet" (N6), also if the feed has not registered it yet. Readers therefore cannot use it before. For a contract that is expired or not tracked, these steps end without a change of its data.
++
++*Bars while a hold or a row exists.* A tick close may store its bar, but never with `COMPLETE`. If the process dies then, the bucket is unsettled for S1.
++
++*Native `15m` has no exception.* A known interruption is held and fenced at once, like any other `T`. The limits of N6 do not change for the other cases: 60 s for a missing bar and 240 s for an unconfirmed one, when nobody knows of an interruption. An alert that was permitted before the interruption may finish.
++
++*End.* The row leaves only by S3 or S4. The reason stays `storage_reopen`, so N7, the release and the rollback check already know it.
+ 
+ **First decision and later repair**
+ 
+@@ -490,7 +558,8 @@
+ |---|---|---|
+ | Fence still there | Refused; a tick bar may be stored, never `COMPLETE` | REST replaces the bar, then S3 |
+ | Removed under S4, bar in memory intact | As for any live close; `15m` in grace until 240 s | Ordinary confirmation |
+-| Removed under S4, then restart or reconnect | Tick close refused, no bar stored, fence written (S5) | REST stores the bar, then S3 |
++| Removed under S4, then restart or reconnect | Refused since the interruption (S5); no `COMPLETE` | A new attempt under S4, or REST stores the bar, then S3 |
++| Clean restart or reconnect while no bucket is open | As for any live close; no fence | None needed |
+ | REST has no answer or omits the bucket | Refused | Next retry (8.1); the fence stays |
+ 
+ ### 5.5 Release rule
+@@ -799,7 +868,7 @@
+ 1. SQLite, Parquet and the journal each pass a write-and-read-back probe.
+ 2. Writers from the previous generation have finished or been rejected.
+ 3. The journal is reloaded from disk and its epoch advanced.
+-4. **Uncertain ranges are recorded durably.** Phase 1: one finite `startup_pending_fences` row with reason `storage_reopen` per contract and timeframe, with the start and the end of 5.4.2, plus known overflow ranges. Directly before writes reopen, the end is checked again (5.4.2, S2). Phase 2: settlement rows. `R04` refuses these ranges in both phases.
++4. **Uncertain ranges are recorded durably.** Phase 1: one finite `startup_pending_fences` row with reason `storage_reopen` per contract and timeframe, with the start and the end of 5.4.2, plus known overflow ranges. The end is checked again in the same step that enables writes (5.4.2, S2). Phase 2: settlement rows. `R04` refuses these ranges in both phases.
+ 5. Reconciliation (5.4) is queued.
+ 
+ - If a step fails, the app stays `DEGRADED` with that step as the reason.
+@@ -858,7 +927,8 @@
+ | Phase 1 repaired bars and coverage | Works in replay; keeps them (X-14) | Revert code and restart. The old `1m` status rule and the original defects return |
+ | `storage_reopen` fences | Treated as any finite fence; can block for good (X-6) | See "Fences before reverting" |
+ | `native_15m_unproven` and `native_15m_source` fences | Treated as any finite fence | Counted like `storage_reopen`; see "Fences before reverting" |
+-| `native_15m_state` | Ignored | The old build does not record when trust ends, so the revert also deletes this table and the `15m` floor. A later P1-C start proves the window again |
++| `native_15m_state` | Ignored | The old build does not record when trust ends, so the revert also deletes this table and the `15m` row of `feed_scan_floor`. A later P1-C start proves the window again |
++| `feed_scan_origin`, and the `5m` rows of `feed_scan_floor` | Ignored | They stay. The old build neither reads nor changes them. A later P1-C start searches from the same origin, so the time in the old build is covered |
+ | `confirmed_empty` reason on a `PROVIDER_GAP` row | Reason ignored | None |
+ | Published state and its verdict | Never stored | None |
+ | `feed_fault_ledger.json` and `.created` | Ignored | When reverting P1-A2, and after a data restore, remove the ledger and **keep** `.created`. Faults from the time in between are unknown, so a later start treats the past as unproven |
+@@ -934,6 +1004,7 @@
+ | INV-23 | After P1-C, every closed `15m` bucket that a pass or a due live check has examined is trusted under 5.4.1, in grace for less than 240 s after its canonical end, or covered by a durable protected fence. While storage cannot be written, the refusal of the cut-off (N6) takes the place of that fence. At canonical end + 240 s, no alert permission and no release is given for a bucket that is neither trusted nor fenced. No route deletes a native `15m` bar, and only a native settlement replaces a proven one. |
+ | INV-24 | Before a contract is released, every closed `45m`, `1h`, `135m`, `4h` and `405m` bucket in the window whose `15m` sources are trusted equals their aggregate. This check and the change to `LIVE` use the same unchanged stamps. |
+ | INV-25 | A positive answer of the alert permission, of `R04` or of a release is given only if the decision version of the contract and mode did not change from before its first check until after its last one. |
++| INV-26 | After P1-C, no alert permission, no release and no `R04` result is given for a contract and mode from the moment an interruption of an open bucket is noticed until that bucket is proven again (5.4.2). |
+ 
+ INV-5 is complete only after Phase 2. INV-1, 13, 14, 17, 20, 21 and 22 start with Phase 2.
+ 
+@@ -968,7 +1039,7 @@
+ | Storage | `COMPLETE` without a bar | Refused in this feature's write paths | Range stays unsettled and is retried |
+ | Storage | Bar replaced between compare and retire | Retirement refused | Restart at step 0 |
+ | Storage | Close lost while storage was blocked | Found by the calendar scan | 8.3 |
+-| Storage | Outage longer than 14 days | Fenced from the scan floor; settled in parts | 5.4 |
++| Storage | Outage longer than 14 days | Searched from the recorded origin, fenced, settled in parts | 5.4.2 |
+ | Storage | Record of an empty bucket missing | Refused and rechecked | 4.3 |
+ | Storage | Log or WAL growth | No state change | 8.4 |
+ | Load | Persist queue overflow | `DEGRADED` until the window is verified | Window fetch |
+--- a/docs/features/12-feed-degraded-resilience-plan-v4.1.md
++++ b/docs/features/12-feed-degraded-resilience-plan-v4.1.md
+@@ -222,14 +222,25 @@
+ - **First run:** the scan covers 14 days in which many `5m` buckets are not trusted yet (Z-13). Contracts stay `DEGRADED` until it is done. The time is measured on a snapshot copy and given to the Owner before landing, with the buckets of each timeframe that REST does not deliver and that would keep a contract blocked.
+ - **Rollback:** the check refuses while a `storage_reopen` fence exists, before and after a crash, and never deletes one.
+ - V-3b: kill between each step of 8.3; no range is lost and none is recorded twice.
+-- **V-3b, range of `storage_reopen` (SPEC 5.4.2),** for `1m`, `5m`, `15m`, `45m`, `135m`, `405m` and `1d`, on both recovery paths:
+-  - **SR-1, start:** an older hole of `T` that both native floors have passed, for `1m`, `1d` and derived, with and without an older fence; a floor that is missing, in the future or off a boundary; a floor commit in progress when storage fails; a kill before the flag, during the scan and after the row; both live modes; an origin in a calendar gap and on a boundary. The exact start of each row is asserted.
++- **V-3b, range of `storage_reopen` (SPEC 5.4.2),** for `1m`, `5m`, `15m`, `45m`, `1h`, `135m`, `4h`, `405m` and `1d`, on both recovery paths:
++  - **SR-1, start:** an older hole of `T` that both native floors have passed, for every `T`, with and without an older fence; both live modes; an origin on and off a boundary of `T`. The exact start of each row is asserted against a calendar that the test computes itself.
++    - **Lost anchor:** 40 days blocked, then a kill, with an older hole that has no row and no hint in memory. Floors missing, unreadable, in the future, off a boundary, and valid but **ahead** of the hole. Now in mid-session, in the break and at a weekend.
++    - **Origin:** first activation; a second start does not change it; row lost, table lost and value invalid while other P1-C records exist: refused with `scan_origin_lost` and no new origin; a kill before and after the activation commit; a timeframe managed later. A bucket proven 30 days ago is still settled.
++    - A write in progress when storage fails; a kill before the flag, during the scan and after the row; the scan run twice.
+   - **SR-2, end:** storage reopens in mid-session, on a boundary, in the daily break, at a weekend, after an early close and after both DST changes. A bucket that ends during the scan is covered.
++    - **Handoff:** barriers place a canonical end after the scan, after the clock read of the extension, between the commit and the enabling step, and directly after it; one and two ends; from a break into a session and back. A commit that fails or is not confirmed, and a new failure in between, keep writes blocked. No close is stored as `COMPLETE` or published without a row.
+   - **SR-3, closed part:** REST omits, truncates or repeats an old value for `1m` and `1d`. A fence written after the request, or with another reason, stays. The cleanup of closed calendar time removes no expected bucket.
+   - **SR-4, open part:** a lost trade at the start of the bucket, in the middle, and **in the minute in which writes reopen**. REST full, without the past, without the last minute, and without an older minute. The first close is asserted: stored bar, coverage, alert permission, release, `R04`. Then the REST repair. No case ends with a wrong bar that is usable.
+-  - **SR-5, change during the attempt:** a newer fence before the request, after the capture and directly before the removal; a restart in the middle.
+-  - **SR-6, restart:** a real process kill directly before and directly after the commit of the open part's removal, then a close by ticks before and after recovery. `R04` refuses the affected close until REST has settled it.
+-  - **SR-7, usable early:** with REST complete, a contract is usable before its open `1d` bucket closes.
++    - **Parts:** a separate count of every trade is the expected value. A `5m` bucket inside a proven `15m` bucket; a `15m` proof that arrives after the capture; a `15m` bucket that reaches past `c`; an omitted minute; a trade before `c` that arrives late.
++    - **Store entry:** it refuses a native reason, a closed part, another `T` and a caller without the checks. After an early removal for `15m`, there is no `PROVEN` row and the floor has not moved.
++  - **SR-5, change during the attempt:** barriers place each of these after the capture, after the install, and directly before and after the commit: a trade, a source correction, a coverage-only change, a journal entry, a newer fence, a fence with another reason, a new generation, loss of eligibility, an interruption, the close of the bucket. Only the plain trade may leave the removal valid.
++  - **SR-6, interruption (S5):** a lost connection, a restart, a dropped trade and a refused close, in each `T`.
++    - **Real consumer:** `R04` runs through the real `ChartContextService`, with admission, evaluation with the open bar, and publication. It refuses directly after the event, while disconnected, after the reconnect, at the first close with and without a stored bar, around 60 s and 240 s, and with a failed row write. A calculation that started before the event is refused at its publication. Alert permission, release and derived publication are asserted at the same points.
++    - A real process kill between the event, the hold, the commit and the end of the hold, and before and after the commit of the removal under S4. After the restart no reader gets an answer before the rows are committed.
++    - **No fence:** a restart and a reconnect while no bucket is open; an overlapping subscription; the other mode; another contract. Ordinary missing and unconfirmed `15m` bars keep 60 s and 240 s.
++    - A gap over several buckets of `T`; REST proves the first one while the feed is still disconnected.
++  - **SR-7, usable early:** with REST complete and all other conditions met, a contract is usable before its open `1d` bucket closes. This is asserted with the alert permission and `R04`, not with the displayed state.
++- **Time without alerts after an interruption** is measured for an active and a quiet contract, together with the number of interruptions in the saved logs, and given to the Owner before landing.
+ - **Native `15m` (V-3d).** Cases run on both recovery paths, with the scanner on, off, and the contract not listed. Each result is checked after the pass, after six more passes and after a restart.
+   - **C15-1, C15-2:** ticks close a bucket that contains a quiet minute, without and with a late trade. The bar equals REST and is trusted.
+   - **C15-3:** lost or damaged earlier: `PROVIDER_GAP`, no coverage, `COMPLETE` without a bar, and `COMPLETE` over a bucket that REST omitted from a longer reply, with and without a tick bar.
+@@ -272,7 +283,7 @@
+     - A recovery pass at 30, 100 and 239 s does not fence a bucket in grace, and fences one that has a contradiction.
+     - A restart, a reconnect and a new generation at 100 s do not move the deadline.
+     - The alert result is checked with the real alert service and a fake sender: before the deadline, after it, and after the proof. The same run with P1-A2 on and off, on the same fences, cut-off values and decision versions, gives the same alerts.
+-  - **C15-10, window:** no rows; more than two unproven sessions; an outage of 20 days with old rows already pruned; all buckets trusted, then a restart; a change behind the floor.
++  - **C15-10, window:** no rows; more than two unproven sessions; an outage of 20 days; all buckets trusted, then a restart; a change behind the floor.
+     - One permanent omission, also after it is older than 14 days, followed by its return. Later buckets are settled meanwhile and the floor stays.
+     - The budget ends, or the process dies, before the first read, between two sessions, and before the exact fences are written. The undecided part is fenced each time, and repeated interruptions still reach the end.
+     - A second contract keeps making progress in every case.
+@@ -417,7 +428,7 @@
+ | After | Procedure | Consequence |
+ |---|---|---|
+ | P1-A1, P1-A2 | Revert commit, restart | Original defects return; data stays valid (X-14) |
+-| P1-C | Settle all `storage_reopen`, `native_15m_unproven` and `native_15m_source` fences; the check refuses the revert until none is left (SPEC 10). Then stop, delete `native_15m_state` and the `15m` floor, revert and restart | Flags need a restart again |
++| P1-C | Settle all `storage_reopen`, `native_15m_unproven` and `native_15m_source` fences; the check refuses the revert until none is left (SPEC 10). Then stop, delete `native_15m_state` and the `15m` row of `feed_scan_floor`, revert and restart. The origin and the `5m` floor stay | Flags need a restart again |
+ | P1-D, before P1-B | Revert commit, restart | None: the new version was never active |
+ | P1-B write, or P1-D after it | Data restore, which includes the active version (SPEC 9, 10) | Later writes are refetched from REST where available |
+ | Phase 2, V-5b and V-5c passed | The switching order in SPEC 10, then `legacy_1m` | Phase 1 behaviour |

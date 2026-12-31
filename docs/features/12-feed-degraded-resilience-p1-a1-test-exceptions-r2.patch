@@ -1,0 +1,290 @@
+--- a/backend/tests/test_feed_cutover_and_overflow_dedup.py
++++ b/backend/tests/test_feed_cutover_and_overflow_dedup.py
+@@ -965,9 +965,9 @@
+     t_base = _et_ts(2026, 12, 14, 18, 0, 0)
+     t_now = t_base + 600 * 60
+     settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+-    sqlite = SqliteStore(tmp_path / "meta.db")
++    coord = _StoragePublicationCoordinator()
++    sqlite = SqliteStore(tmp_path / "meta.db", coordinator=coord)
+     sqlite.initialize()
+-    coord = _StoragePublicationCoordinator()
+     parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+     hub = _StubHub([CID_MES], live_mode=False)
+     key_1m = StorageDatasetKey("topstepx", False, CID_MES, "1m")
+--- a/backend/tests/test_htf_batch_recovery_and_dirty_scope.py
++++ b/backend/tests/test_htf_batch_recovery_and_dirty_scope.py
+@@ -647,7 +647,7 @@
+     )
+     assert len(clean_1m_spans) == 78
+     gap_1m_spans = [(g_s, g_s + 300) for g_s in gap_buckets]
+-    # Seed 10 stale 5m bars inside gap buckets so Parquet gap deletion also executes a rewrite.
++    # Seed 10 stored 5m bars inside gap buckets. A 1m gap is no proof, so recovery keeps them.
+     stale_5m_bars = [
+         OHLCVBar(gap_buckets[i * 100], 43999.0, 44001.0, 43995.0, 43998.0, 1.0, is_closed=True)
+         for i in range(10)
+@@ -749,15 +749,6 @@
+                     db_ser.release_active_repair(key_5m, f_seq)
+             if resampled_ref:
+                 await db_ser.upsert_watermark(key_5m, max(b.time for b in resampled_ref))
+-            for g_s, g_e in ov_spans:
+-                await pq_ser.delete_bars_in_ranges(
+-                    key_5m,
+-                    [(g_s, g_e)],
+-                    root_symbol="MYM",
+-                    fence_guard=lambda gs=g_s, ge=g_e: db_ser.is_span_provider_gap_only_sync(
+-                        key_5m, gs, ge
+-                    ),
+-                )
+             serial_elapsed = time.perf_counter() - t_ser_0
+             _ = c_ser
+             serial_intervals = [
+@@ -886,6 +877,10 @@
+             # Exact semantic equivalence oracle (no post-hoc interval coalescing).
+             assert batch_intervals == serial_intervals
+             assert batch_bars == serial_bars
++            stale_times = {b.time for b in stale_5m_bars}
++            assert [b for b in batch_bars if b[0] in stale_times] == [
++                (b.time, b.open, b.high, b.low, b.close, b.volume, True) for b in stale_5m_bars
++            ]
+             assert batch_wm is not None and serial_wm is not None
+             assert batch_wm.last_closed_bar_time == serial_wm.last_closed_bar_time
+ 
+--- a/backend/tests/test_overflow_open_bucket_deadlock.py
++++ b/backend/tests/test_overflow_open_bucket_deadlock.py
+@@ -127,9 +127,9 @@
+     clock_ref = [t_now]
+ 
+     settings = Settings(data_dir=tmp_path / "data", signalr_enabled=True)
+-    sqlite = SqliteStore(tmp_path / "meta.db")
++    coord = _StoragePublicationCoordinator()
++    sqlite = SqliteStore(tmp_path / "meta.db", coordinator=coord)
+     sqlite.initialize()
+-    coord = _StoragePublicationCoordinator()
+     parquet = ParquetStore(settings.data_dir, sqlite_store=sqlite, coordinator=coord)
+     hub = _ConnectedStubHub([CID_MES], live_mode=True)
+ 
+--- a/backend/tests/test_tm_table_packet2a_ordered_close.py
++++ b/backend/tests/test_tm_table_packet2a_ordered_close.py
+@@ -513,15 +513,16 @@
+             payload = json.loads(request.content.decode("utf-8"))
+             unit = int(payload.get("unit", 2))
+             unit_num = int(payload.get("unitNumber", 1))
+-            if unit == 2 and unit_num == 1:
++            if unit == 2 and unit_num in (1, 15):
++                tf, step = f"{unit_num}m", unit_num * 60
+                 raw_start = str(payload["startTime"]).replace("Z", "+00:00")
+                 raw_end = str(payload["endTime"]).replace("Z", "+00:00")
+                 req_start = int(datetime.fromisoformat(raw_start).timestamp())
+                 req_end = int(datetime.fromisoformat(raw_end).timestamp())
+-                cursor = first_bucket_open_at_or_after(req_start, "1m")
++                cursor = first_bucket_open_at_or_after(req_start, tf)
+                 bars_out: list[OHLCVBar] = []
+-                while cursor + 60 <= req_end:
+-                    if has_open_session_in_range(cursor, cursor + 60):
++                while cursor + step <= req_end:
++                    if has_open_session_in_range(cursor, cursor + step):
+                         bars_out.append(
+                             OHLCVBar(
+                                 time=cursor,
+@@ -529,11 +530,11 @@
+                                 high=5952.0,
+                                 low=5949.0,
+                                 close=5951.0,
+-                                volume=2.0,
++                                volume=2.0 * unit_num,
+                                 is_closed=True,
+                             )
+                         )
+-                    cursor += 60
++                    cursor += step
+                 return httpx.Response(
+                     200, json={"success": True, "bars": _bar_wire_payload(bars_out)}
+                 )
+--- a/backend/tests/test_tm_table_packet2b_scoped_recovery.py
++++ b/backend/tests/test_tm_table_packet2b_scoped_recovery.py
+@@ -1578,13 +1578,15 @@
+ 
+     # 2) P1-002 & P1-004: journal-first retirement & HTF Parquet deletion on PROVIDER_GAP.
+     settings2 = Settings(data_dir=tmp_path / "d2", signalr_enabled=True)
+-    sqlite2 = SqliteStore(tmp_path / "m2.db")
++    coord2 = _StoragePublicationCoordinator()
++    sqlite2 = SqliteStore(tmp_path / "m2.db", coordinator=coord2)
+     sqlite2.initialize()
+-    coord2 = _StoragePublicationCoordinator()
+     parquet2 = ParquetStore(settings2.data_dir, sqlite_store=sqlite2, coordinator=coord2)
+     hub2 = _ConnectedStubHub([CID_MES])
+ 
+     class _Gap5mRest:
++        first = t_day + 300  # omits [t_day, t_day + 300)
++
+         async def retrieve_bars_paginated(self, **kw: Any) -> Any:
+             s_ts = int(kw["start_ts"])
+             e_ts = int(kw["end_ts"])
+@@ -1598,7 +1600,8 @@
+                     "c": 100.5,
+                     "v": 2.0,
+                 }
+-                for ts in range(max(t_day + 300, s_ts - (s_ts % 60)), e_ts, 60)
++                for step in (300 if kw["timeframe"] == "5m" else 60,)
++                for ts in range(max(self.first, s_ts - (s_ts % step)), e_ts, step)
+             ]
+             return type(
+                 "R",
+@@ -1636,42 +1639,117 @@
+             await sqlite2.add_startup_pending_fences(key_5m, [(t_day, t_day + 600, "omitted")])
+             await svc2._journal_merge_entries(key_5m, [(t_day, t_day + 600)], root_symbol="MES")
+ 
++            seq_before = [
++                (e["interval_start"], e["interval_end"], e["entry_seq"])
++                for e in svc2._journal_entries_for_stream(key_5m)
++            ]
++
+             call_order: list[str] = []
+-            orig_j_retire = svc2._journal_retire_resolved_for_stream
++            orig_retire = svc2._retire_finite_journal_with_receipts_sync
+             orig_fence_rm = sqlite2.remove_startup_pending_fence_intervals
+ 
+-            async def _spy_j_retire(key: StorageDatasetKey, spans: Any, **kw: Any) -> int:
+-                if key == key_5m:
++            def _spy_retire(**kw: Any) -> bool:
++                ok = orig_retire(**kw)
++                if kw["key"] == key_5m and ok:
+                     call_order.append("journal_retire")
+-                return await orig_j_retire(key, spans, **kw)
++                return ok
+ 
+             async def _spy_fence_rm(key: StorageDatasetKey, spans: Any, **kw: Any) -> int:
+-                if key == key_5m:
++                n = await orig_fence_rm(key, spans, **kw)
++                if key == key_5m and n:
+                     call_order.append("fence_remove")
+-                return await orig_fence_rm(key, spans, **kw)
+-
+-            monkeypatch.setattr(svc2, "_journal_retire_resolved_for_stream", _spy_j_retire)
++                return n
++
++            monkeypatch.setattr(svc2, "_retire_finite_journal_with_receipts_sync", _spy_retire)
+             monkeypatch.setattr(sqlite2, "remove_startup_pending_fence_intervals", _spy_fence_rm)
+ 
++            # 2a) REST omits [t_day, t_day + 300): bar, entry and fence stay.
++            await svc2.trigger_contract_recovery(CID_MES, now_utc=t_now)
++            bars_5m = await parquet2.read_bars(key_5m, start_ts=t_day, end_ts=t_day + 299)
++            assert [(b.time, b.open, b.high, b.low, b.close, b.volume) for b in bars_5m] == [
++                (t_day, 5000.0, 5010.0, 4990.0, 5005.0, 9.0)
++            ]
++            assert [
++                (e["interval_start"], e["interval_end"], e["entry_seq"])
++                for e in svc2._journal_entries_for_stream(key_5m)
++            ] == seq_before
++            assert any(
++                f.start_ts <= t_day and f.end_ts >= t_day + 300
++                for f in await sqlite2.get_startup_pending_fences(key=key_5m)
++            )
++            assert "journal_retire" not in call_order
++
++            # 2b) REST confirms the whole entry: the receipt retires journal first, then fence.
++            call_order.clear()
++            _Gap5mRest.first = t_day
+             await svc2.trigger_contract_recovery(CID_MES, now_utc=t_now)
+             assert call_order == ["journal_retire", "fence_remove"]
+-            bars_5m = await parquet2.read_bars(key_5m, start_ts=t_day, end_ts=t_day + 299)
+-            assert bars_5m == []
+-
+-            # If journal retirement raises, startup_pending_fences must remain intact!
+-            await sqlite2.add_startup_pending_fences(
+-                key_5m, [(t_day + 600, t_day + 900, "omitted")]
+-            )
+-            await svc2._journal_merge_entries(
+-                key_5m, [(t_day + 600, t_day + 900)], root_symbol="MES"
+-            )
+-
+-            async def _fail_j_retire(key: StorageDatasetKey, spans: Any, **kw: Any) -> int:
++            assert await sqlite2.get_startup_pending_fences(key=key_5m) == []
++            assert not svc2._journal_entries_for_stream(key_5m)
++            bars_5m = await parquet2.read_bars(key_5m, start_ts=t_day, end_ts=t_day + 599)
++            assert [(b.time, b.open, b.high, b.low, b.close, b.volume) for b in bars_5m] == [
++                (t, 100.0, 101.0, 99.0, 100.5, 2.0) for t in (t_day, t_day + 300)
++            ]
++            assert await sqlite2.is_interval_complete(key_5m, t_day, t_day + 600)
++
++            # 2c) The journal retirement raises after REST proved the third bucket. The stored bar
++            # and its coverage are stale first, so only this pass can make them good.
++            b3 = (t_day + 600, t_day + 900)
++            stale3 = OHLCVBar(b3[0], 5000.0, 5010.0, 4990.0, 5005.0, 9.0, is_closed=True)
++            await parquet2.upsert_bars(key_5m, [stale3], root_symbol="MES", now_utc=t_now)
++            await sqlite2.record_coverage(key_5m, *b3, status="CORRUPTED")
++            await sqlite2.add_startup_pending_fences(key_5m, [(*b3, "omitted")])
++            await svc2._journal_merge_entries(key_5m, [b3], root_symbol="MES")
++            fences_before = await sqlite2.get_startup_pending_fences(key=key_5m)
++            entries_before = {
++                eid: dict(e)
++                for eid, e in svc2._journal_entries.items()
++                if e["timeframe"] == "5m" and e["contract_id"] == CID_MES
++            }
++            assert [(f.start_ts, f.end_ts, f.reason) for f in fences_before] == [(*b3, "omitted")]
++            assert [
++                (e["interval_start"], e["interval_end"]) for e in entries_before.values()
++            ] == [b3]
++            seqs_before = {eid: e["entry_seq"] for eid, e in entries_before.items()}
++            attempts: list[tuple[Any, ...]] = []
++
++            def _fail_retire(**kw: Any) -> bool:
++                if kw["key"] != key_5m:
++                    return orig_retire(**kw)
++                attempts.append(
++                    (
++                        dict(kw["entry_ids_to_seqs"]),
++                        [tuple(s) for s in kw["required_spans"]],
++                        [
++                            r.key == key_5m
++                            and any(s <= b3[0] and e >= b3[1] for s, e in r.committed_spans)
++                            and seqs_before.items() <= dict(r.applicable_journal_seqs).items()
++                            and fences_before[0].id in r.applicable_fence_ids
++                            for r in kw["receipts"]
++                        ],
++                        sqlite2._is_interval_complete_sync(key_5m, *b3),
++                    )
++                )
+                 raise OSError("journal busy")
+ 
+-            monkeypatch.setattr(svc2, "_journal_retire_resolved_for_stream", _fail_j_retire)
++            monkeypatch.setattr(svc2, "_retire_finite_journal_with_receipts_sync", _fail_retire)
+             await svc2.trigger_contract_recovery(CID_MES, now_utc=t_now)
+-            assert await sqlite2.get_startup_pending_fences(key=key_5m)
++            assert attempts, "the receipt-based retirement must have been reached"
++            for ids, spans, bound, complete in attempts:
++                assert (ids, spans, complete) == (seqs_before, [b3], True)
++                assert bound and all(bound), "each receipt binds this bucket, entry and fence"
++            # The same entry and the same fence row survive, and the bucket holds the REST bar.
++            assert await sqlite2.get_startup_pending_fences(key=key_5m) == fences_before
++            assert {
++                eid: dict(e)
++                for eid, e in svc2._journal_entries.items()
++                if e["timeframe"] == "5m" and e["contract_id"] == CID_MES
++            } == entries_before
++            bars_5m = await parquet2.read_bars(key_5m, start_ts=b3[0], end_ts=b3[1] - 1)
++            assert [(b.time, b.open, b.high, b.low, b.close, b.volume) for b in bars_5m] == [
++                (b3[0], 100.0, 101.0, 99.0, 100.5, 2.0)
++            ]
++            assert await sqlite2.is_interval_complete(key_5m, *b3)
+     finally:
+         sqlite2.close()
+ 
+@@ -1870,8 +1948,14 @@
+                 )
+                 == []
+             )
+-            assert await sqlite1.get_startup_pending_fences(key=key_15m) == []
+-            assert not svc1._journal_entries_for_stream(key_15m)
++            assert any(
++                f.start_ts <= missing_bucket and f.end_ts >= missing_bucket + 900
++                for f in await sqlite1.get_startup_pending_fences(key=key_15m)
++            )
++            assert [
++                (e["interval_start"], e["interval_end"])
++                for e in svc1._journal_entries_for_stream(key_15m)
++            ] == [(missing_bucket, missing_bucket + 900)]
+ 
+         # Truncated partial response marks missing bucket TRUNCATED and keeps fences unresolved.
+         sqlite_tr = SqliteStore(tmp_path / "m1_trunc.db")

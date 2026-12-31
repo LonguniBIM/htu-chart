@@ -1,0 +1,125 @@
+Erratum P1-A2, revision 2, to Feature 12 SPEC/PLAN v4: label-only messages and release after a fault
+Findings: DR-NEW-010, and the post-fault clearance rule (response to request section 4). No other finding is changed.
+Baseline: main@ebd6a1d5a8fedf930a6e337b6b39e124c1800391
+Status: CANDIDATE for scoped design review of P1-A2. Implementation is NOT authorized.
+
+This patch goes ON TOP OF the reviewed P1-A2 patch 12-feed-degraded-resilience-erratum-p1-a2.patch
+  (SHA-256 b147d20ffa0ca97a5a8f1e90187f7c47ed3d0cb34b19911852337458d7ec6834). It does not replace it.
+
+Base documents, v4 with the reviewed P1-A2 patch (SHA-256):
+  12-feed-degraded-resilience-spec-candidate-v4.md  a941eb947eff838818ef2968a84ef3d9f7878f7fe85189688f93cfe327985992
+  12-feed-degraded-resilience-plan-candidate-v4.md  7e6d481cd2e6dd77e027b55509343eb1135779b998a08e42562981818c8c3918
+Result (SHA-256):
+  12-feed-degraded-resilience-spec-candidate-v4.md  eed41c2794e16b102c31b92f55f85aea3af1ff37f306067223f7ba7d3108c67f
+  12-feed-degraded-resilience-plan-candidate-v4.md  f9baaa4713bd8eccbfb28c1c54acb8dff8a727c0825eb7513630ee18ade59e9f
+Result with the approved P1-A1 patch also applied, in any order (SHA-256):
+  12-feed-degraded-resilience-spec-candidate-v4.md  2632fbeb98ae47870a3828ef82143acb50e90203ba0db0fe58f3b0655617c7e3
+  12-feed-degraded-resilience-plan-candidate-v4.md  556869b814bae3eec3bf6605fefc9d79d96ebc29ba822ae2b02e29aece36e0ba
+Apply from the repository root:
+  git -c core.autocrlf=false apply <this file>
+Dependency: P1-A1 must be merged before P1-A2 enters the main branch. No P1-A1 clause is changed.
+
+Changed clauses:
+  DR-NEW-010           SPEC 5.5 "A change of the label alone travels separately", rule for valid fields; SPEC 11 INV-19;
+                       PLAN P1-A2 Scope and Accept; PLAN Appendix B V-1b
+  Post-fault release   SPEC 5.5 "Unresolved faults", "Verification after the fault";
+                       PLAN P1-A2 Scope and Accept; PLAN Appendix B V-1b
+  Alert parity (O-6)   PLAN P1-A2 Accept: order is compared per contract; the blocked example must be a live close
+
+diff --git a/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md b/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md
+index 9dd2837..778b77c 100644
+--- a/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md
++++ b/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md
+@@ -78,4 +78,5 @@ Phase 2   P2-B -> P2-A -> P2-C -> P2-E -> P2-D -> P2-F -> soak -> P2-G
+ - Keep unresolved obligations across passes. Compute the verdict at the end of a pass.
++- Store the fault number with each contradicting item. Release a minute only by verification after the fault (SPEC 5.5), at the commit of the repair that proves it.
+ - Add `published_state`, `published_feed_state` and `alerts_held_reason` to the status, on REST and WebSocket. **`contracts[].state` and `feed_state` keep their operational value.** Only the feed label and its tooltip read the new fields.
+-- Bind the 60 s display exception to its retry and generation, and send a status when only the published state changes.
++- Bind the 60 s display exception to its retry and generation, and send `feed_display`, never `feed_status`, when only the label changes.
+ - **Not touched:** `_can_release_contract_to_live`, `is_contract_live_alerts_enabled`, close tagging, the watchdog flush, retries, write ownership, the outbox and the dispatcher. Also not touched in the browser: indicator refresh, the health store, contract retry and the scanner badge. Static tests on both sides assert that the new fields are written only by the status code and read only by the label (INV-19).
+@@ -89,3 +90,25 @@ Phase 2   P2-B -> P2-A -> P2-C -> P2-E -> P2-D -> P2-F -> soak -> P2-G
+ - **Display exception:** it ends after 60 s, on a fault during the retry, on a state write, on another retry and on a new generation. Each end reaches the browser without an operational change.
+-- **Alerts with the real service:** the real alert service, scanner, outbox and dispatcher with a fake Telegram, on P1-A1 and on P1-A1 + P1-A2 with the same input. Equal: allow or block, close tag, outbox rows, and the order, number and text of messages. At least one input produces an alert and one is blocked while the label shows `LIVE`.
++- **A label-only message starts nothing.** Real `App` and WebSocket client, one contract unresolved, one retry in flight:
++
++| Message | Label | Running retry | New contract or status request | Indicator refresh |
++|---|---|---|---|---|
++| `feed_display` at the end of the 60 s | Changes | Continues and completes | None | None |
++| `feed_display` after a new fault | Changes | Continues | None | None |
++| `feed_display` with an old sequence or another boot ID | Unchanged | Continues | None | None |
++| REST status with the same sequence as the last `feed_display` | Unchanged | Continues | None | None; its operational values **are** accepted |
++| **Control:** `feed_status` with an operational change | Changes | Restarted, as today | As today | As today |
++
++- On the server, P1-A1 and P1-A1 + P1-A2 send the same `feed_status` messages in the same order, apart from the new fields, sequence number and measured durations.
++- **Only verification after the fault releases a minute:**
++
++| Step | Expected |
++|---|---|
++| A bar is stored and `COMPLETE`, then a fault is recorded for its minute and for a second one | Both blocked |
++| A valid reply omits both, and the pass records `COMPLETE` again from the cache | Both still blocked |
++| A valid reply contains the first minute, but the generation changes, a newer repair overlaps or the commit fails | Both still blocked |
++| A fault is recorded after the request was sent; the reply contains the minute | Still blocked after this pass |
++| A later repair receives and commits the first minute only | First released, second still blocked |
++
++  This runs for each contradicting cause, in the single-contract and the batch path.
++- **Alerts with the real service:** the real alert service, scanner, outbox and dispatcher with a fake Telegram, on P1-A1 and on P1-A1 + P1-A2 with the same input. Equal: allow or block, close tag, outbox rows, the number, text and send cycle of messages, and their order per contract. The order between two contracts in one send cycle is not fixed on P1-A1 either and is not compared. At least one input is sent, and at least one **live** close, not only a recovered one, is blocked while the label shows `LIVE`.
+ - **Browser, with operational `DEGRADED` and displayed `LIVE`,** using the real components:
+@@ -301,3 +324,3 @@ Four other tests failed once under parallel load and pass alone: `test_bug4_per_
+ | V-1a | Is the `1m` rule feasible without changing alerts? | Scratch spike of the v4 design, 23 replays | **Passed on prototype code** (Z-2 to Z-4) | — |
+-| V-1b | Does the P1-A2 candidate keep every guard and every alert decision? | Replays, alert parity and full suite on the candidate, including the real alert service with a fake Telegram; status by REST at start, complete and partial WebSocket status; indicator refresh on and off the pane with operational `DEGRADED` and displayed `LIVE`; end of the 60 s display exception | P1-A2 acceptance | Packet does not land |
++| V-1b | Does the P1-A2 candidate keep every guard and every alert decision? | Replays, alert parity and full suite on the candidate, including the real alert service with a fake Telegram; status by REST at start, complete and partial WebSocket status; indicator refresh on and off the pane with operational `DEGRADED` and displayed `LIVE`; end of the 60 s display exception; label-only message with an unresolved contract and a retry in flight, with an operational control; old `COMPLETE`, fault, omitted reply, then verification after the fault | P1-A2 acceptance | Packet does not land |
+ | V-2 | Can the scoped store check refuse `COMPLETE` without a bar? | Check exact committed spans under the commit guard, over the suite and the listed write paths | 0 unexplained refusals; boundary cases behave as today | Fix the caller, not the check |
+diff --git a/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md b/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md
+index 6428aec..8325c1f 100644
+--- a/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md
++++ b/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md
+@@ -283,3 +283,3 @@ One shared function decides eligibility for every retirement, repair and backfil
+ 
+-- **The new fields are valid only together with the message that brought them.** When a status without them is accepted, the label drops the old values and shows `feed_state`. `App.tsx:610-640` merges field by field, so this needs an explicit rule; otherwise an old `LIVE` stays on screen. The same applies where an earlier status is kept after a resume (`App.tsx:965-1002`).
++- **The new fields are valid only together with the message that brought them,** or until a newer label-only message (below) replaces them. When a newer status without them is accepted, the label drops the old values and shows `feed_state`. `App.tsx:610-640` merges field by field, so this needs an explicit rule; otherwise an old `LIVE` stays on screen. The same applies where an earlier status is kept after a resume (`App.tsx:965-1002`).
+ - While the browser's WebSocket is not connected, the label shows the operational value, also for a REST status at start.
+@@ -299,5 +299,20 @@ The published state is `LIVE` while the operational state is `DEGRADED` only if
+ - *Reply not usable* ends only for the part of its range that a later **valid** reply covers.
+-- *Contradicting evidence* ends only when a closed bar for that minute is stored and `COMPLETE`. A valid reply that omits the minute does **not** end it, because it contradicts the evidence.
++- *Contradicting evidence* ends only by **verification after the fault**, minute by minute, as defined below. A bar that was already `COMPLETE` and a valid reply that omits the minute both leave it open.
+ - One reply can both open an obligation and omit a minute. The obligation wins.
+ 
++**Verification after the fault.** Each obligation of the class *contradicting evidence* stores a **fault number**: the newest repair number that the store has issued when the fault is recorded. Repair numbers are the existing `fence_seq`. They only increase and continue after a restart (`publication.py:164-174`). An affected minute is released only if **one** repair meets all of these:
++
++| # | Condition | Evidence |
++|---|---|---|
++| 1 | It started after the fault | Its `fence_seq` is **greater** than the fault number. `begin_paired_repair` issues it before the REST request is sent (`LFS:7389`, `:7404`), so the reply is newer than the fault too |
++| 2 | The provider confirmed this minute | A validated, closed bar for exactly this minute is in **this repair's own reply**, not only in the cache |
++| 3 | The bar was recorded | This repair wrote that bar and committed its minute as `COMPLETE`. The commit refuses when a newer repair overlaps (`sqlite_store.py:5228`, `:5250`) |
++| 4 | It still belongs to the current feed | The existing write guard and generation check pass, for the write and again when the obligation is released (`LFS:7782`) |
++
++- **`COMPLETE` alone is never enough, not even a newer one.** A repair also records `COMPLETE` for minutes that it took from the cache and the reply omitted (`LFS:7733-7740`, `:7838-7851`). Conditions 1 and 2 are therefore checked against the repair itself, not read back from the coverage table.
++- Only proven minutes are released; the rest of the range stays open. A fault recorded while a repair is running stays open after it, because its number is not smaller than that repair's.
++- Obligations survive a new generation and further retries. Age never releases them. If the time of a fault is unknown, the whole requested range is blocked.
++- The equal path of 5.3 opens no repair and has no number, so it does not release an obligation.
++- **No extra request is made.** If no later recovery pass brings the minute, the label shows the operational state, as today, until one does or the app restarts. After a restart, the label shows the operational state until a full pass has finished.
++
+ **The verdict is true only if all of these hold:**
+@@ -318,3 +333,16 @@ A minute without a later bar in the reply is excused only while condition 2 allo
+ 
+-**A change of the published state alone is also sent.** Expiry after 60 s or a new blocking item does not write the operational state. The next watchdog tick detects it, advances `status_seq` and sends a status; clients ignore a REST status with an unchanged sequence (`wsClient.ts:245-247`).
++**A change of the label alone travels separately.** Expiry after 60 s or a new blocking item changes only the published state. It is sent as its own WebSocket message, `feed_display`, never as `feed_status`. A `feed_status` with an active `feed_state` starts a contract retry and aborts the running one when contracts are unresolved (`App.tsx:642-655`, `:398-405`), even if nothing operational has changed.
++
++| | `feed_display` |
++|---|---|
++| Content | `boot_id`, `status_seq`, `published_feed_state` and, per contract, `published_state` and `alerts_held_reason`. **No operational field** |
++| Sent when | The watchdog tick finds that these values differ from the last ones sent. It advances `status_seq` first |
++| Not sent when | An operational change is sent anyway. That `feed_status` already carries the new fields. **P1-A2 adds no `feed_status` message** |
++| Accepted when | A complete WebSocket status has been received on this connection, `boot_id` is the active one, `status_seq` is not below the last accepted status and is above the last accepted `feed_display` |
++| Effect | Updates the feed label and its tooltip, nothing else |
++
++- It has its own listener in the browser. It does not reach the `feed_status` listeners, `retryUnresolvedContracts`, the health store or indicator refresh. It aborts nothing and fetches nothing. Its values are kept apart from `statusData`.
++- **It does not advance the operational sequence** of the WebSocket client or the health store. The server can advance `status_seq` for an operational change without sending it (`LFS:1276-1277`). If `feed_display` moved that mark, a REST status with this change would be refused as old.
++- The label uses the newer of the last accepted status and the last `feed_display`, by `status_seq`. A new boot ID or a reconnect discards the kept `feed_display`.
++- **Operational changes are handled as today,** including the contract retry.
+ 
+@@ -646,3 +674,3 @@ A crash before the swap leaves the current state untouched, and the merge starts
+ | INV-18 | A calendar version that affects stored data becomes active only after that data has been rebuilt and verified. |
+-| INV-19 | In Phase 1, the published state is read only to draw the feed label and its tooltip. Existing status fields keep their operational meaning on REST and WebSocket. |
++| INV-19 | In Phase 1, the published state is read only to draw the feed label and its tooltip. A change of the label alone is never sent as `feed_status` and starts no retry, abort, fetch or indicator refresh. Existing status fields keep their operational meaning on REST and WebSocket. |
+ | INV-20 | An obsolete alert payload is never sent after the change is recorded, except by a send that had already started. |
