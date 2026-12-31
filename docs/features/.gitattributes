@@ -1,0 +1,2 @@
+# Approvals of feature 12 are tied to file hashes, so keep the exact bytes.
+12-feed-degraded-resilience-* -text

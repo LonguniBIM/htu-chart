@@ -1,0 +1,153 @@
+Erratum P1-C revision 10 to Feature 12 SPEC/PLAN v4.1: evidence of a restore in three places, marker repair, journal in the rollback check
+Findings of the review of revision 9: PC-PKT-001, corrections 1 and 2 (S1), and the rollback gate (SPEC 10). FIX-END stays resolved; two conditions of the acceptance are now written down.
+Kept: S2, S3, S5, the parts of the proof, the order of the acceptance, the 60 s and 240 s limits, and the Owner's operating terms.
+Owner decision, 2026-12-31: after a data restore, contracts stay refused until the Owner confirms the start.
+Baseline: main@ebd6a1d5a8fedf930a6e337b6b39e124c1800391
+Status: CANDIDATE. Needs the reviewer's confirmation AND the Owner's approval of this text.
+Implementation is NOT authorized. Apply AFTER revisions 5, 6, 7, 8 and 9, on a copy of v4.1:
+  r5  5c221520cb22764d474d6b84e933408e9f37264d40dd7c3eca73824f88460d7c
+  r6  d3d0471e51ca822b5ce97a23c7738662d3136eeb2e43d4b4917fde8b1d2cdbc5
+  r7  9ac2730399e6fde38546ce5ceab588931d66217ef3c73a89744d40712709fa46
+  r8  3206916aae44501cb86ff3e9b40d5c5f7a5a291e2b93edf75d64239a71fb8a46
+  r9  fa12e8830995f69c8164af4e8e0716edc0676dba62726e110b2b2b28cfd69d74
+
+Before (v4.1 with revisions 5 to 9, SHA-256):
+  12-feed-degraded-resilience-spec-v4.1.md  6c66b8c53f661524d0e0b5c20088a2fd9e478a9a38b7d8b5e5a01f79b3332fba
+  12-feed-degraded-resilience-plan-v4.1.md  f669526d4f04891b6376257b130e17f3336ceb57762e7ed35457d40059f07917
+After this patch (SHA-256):
+  12-feed-degraded-resilience-spec-v4.1.md  8cc8978c621e86c2bb5d78e21bc4cd3a9fb2753f75621bd67f5ef98905be66ad
+  12-feed-degraded-resilience-plan-v4.1.md  6f81282cfc079935fa9ef66e9ba1dc6528ca5183fc62207faf3ca71170db6e5a
+
+--- a/docs/features/12-feed-degraded-resilience-spec-v4.1.md
++++ b/docs/features/12-feed-degraded-resilience-spec-v4.1.md
+@@ -453,38 +453,45 @@
+ | Class | When | Readers |
+ |---|---|---|
+ | *unknown* | Until one complete read of all P1-C records, of the marker and of the restore record has succeeded, and again after a failed read. Also while a restore replaces files | Refused |
+-| *known* | A valid origin exists, the marker has the same one, and no restore waits for this key | Refused until the scan of S1 and the rows of S5 are committed for this key. Then the ordinary checks decide |
++| *known* | A valid origin exists, the marker has the same one, the three places of the restore ID agree (below), and no restore waits for this key | Refused until the scan of S1 and the rows of S5 are committed for this key. Then the ordinary checks decide |
+ | *lost* | No valid origin: the row or the table is missing, or the value is in the future or not the start of a session, **and** another P1-C record is left: a floor, a row of `native_15m_state`, or a fence with a P1-C reason. A missing origin table beside another P1-C table makes every key *lost* | Refused, reason `scan_origin_lost` |
+-| *restored* | One of: a restore record names this key, or has no complete list, and the start is not confirmed for **this** restore; the marker has an *active* entry for the key and the database has no record of it; the database has an origin that the marker does not have, or has with another value, or the marker is missing beside such an origin. The last case holds for **every** key, because entries of the marker are lost | Refused, reason `scan_origin_unconfirmed` |
++| *restored* | One of: the three places of the restore ID do not agree, which holds for **every** key; a restore record names this key, or has no complete list, and the start is not confirmed for **this** restore; the marker has an *active* entry for the key and the database has no record of it; the database has an origin that the marker does not have, or has with another value, or the marker is missing beside such an origin. The last case holds for **every** key, because entries of the marker are lost | Refused, reason `scan_origin_unconfirmed` |
+ | *new* | The read is complete, no other class applies, and the marker has no entry of this key or a *planned* one | If the feed tracks the contract: refused until the first activation, its scan and the rows of S5 are committed. A planned entry fixes the origin of this activation. If not tracked: as today, and nothing is written |
+ 
+-- **One read** inside one SQLite read transaction covers the origins, the floors, the proof rows, the fences and the confirmations. The marker and the restore record are read before and after it and must be unchanged. An exception, a table without an expected column or an incomplete result leaves **all** keys *unknown*. It is repeated with the backoff of 8.1. An empty result counts only after a complete read.
++- **One read** inside one SQLite read transaction covers the origins, the floors, the proof rows, the fences, the restore ID and the confirmations. The marker and the restore record are read before and after it and must be unchanged. An exception, a table without an expected column or an incomplete result leaves **all** keys *unknown*. It is repeated with the backoff of 8.1. An empty result counts only after a complete read.
+ - **The reader path.** `get_journal_fence_state` reports an intent for a refused class, so `R04` refuses at admission and at publication, before any registration with the feed. Alert permission and release ask the same value. A change of the class moves `version`.
+ - **The marker** is the file `feed_scan.created` in the data folder. It has one entry for each activated key: its origin, and *planned* or *active*. The order of an activation is: entry *planned*, flushed; the transaction in the database; entry *active*. The marker therefore knows every origin of the database. After a kill in between, the next start uses the planned origin again, so nothing is lost and no confirmation is needed. An unreadable marker leaves every key *unknown*. **A missing or older marker is never rewritten by the app and never counts as a confirmation.**
+ - **Expired and untracked contracts.** The classification only reads. It writes nothing for them. Once the read is complete, the class does not refuse an expired contract without a running interruption, because P1-C settles nothing there and the command does not change it. All its existing fences, journal entries and defective coverage refuse as before.
+ 
+ *After a data restore, the Owner confirms the start* (**decision of 2026-12-31**). This holds for **every** restore, also if nothing was activated since the backup and every origin survived. The state of a restore is recorded **outside** the replaced files, before the first of them changes.
+ 
+-*The restore record* is a file next to the data folder, `<data folder>.feed_restore.json`, like the marker of section 9. It has an ID of this restore, a state, the affected keys and the confirmed ones. Each change is a new file, flushed and renamed.
++*The restore record* is a file next to the data folder, `<data folder>.feed_restore.json`, like the marker of section 9. It has an ID of this restore, a state, the affected keys with the earliest known start of each, and the confirmed ones with their date. Each change is a new file, flushed and renamed.
+ 
+ | Step, with the app stopped | Command | State afterwards |
+ |---|---|---|
+-| 1 | `begin` lists every key of the current data: origins, marker, stored bars of any timeframe, coverage, fences, journal. It keeps the known origin of each. It writes the record. **No file of the data folder is replaced before this has returned** | `REPLACING` |
++| 1 | `begin` lists every key of the current data: origins, marker, stored bars of any timeframe, coverage, fences, journal. It keeps the earliest known start of each: origins, marker entries, and every start that the Owner confirmed before. It writes the record. **No file of the data folder is replaced before this has returned** | `REPLACING` |
+ | 2 | The files are replaced by the procedure of section 10 | `REPLACING` |
+-| 3 | `seal` adds the keys and origins of the restored data to the list. It never takes one away | `CONFIRMING` |
++| 3 | `seal` adds the keys and starts of the restored data to the list. It never takes a key away and never makes a start later. Then it writes the ID to the marker, and in one transaction to the database: the ID to table `feed_scan_restore`, which has one row, and one row for each affected key, without a date, to table `feed_scan_ack` | `CONFIRMING` |
+ | 4 | `list` shows the affected keys. `confirm` takes keys and a date | `CONFIRMING`, then `DONE` when no affected key is left |
+ 
++- **The restore ID stands in three places:** the record, the marker and the database. **None of them has an ID:** no restore ever took place, and the ordinary startup applies. **In every other case all three must have the same ID,** and the keys in the record and in `feed_scan_ack` must be the same. If one place is missing, or has an older or another ID or list, every key is *restored* until the Owner has gone through `begin --found`. This rule comes before all others, also if every origin and marker entry agrees, and also after `DONE`. Only the exception for expired contracts stays (above). The state `DONE` alone proves nothing.
+ - **While `REPLACING`,** every key is *unknown*, the feed writes nothing, and the reason is `restore_in_progress`. An unreadable record has the same effect.
+ - **Affected** is every key in the list that is not expired, tracked or not. If the old data could not be read, the list is not complete. Then every key that is not confirmed is *restored*, until the Owner states with `confirm --no-other-keys` that nothing else was active.
+ - **`list`** changes nothing. It shows for each key: its class, each known origin and where it comes from, the first and last closed bar of **every** native timeframe, and the latest permitted date. A key without a stored `15m` bar, or without any stored bar, is listed like the others.
+-- **The latest permitted date** is the earliest of: the origin in the database, in the marker and in the list of `begin`; the start of the earliest P1-C record that is left (floor, proof row, fence with a P1-C reason, journal entry). If none of these exists, it is the session 14 days before the earliest of the last closed bars of the native timeframes, because an activation after the backup could have reached back that far. If there is no bar either, the key stays refused until the Owner confirms with `--fresh` that it starts without history. Older ranges with another reason keep their own rows and refuse on their own.
++- **The latest permitted date** is the earliest of: the origin in the database and in the marker; the earliest known start in the record; every start in `feed_scan_ack`, also of an earlier restore; the start of the earliest P1-C record that is left (floor, proof row, fence with a P1-C reason, journal entry). If none of these exists, it is the session 14 days before the earliest of the last closed bars of the native timeframes, because an activation after the backup could have reached back that far. If there is no bar either, the key stays refused until the Owner confirms with `--fresh` that it starts without history. Older ranges with another reason keep their own rows and refuse on their own.
+ - The command refuses a later date, a date that is not the start of a session, and one in the future. It has no default. It never changes a valid origin, a bar, coverage or a fence, and does nothing for an expired contract.
+-- **A confirmation** is bound to the ID of the restore, the key and the date. It is written in this order: a missing entry of the marker, *planned*; one transaction with the confirmation in table `feed_scan_ack`, a missing origin and its missing floors; the entry in the record. **It counts only if the database and the record both have it for the current ID.** After a kill in between, the key is still refused, and the same command finishes it. If the database is replaced once more without this procedure, its confirmation is missing and the key is refused again.
++- **A confirmation** is bound to the ID of the restore, the key and the date. It is written in this order:
++  1. If a source shows an earlier start than the record, the record gets it first. So no start is lost when the marker changes.
++  2. The marker entry: a missing one is written as *planned*. **One that is there with another origin** is replaced by the valid origin of the database, or by the confirmed date if the database has none. `list` shows both values, and the Owner has to name this repair with `--repair-marker`. Without it, the command refuses and changes nothing.
++  3. One transaction with the date in `feed_scan_ack`, a missing origin and its missing floors.
++  4. The entry in the record.
++
++  **It counts only if the record and the database have the same ID, key and date.** After a kill in between, the key is still refused, and the same command finishes it.
+ - **It releases nothing.** The key becomes *known*. It stays refused until the scan from the earlier of origin and confirmed date, and the rows of S5, are committed. Other keys wait for their own confirmation.
+-- **A second restore** during the first gets a new ID. Its list contains all keys and origins of the first, and no earlier confirmation counts.
+-- **A state found without a restore** (*lost*, or *restored* by the marker) is confirmed in the same way. `begin --found` writes the record without a replacement of files and goes directly to `CONFIRMING`.
++- **A second restore,** during the first or after it, gets a new ID. Its list takes over all keys and the earliest start of each, also one that the Owner confirmed earlier than the origin. **The start is kept as a limit for the date, not as a permission:** no earlier confirmation counts.
++- **A state found without a restore** (*lost*, or *restored* by the marker or by the three places) is confirmed in the same way. If the record is lost, the rows of `feed_scan_ack` for the ID of the database give the list. If they are missing too, the list is not complete. `begin --found` writes the record without a replacement of files and runs `seal` at once. After a kill in between, `seal` is run again.
+ - The record stays when it is `DONE`. The next `begin` replaces it.
+-- **Limits.** If someone replaces the database and the marker by older ones without this procedure, and both agree, the app cannot see it. The runbook forbids that. Where the data folder is a mount point (Docker), the file next to it does not survive a new container; `begin` refuses there, as the command of section 9 does.
++- **Limits.** The app cannot see a loss that leaves no witness. (1) The record is lost after files were replaced and before `seal` wrote the ID to the marker, and neither the marker nor the database has an ID. (2) Someone replaces files without this procedure, and all three places and the origins still agree. The runbook forbids both, and `seal` refuses if there is no record. Where the data folder is a mount point (Docker), the file next to it does not survive a new container; `begin` refuses there, as the command of section 9 does.
+ 
+ *The scan.*
+ - **Settled** means: native `15m`, trusted (N1). Native `5m`, trusted or `confirmed_empty`. Derived, current (N8). `1m`, a stored closed bar with `COMPLETE`, or a `PROVIDER_GAP` that the existing `1m` rules recorded from a valid reply. `1d`, a stored closed bar with `COMPLETE`. **A bucket that an entry of the write journal overlaps is not settled, whatever its coverage says** (S4, *acceptance*). If it cannot be determined, the bucket is not settled.
+@@ -589,6 +596,8 @@
+ | 5 | First publication: signals, the closed bar, derived bars | Ordinary closed bar |
+ 
+ - **The acceptance checks,** in the same step in which it ends the proof: the proof is installed with an unchanged continuity number; no hold and no row exists for the bucket; and every event of this contract and mode with a time before the end of the bucket that was **taken in** before this step has been handled. If one still waits in a queue, the acceptance waits for it. If bars of several timeframes close together, each is checked, and only then the first of them is published.
++- **Waiting never blocks the event loop** or the task that works off the queue. The close is tried again after the queue has moved on.
++- **An acceptance covers one timeframe and its own span.** If the journal has joined entries of several closes, the entry stays until each of them is accepted or has its committed row. An acceptance never ends a hold or an entry of another timeframe. `unknown_floor` markers keep their own protocol and never become a finite entry.
+ - **What comes first decides.** An event, a correction, a loss of trust or an interruption that is taken in or noticed before this step ends the proof, and the close is refused. What comes afterwards is a late event: the existing rules for late trades and corrections apply (N1, N8), also if it comes before the publication. There is no second check of the proof after the acceptance. Alert permission and `R04` still ask `version`, holds and fences at their own time.
+ - **A refused close** keeps its entry until the row of S5 is **committed**, and only then the entry is retired. If the row cannot be written, the entry stays, together with the hold. So at least one durable record says "not settled" from step 1 on, also if the process dies.
+ - **The entry refuses** alerts, release and `R04` for the contract, as every entry of the write journal does today. If it cannot be retired after the acceptance, nothing is published, the contract stays refused and the storage flag is set (8.3).
+@@ -1000,10 +1009,11 @@
+ | Stored state | Read by the baseline | Rollback |
+ |---|---|---|
+ | Phase 1 repaired bars and coverage | Works in replay; keeps them (X-14) | Revert code and restart. The old `1m` status rule and the original defects return |
+-| `storage_reopen` fences | Treated as any finite fence; can block for good (X-6) | See "Fences before reverting" |
++| `storage_reopen` fences | Treated as any finite fence; can block for good (X-6). **With `COMPLETE` on the bucket, the old recovery removes it without a proof** | See "Fences before reverting" |
+ | `native_15m_unproven` and `native_15m_source` fences | Treated as any finite fence | Counted like `storage_reopen`; see "Fences before reverting" |
+ | `native_15m_state` | Ignored | The old build does not record when trust ends, so the revert also deletes this table and the `15m` row of `feed_scan_floor`. A later P1-C start proves the window again |
+-| `feed_scan_origin`, `feed_scan_ack`, `feed_scan.created`, the restore record, and the `5m` rows of `feed_scan_floor` | Ignored. **The old build would also ignore an open restore.** The rollback check refuses the revert until the record is `DONE` | They stay. The old build neither reads nor changes them. A later P1-C start searches from the same origin, so the time in the old build is covered |
++| Finite entries of the write journal | Turned into a `journal_close_intent` fence, which the old recovery removes if it finds `COMPLETE`. A refused close would then be trusted | The rollback check refuses the revert while one is left, or if the journal cannot be read |
++| `feed_scan_origin`, `feed_scan_ack`, `feed_scan_restore`, `feed_scan.created`, the restore record, and the `5m` rows of `feed_scan_floor` | Ignored. **The old build would also ignore an open restore.** The rollback check refuses the revert unless the three places of the restore ID agree and every affected key is confirmed, by the rule of 5.4.2, S1 | They stay. The old build neither reads nor changes them. A later P1-C start searches from the same origin, so the time in the old build is covered |
+ | `confirmed_empty` reason on a `PROVIDER_GAP` row | Reason ignored | None |
+ | Published state and its verdict | Never stored | None |
+ | `feed_fault_ledger.json` and `.created` | Ignored | When reverting P1-A2, and after a data restore, remove the ledger and **keep** `.created`. Faults from the time in between are unknown, so a later start treats the past as unproven |
+@@ -1020,9 +1030,9 @@
+ **Order when switching or rolling back:** stop evaluation; stop the dispatcher and wait for the send in progress; apply the table; change the mode; restart. The same order applies when enabling `rest_15m`.
+ 
+ **Fences before reverting P1-C.** The order is fixed:
+-1. Stop taking new work and let the current build settle its `storage_reopen`, `native_15m_unproven` and `native_15m_source` ranges.
+-2. The rollback check counts the remaining ones. **If any is left, it refuses the revert.** Listing them is not enough.
+-3. The Owner then chooses: wait, use the data restore, or revert knowingly with the listed contracts blocked. A fence is never deleted to get past this check.
++1. Stop taking new work and let the current build settle its `storage_reopen`, `native_15m_unproven` and `native_15m_source` ranges and its finite journal entries. **After a crash, start the current build once more:** an entry can be the only protection, before any fence exists.
++2. With the app stopped, the rollback check counts the remaining fences and finite journal entries, and checks the restore state. **If any is left, or if one of them cannot be read, it refuses the revert.** Listing them is not enough. It leaves journal and fences as they are.
++3. The Owner then chooses: wait, or use the data restore. **A revert with ranges left is not offered any more:** the old build does not keep these contracts blocked. A fence or an entry is never deleted to get past this check.
+ 
+ The check only reads, so it can be repeated after a crash.
+ 
+--- a/docs/features/12-feed-degraded-resilience-plan-v4.1.md
++++ b/docs/features/12-feed-degraded-resilience-plan-v4.1.md
+@@ -220,7 +220,7 @@
+ - **Long outage:** 5, 15 and 40 days blocked, with a restart in the middle of the backfill. Every expected bucket is settled or fenced at every moment, and work resumes where it stopped.
+ - **False `COMPLETE`:** a bucket marked `COMPLETE` without a bar is found by the scan. On the snapshot there are 12 for `15m` and 7 for `5m`.
+ - **First run:** the scan covers 14 days in which many `5m` buckets are not trusted yet (Z-13). Contracts stay `DEGRADED` until it is done. The time is measured on a snapshot copy and given to the Owner before landing, with the buckets of each timeframe that REST does not deliver and that would keep a contract blocked.
+-- **Rollback:** the check refuses while a `storage_reopen` fence exists, before and after a crash, and never deletes one.
++- **Rollback:** the check refuses while a `storage_reopen` fence or a finite journal entry exists, before and after a crash, and never deletes one. **Snapshot of a process that was killed after `COMPLETE`, before any new start:** no fence exists yet, and the check refuses because of the entry. It also refuses with an unreadable journal, and with a confirmation in the database but no restore record. After the current build has settled everything it passes, also a second time.
+ - V-3b: kill between each step of 8.3; no range is lost and none is recorded twice.
+ - **V-3b, range of `storage_reopen` (SPEC 5.4.2),** for `1m`, `5m`, `15m`, `45m`, `1h`, `135m`, `4h`, `405m` and `1d`, on both recovery paths:
+   - **SR-1, start:** an older hole of `T` that both native floors have passed, for every `T`, with and without an older fence; both live modes; an origin on and off a boundary of `T`. The exact start of each row is asserted against a calendar that the test computes itself.
+@@ -233,6 +233,9 @@
+       - After `DONE`, the database is replaced again without the procedure: refused again. A second restore during the first: no earlier confirmation counts.
+       - A key with `1m`, `5m` and `1d` bars but no `15m` bar; a key whose data the restore removed; unreadable old data, so the list is not complete; a key without any record. An expired key: nothing is changed, its fences still refuse, and history is readable after the complete read.
+       - `list` changes no byte. `confirm` refuses a date after the latest permitted one, one that is no session start, one in the future, and a wrong restore ID. A valid origin is never changed. The scan starts at the earlier of origin and confirmed date.
++      - **A place of the ID is lost.** `A` is confirmed, `B` is not, and all origins and marker entries agree. Then the record is removed, replaced by the one of an earlier restore, or gets another list; the same for the marker and the database; and again after `DONE`. Every key is refused by alert permission, release and the real `ChartContextService`. `begin --found` then leads to a complete confirmation. An installation without any restore starts as usual.
++      - **A marker entry with another origin.** Without `--repair-marker` nothing changes. With it, the origin of the database stays, the earlier value limits the date, and a kill after each write is repeated to the end.
++      - **An earlier start.** The first restore was confirmed with a date before the origin. After a second restore from a backup without that confirmation, the key is refused, a later date is refused, and the scan starts at the earlier date.
+     - A write in progress when storage fails; a kill before the flag, during the scan and after the row; the scan run twice.
+   - **SR-2, end:** storage reopens in mid-session, on a boundary, in the daily break, at a weekend, after an early close and after both DST changes. A bucket that ends during the scan is covered.
+     - **Handoff:** barriers place a canonical end after the scan, after the clock read of the extension, between the commit and the enabling step, and directly after it; one and two ends; from a break into a session and back. A commit that fails or is not confirmed, and a new failure in between, keep writes blocked. No close is stored as `COMPLETE` or published without a row.
+@@ -246,6 +249,7 @@
+       - **Control:** a kill directly after the entry of an accepted close was retired. The bar is trusted after the restart and is not fenced.
+       - **Queue:** an event is taken in before the acceptance and handled after it was tried. The acceptance waits. The same event taken in after it follows the existing late rules.
+       - The entry of a pending close cannot be retired by a stored `COMPLETE` or by the recovery of another range.
++      - **Joined entries:** two closes share one journal entry. One is accepted, the other is refused. The entry and the hold of the second one stay. While the acceptance waits for a queue, the event loop still works it off.
+     - **Install:** the other streams, the pending next bar, the closed and the REST watermarks are the same before and after.
+   - **SR-5, change during the attempt:** barriers place each of these after the capture, after the install, and directly before and after the commit: a trade, a source correction, a coverage-only change, a journal entry, a newer fence, a fence with another reason, a new generation, loss of eligibility, an interruption, the close of the bucket. Only the plain trade may leave the removal valid.
+   - **SR-6, interruption (S5):** a lost connection, a restart, a dropped trade and a refused close, in each `T`.
+@@ -443,7 +447,7 @@
+ | After | Procedure | Consequence |
+ |---|---|---|
+ | P1-A1, P1-A2 | Revert commit, restart | Original defects return; data stays valid (X-14) |
+-| P1-C | Settle all `storage_reopen`, `native_15m_unproven` and `native_15m_source` fences; the check refuses the revert until none is left (SPEC 10). Then stop, delete `native_15m_state` and the `15m` row of `feed_scan_floor`, revert and restart. The origin, the confirmations, the marker, the restore record and the `5m` floor stay | Flags need a restart again |
++| P1-C | Settle all `storage_reopen`, `native_15m_unproven` and `native_15m_source` fences, all finite journal entries and an open restore; the check refuses the revert until none is left (SPEC 10). Then stop, delete `native_15m_state` and the `15m` row of `feed_scan_floor`, revert and restart. The origin, the confirmations, the marker, the restore record and the `5m` floor stay | Flags need a restart again |
+ | P1-D, before P1-B | Revert commit, restart | None: the new version was never active |
+ | P1-B write, or P1-D after it | Data restore, which includes the active version (SPEC 9, 10) | Later writes are refetched from REST where available |
+ | Phase 2, V-5b and V-5c passed | The switching order in SPEC 10, then `legacy_1m` | Phase 1 behaviour |

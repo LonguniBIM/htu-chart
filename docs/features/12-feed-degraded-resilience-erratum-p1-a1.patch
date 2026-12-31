@@ -1,0 +1,76 @@
+Erratum P1-A1 to Feature 12 SPEC/PLAN v4: lock order of the equal path
+Finding: DR-NEW-008 (final design review round 3). No other finding is changed.
+Baseline: main@ebd6a1d5a8fedf930a6e337b6b39e124c1800391
+Status: CANDIDATE for scoped design review. Implementation is NOT authorized.
+
+Base documents (SHA-256):
+  12-feed-degraded-resilience-spec-candidate-v4.md  928664c462d13819c47d210411e047c7c3f8a884f6121cfd55d620df701a7447
+  12-feed-degraded-resilience-plan-candidate-v4.md  1e868a3287ec42eba0cb5d0e5f587692e0c235a32b3f48c3809e348e9595a84f
+Result with only this patch applied (SHA-256):
+  12-feed-degraded-resilience-spec-candidate-v4.md  fd2ea4d8d52989ea3f21094b055844e391326b44508b04aaa704f2d1570a570c
+  12-feed-degraded-resilience-plan-candidate-v4.md  831e5b2656a2740f57cee031741de15f8e652d884a2548eb1f43f4456d2db669
+Apply from the repository root:
+  git -c core.autocrlf=false apply <this file>
+This patch is independent of the other erratum. Both can be applied, in either order.
+
+Changed clauses:
+  SPEC 5.3  Equal path (0a): lock order, where the bar is read again, refusal rules
+  PLAN P1-A1  Scope (equal path) and Accept (concurrent case)
+  PLAN Appendix B  V-3a (lock progress)
+Unchanged gates before merge: V-2, V-3a, the five F03 tests, the source-replacement and journal-first tests, the full suite.
+
+Evidence (scratch copy, real baseline LiveFeedService, SqliteStore and ParquetStore; the equal path itself is a prototype):
+  RUN   v4 order against the existing journal retirement, forced pause: both threads blocked for good.
+  RUN   Corrected order, same pause: retirement finishes, equal path refuses safely; its earlier proof then retires the fence.
+  RUN   Corrected order, 1,381 random rounds with a writer of newer journal entries: nothing blocked, 703 of 703 newer entries kept.
+  RUN   Bar changed, bar changed and changed back, newer repair, newer entry, newer fence: all 5 refused, nothing removed.
+  SCAN  31 blocks in LFS that hold the journal lock: none calls SQLite, Parquet or an earlier lock. Static, direct self-calls only.
+  TO RUN ON THE CANDIDATE   V-2; V-3a with both recovery paths, process kills, concurrent fence retirement and concurrent bar writes; all tests above.
+
+diff --git a/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md b/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md
+index 7e1b429..d503d46 100644
+--- a/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md
++++ b/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md
+@@ -57,3 +57,3 @@ Phase 2   P2-B -> P2-A -> P2-C -> P2-E -> P2-D -> P2-F -> soak -> P2-G
+ - **Both recovery paths** get the fix: `_run_contract_recovery_impl` and the batch path. The settlement request runs inside the existing recovery timeout, goes through the same reply validation as other timeframes, and its errors are contained.
+-- The equal path is one synchronous block under the journal, quality, SQLite and stamp locks. It does not await `read_bars`.
++- The equal path is one synchronous block on a worker thread. Lock order: dataset quality → SQLite → scoped stamp → journal, as in `LFS:1986-1988` and `:2018-2027`. The bar is read again under the quality lock, before SQLite is locked. It does not await `read_bars`, and no code holds the journal lock while it asks for an earlier lock.
+ - Rebuild pending work from the Phase 1 markers in SPEC 5.4, except the calendar scan, which belongs to P1-C.
+@@ -64,2 +64,3 @@ Phase 2   P2-B -> P2-A -> P2-C -> P2-E -> P2-D -> P2-F -> soak -> P2-G
+ - **Equal path:** a newer writer that commits between compare and retire keeps the fence and entry; a Parquet-only change does too; an unchanged bar retires them without opening a repair.
++- **Concurrent equal path and retirement** on the same dataset (V-3a): each finishes, or one refuses safely. No thread stays blocked, and a newer entry, fence, bar or proof survives.
+ - **Partial proof:** an entry over three buckets with two proven keeps the third; a newer journal sequence or fence ID survives; an `unknown_floor` fence is unchanged.
+@@ -290,3 +291,3 @@ Four other tests failed once under parallel load and pass alone: `test_bug4_per_
+ | V-2 | Can the scoped store check refuse `COMPLETE` without a bar? | Check exact committed spans under the commit guard, over the suite and the listed write paths | 0 unexplained refusals; boundary cases behave as today | Fix the caller, not the check |
+-| V-3a | Does settlement survive every crash point? | Real process kill between steps 0–5, on both paths, with old bar, new bar and no bar; concurrent replacement in 0a; partial retirement | No false `COMPLETE`; nothing retired without proof; `R04` refuses until settled; expired fences unchanged | Blocks P1-A1 |
++| V-3a | Does settlement survive every crash point? | Real process kill between steps 0–5, on both paths, with old bar, new bar and no bar; concurrent replacement in 0a; partial retirement. **Lock progress:** equal path and existing journal and fence retirement on the same dataset at the same time, with a forced pause between the quality and journal locks, then random interleavings with a writer of newer entries, fences and bars; every wait has a time limit | Both finish or one refuses safely; no blocked thread; newer entry, fence, bar and proof kept. No false `COMPLETE`; nothing retired without proof; `R04` refuses until settled; expired fences unchanged | Blocks P1-A1 |
+ | V-3b | Does storage reopening lose nothing? | Kill between each step of SPEC 8.3; long outage; false `COMPLETE`; unchanged identity of other fences; revert check | P1-C acceptance | Blocks P1-C |
+diff --git a/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md b/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md
+index 78a2c05..fefe6f9 100644
+--- a/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md
++++ b/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md
+@@ -215,11 +215,17 @@ VERIFIED  --later reply differs---------> corrected, still VERIFIED
+ 
+-**Equal path (0a).** Under the existing lock order (journal lock, quality lock, SQLite lock, scoped stamp lock), in one synchronous block with no `await`, all of these must hold:
+-1. The stored closed bar, read again now, equals the REST bar after the same normalisation the writer uses.
+-2. The data stamp and coverage snapshot equal those captured in step 0, and no conflicting write is in flight.
+-3. Coverage is `COMPLETE` for the exact canonical span.
+-4. Journal sequence numbers and fence IDs are unchanged.
++**Equal path (0a).** One synchronous block with no `await`. It runs on a storage worker thread, like the existing retirement code, never on the event loop. It takes the locks in the **existing** order (`LFS:1986-1988`, `:2018-2027`) and releases them in reverse:
+ 
+-The re-read in check 1 uses a synchronous store read. The ordinary `read_bars` waits for the dataset lane and must not be awaited here (`parquet_store.py:820-879`). Generation, contract expiry and existing retirement guards are checked in the same block. Overlapping journal entries that were not in the step 0 snapshot refuse the retirement, as `LFS:2018-2055` does today.
++| Level | Lock | Must hold at this level |
++|---|---|---|
++| L1 | Dataset quality lock | The stored closed bar, read again now, equals the REST bar after the same normalisation the writer uses |
++| L2 | SQLite | Coverage is `COMPLETE` for the exact canonical span. The coverage snapshot and the fence IDs equal those of step 0 |
++| L3 | Scoped stamp | The data stamp equals that of step 0, and no conflicting write is in flight |
++| L4 | Journal (`_journal_io_lock`) | The journal is readable, entry IDs and sequence numbers equal those of step 0, and no other entry overlaps the span. Generation and contract expiry are checked last, here |
++
++- **Never the other way round.** Code that holds the journal lock must not ask for L1, L2 or L3. Existing retirement holds the quality lock while it waits for the journal, so the reverse order blocks both for good. Step 0 takes the journal lock only for its snapshot and releases it before anything else.
++- **The re-read happens under L1 and before L2,** through a synchronous store read. The Parquet writer takes the quality lock, then the file lock, and may then use SQLite (`parquet_store.py:326-335`); reading the file while holding SQLite would reverse that. The ordinary `read_bars` waits for the dataset lane and must not be awaited here (`parquet_store.py:849-880`).
++- **Existing checks are reused:** `get_quality_thread_lock`, `hold_scoped_stamp_lock`, the coverage snapshot check and the refusal of overlapping entries (`LFS:2018-2055`). No new lock and no new receipt type.
++- The proof is used only through the existing retirement functions, which check it again under the same locks. If anything newer was written in between, they refuse and the newer entry, fence or bar stays.
+ 
+-Then write `VERIFIED` and mint a proof for that span while the locks are held. If any check fails, discard the reply and restart at step 0. After two restarts, use steps 1 to 5. **Y-1 shows why:** without check 2 the fence was removed after the compared bar had been replaced; with the existing snapshot check the removal was refused.
++Then write `VERIFIED` and mint a proof for that span while the locks are held. If any check fails, release all locks, discard the reply and restart at step 0. After two restarts, use steps 1 to 5. **Y-1 shows why:** without the L2 and L3 checks the fence was removed after the compared bar had been replaced; with the existing snapshot check the removal was refused.
+ 

@@ -1,0 +1,130 @@
+Erratum P1-C to Feature 12 SPEC/PLAN v4.1: native 15m
+Reason: Owner decision of 2026-12-30, "P1-C must resolve 15m completely".
+Baseline: main@ebd6a1d5a8fedf930a6e337b6b39e124c1800391
+Status: CANDIDATE for scoped design review. Implementation is NOT authorized.
+P1-A1 and P1-A2 are not changed.
+
+Why v4.1 is not enough:
+  - _recover_higher_timeframes_from_1m (LFS:8876, called at :9697) runs in every
+    recovery pass. A 15m bar closed by ticks has no coverage row. If its bucket
+    contains a quiet 1m minute, the pass records PROVIDER_GAP and deletes the bar.
+    No late trade is needed. The contract is then LIVE with alerts on.
+  - The P1-C scan in v4.1 runs only at startup and after storage is reopened, so a
+    restored bar can be deleted again by the next pass.
+
+Evidence (isolated copies of the baseline, fake REST; test_p1c_15m_probe.py):
+  - Baseline, scanner off: 15m and 45m lost after 6 passes and after a restart, on
+    both paths. A bucket lost earlier is not restored and alerts stay on.
+  - Baseline, scanner on and contract listed: the scanner fetches 15m again, so the
+    15m bar survives. This is why the live store looks healthy. The 5m bar is still
+    lost. The 45m bar was missing with alerts off, or stale (43, not 45) with alerts on.
+  - P1-A1 prototype: late-trade case fixed, plain recovery still loses 15m and 45m.
+  - Blocking the deletion alone is not enough: the tick bar stayed at volume 13
+    instead of 15, and alerts stayed on when REST omitted the bucket.
+  - Trial with no deletion, a durable fence and native settlement: 12 of 12 with the
+    scanner off, on, and on without listing the contract. Trial code only; C15-4 was
+    tried for an omitted bucket only, and C15-7 to C15-9 were not run.
+  - Live store, read-only, 2026-12-30 12:24 UTC, last 14 days, 7 active contracts,
+    813 to 815 expected buckets each: 0 without a bar. In 4 contracts, 6 recent
+    buckets each had a bar but no COMPLETE coverage, the state that is at risk. A
+    later count, up to 12:00 UTC, found all of them COMPLETE.
+
+Base documents (SHA-256):
+  12-feed-degraded-resilience-spec-v4.1.md  c0883fc0f91d5ef7f37f489dbabada59bf60ccf33aaf0e9cf0034e750ad774dc
+  12-feed-degraded-resilience-plan-v4.1.md  e8edb009926e2abe174587bf8a603af94f37181e9d1139bf7be22c70ed22e283
+Result with this patch applied (SHA-256):
+  12-feed-degraded-resilience-spec-v4.1.md  ebce495fd5c69dd58c2c67fe18b1aa91a0e06fecd18d314bfc5021a0a0e87e93
+  12-feed-degraded-resilience-plan-v4.1.md  8deee329157a6620fba119b98cb2e372a98a4969bf8568d23e7b3b7b99e51a67
+Apply from the repository root:
+  git -c core.autocrlf=false apply <this file>
+
+diff --git a/docs/features/12-feed-degraded-resilience-plan-v4.1.md b/docs/features/12-feed-degraded-resilience-plan-v4.1.md
+index f23b28f..c129fd9 100644
+--- a/docs/features/12-feed-degraded-resilience-plan-v4.1.md
++++ b/docs/features/12-feed-degraded-resilience-plan-v4.1.md
+@@ -15,7 +15,7 @@
+ |---|---|---|---|
+ | **P1-A1** | **Approved** | Yes | — |
+ | **P1-A2** | **Approved** | Yes | — (P1-A1 merges first) |
+-| P1-C | Not approved separately | Yes, per reviewer | — |
++| P1-C | Not approved separately; the native `15m` rules need review | After that review | Native `15m` rules, SPEC 5.4 |
+ | P1-D | Not approved separately | Yes, inactive version and mismatch reports only | — |
+ | P1-B | Not approved | Dry run only, after its manifest scope is fixed | DR-NEW-002, DR-NEW-007 |
+ | P2-B | Not approved | No | DR-NEW-003 |
+@@ -54,7 +54,7 @@ Phase 2   P2-B -> P2-A -> P2-C -> P2-E -> P2-D -> P2-F -> soak -> P2-G
+ |---|---|---|---|---|---|
+ | P1-A1 | DR-001, 007, 008 | — | — | V-2, V-3a, five F03 tests unchanged | — |
+ | P1-A2 | DR-007, NEW-004 | P1-A1 | V-1a: done, new design (Z-2 to Z-4) | V-1b | O-2, O-6, O-7 approved |
+-| P1-C | DR-004, 007 | P1-A1 | — | V-3b | O-1 approved |
++| P1-C | DR-004, 007 | P1-A1 | — | V-3b, V-3d | O-1 approved |
+ | P1-D | DR-006, NEW-002 | — | — | Staging tests | O-1 approved |
+ | P1-B | DR-006, 007, 008, NEW-002, NEW-007 | P1-A1, P1-D | V-4 for each changed row; V-5a | V-10; rehearsal on a copy | **Open gate:** dry-run report |
+ | P2-B | DR-001, 003, 007, NEW-001, NEW-003 | Phase 1 | — | V-3c, V-5b | — |
+@@ -182,6 +182,10 @@ Phase 2   P2-B -> P2-A -> P2-C -> P2-E -> P2-D -> P2-F -> soak -> P2-G
+ ### P1-C — Contract-wide flags and load **[O-1]**
+ **Scope:** SPEC 8.3 with the Phase 1 markers, the calendar scan in 5.4, 8.4, executor deferral, and the abandoned `RECOVERING` rule in 8.1. No dependency on `bar_settlement`.
+ 
++**Native `15m` is a landing condition.** The seven native `15m` rules in SPEC 5.4 land together. P1-C is not accepted, and P1-D does not start, while any `C15` case below fails. They may not be moved to a later packet or accepted as a known limit without an Owner decision.
++- They use the P1-A1 settlement stage and proof for `15m`.
++- The packet lists every route that can delete a `15m` bar or record `PROVIDER_GAP` for `15m`, and shows for each that it obeys rule 1 or cannot reach `15m`. At the base SHA these are `LFS:8227`, `:8876`, `:9278`, `:10844`, `:11285`, `:11383` (delete) and `:6809`, `:8394`, `:9278`, `:10284`, `:11302` (mark).
++
+ **Accept**
+ - One write failure followed by healthy storage returns every contract to its previous state without restart, with the uncertain ranges listed.
+ - Unreadable then readable journal recovers. Failure of each reopening step keeps `DEGRADED` with that reason.
+@@ -192,6 +196,17 @@ Phase 2   P2-B -> P2-A -> P2-C -> P2-E -> P2-D -> P2-F -> soak -> P2-G
+ - **First run:** the scan covers 14 days in which many `5m` buckets are not trusted yet (Z-13). Contracts stay `DEGRADED` until it is done. The time is measured on a snapshot copy and given to the Owner before landing.
+ - **Rollback:** the check refuses while a `storage_reopen` fence exists, before and after a crash, and never deletes one.
+ - V-3b: kill between each step of 8.3; no range is lost and none is recorded twice.
++- **Native `15m` (V-3d).** Each `C15` case runs on both recovery paths, with the scanner on, the scanner off, and the contract outside the scanner list. Results must hold after one pass, after six more passes and after a restart:
++  - **C15-1:** ticks close a `15m` bucket that contains a quiet minute; recovery runs without any late trade. The stored bar equals REST and is `COMPLETE`.
++  - **C15-2:** the same with a late trade after the close.
++  - **C15-3:** the bucket was lost before P1-C: `PROVIDER_GAP`, no coverage row, or `COMPLETE` without a bar. It is restored from REST.
++  - **C15-4:** REST omits the bucket, times out, returns 429 or an invalid bar. The stored bar is unchanged, the fence remains, alerts are off, `R04` refuses, and the published state is not `LIVE`. When REST has the bar again, everything clears without a restart.
++  - **C15-5:** the tick bar has less volume than the REST bar. The REST values are stored before the contract is released.
++  - **C15-6:** the `45m`, `1h`, `135m`, `4h` and `405m` buckets over that `15m` are correct afterwards, and none was deleted.
++  - **C15-7:** a spy on the Parquet delete call and on coverage writes sees no `15m` deletion or `PROVIDER_GAP` caused by a `1m` gap, over the whole suite.
++  - **C15-8:** the process is killed after the fence, after the REST reply and between steps 1 to 5. No bucket is lost or falsely trusted.
++  - **C15-9:** a `15m` bar is missing while the contract is `LIVE`. A pass starts no later than the next `15m` close.
++- **Real data:** on a snapshot copy, after the first run, every active contract has **zero** untrusted closed `15m` buckets from its scan floor, or a fence for each. The candidate reports the counts per contract before and after.
+ - `coverage_fence_log` stays within its cap in a simulated one-hour loop; other `startup_pending_fences` rows are unchanged. V-3b also covers generic fence retirement, chart and scanner writes, and two startups in a row.
+ 
+ ### P1-D — Calendar rows, staged **[O-1]**
+@@ -379,6 +394,7 @@ Four other tests failed once under parallel load and pass alone: `test_bug4_per_
+ | V-2 | Can the scoped store check refuse `COMPLETE` without a bar? | Check exact committed spans under the commit guard, over the suite and the listed write paths | 0 unexplained refusals; boundary cases behave as today | Fix the caller, not the check |
+ | V-3a | Does settlement survive every crash point? | Real process kill between steps 0–5, on both paths, with old bar, new bar and no bar; concurrent replacement in 0a; partial retirement. **Lock progress:** equal path and existing journal and fence retirement on the same dataset at the same time, with a forced pause between the quality and journal locks, then random interleavings with a writer of newer entries, fences and bars; every wait has a time limit | Both finish or one refuses safely; no blocked thread; newer entry, fence, bar and proof kept. No false `COMPLETE`; nothing retired without proof; `R04` refuses until settled; expired fences unchanged | Blocks P1-A1 |
+ | V-3b | Does storage reopening lose nothing? | Kill between each step of SPEC 8.3; long outage; false `COMPLETE`; unchanged identity of other fences; revert check | P1-C acceptance | Blocks P1-C |
++| V-3d | Is every closed `15m` bucket trusted or visibly fenced? | Cases C15-1 to C15-9 on both paths, with the scanner on, off and not listing the contract; counts on a snapshot copy | P1-C acceptance | Blocks P1-C and P1-D |
+ | V-3c | The same with settlement rows, marker conversion and publication races | As V-3a, plus cache hit and publication | As V-3a | Blocks P2-B |
+ | V-4 | What are the official CME hours for each changed row? | CME schedule per product and date, archived with URL and retrieval date | Source for each changed row | The row stays inactive |
+ | V-5a | Is Phase 1 state safe for the baseline? | Snapshot in both directions; interrupted backfill; `storage_reopen` fences | No crash, bar loss or false `COMPLETE` | Data restore is the only rollback |
+diff --git a/docs/features/12-feed-degraded-resilience-spec-v4.1.md b/docs/features/12-feed-degraded-resilience-spec-v4.1.md
+index 489c907..d17488b 100644
+--- a/docs/features/12-feed-degraded-resilience-spec-v4.1.md
++++ b/docs/features/12-feed-degraded-resilience-spec-v4.1.md
+@@ -258,6 +258,18 @@ At startup and after storage is reopened, all pending work of **non-expired** co
+ - If the provider no longer has the data, the range stays fenced and becomes `STUCK`. Only the Owner can accept it as an exclusion.
+ - The conversion is repeatable: running it twice gives the same rows.
+ 
++**Native `15m` [P1-C].** `15m` feeds every derived bar and the alerts, so P1-C must leave no closed `15m` bucket untrusted without a visible, durable marker, whatever the cause.
++
++1. **Never deleted because of `1m`.** No route deletes a stored closed `15m` bar, or records `PROVIDER_GAP` for its bucket, because `1m` data is missing. Only a valid REST bar for the same bucket replaces it. If REST omits the bucket, fails or is not usable, the stored bar stays and the bucket stays untrusted.
++2. **Checked in every pass.** Every recovery pass on both paths checks all expected closed `15m` buckets from the scan floor to now, not only at startup and after storage is reopened. It does so with the scanner on or off, and for contracts outside the scanner list.
++3. **Marker first.** Before settling an untrusted `15m` bucket, the pass writes a finite `storage_reopen` fence for it. This covers a missing coverage row, `PROVIDER_GAP`, `CORRUPTED`, `TRUNCATED`, and `COMPLETE` without a bar. The fence is removed only under a settlement proof (5.3).
++4. **Settled from native REST `15m`,** never from `1m`. A bar built from ticks is kept but is not trusted until it has been compared with REST, because it can lack trades.
++5. **Then derived bars.** `45m`, `1h`, `135m`, `4h` and `405m` are rebuilt after their `15m` is settled, in the same pass if time allows. A derived bar is not deleted because of a `1m` gap either; it stays untrusted until its `15m` is complete.
++6. **No release while one is open.** The existing release check and `R04` already refuse a contract with a fence, so alerts stay off. Neither predicate changes.
++7. **Found while `LIVE`.** After each `15m` close, a check confirms that the previous expected `15m` bucket has a stored closed bar. If not, it starts a normal recovery pass. A hole is therefore found no later than the next `15m` close. A stored bar that has no coverage row yet does not start a pass; rule 2 covers it, and the check at session close does too.
++
++A `15m` bucket that REST never returns keeps its contract `DEGRADED`, with that bucket as the reason. Only the Owner can accept it as an exclusion.
++
+ One shared function decides eligibility for every retirement, repair and backfill route. It rejects any contract for which `is_contract_definitely_expired` is true, and any untracked contract.
+ 
+ ### 5.5 Release rule
+@@ -696,6 +708,7 @@ A crash before the swap leaves the current state untouched, and the merge starts
+ | INV-20 | An obsolete alert payload is never sent after the change is recorded, except by a send that had already started. |
+ | INV-21 | A REST or login permit covers one HTTP attempt and is returned exactly once. |
+ | INV-22 | A bucket without a stored bar is treated as empty only if a known-empty record exists. |
++| INV-23 | After P1-C, a missing `1m` minute never deletes a stored `15m` bar, and a contract with an untrusted closed `15m` bucket found by a pass is never released. |
+ 
+ INV-5 is complete only after Phase 2. INV-1, 13, 14, 17, 20, 21 and 22 start with Phase 2.
+ 

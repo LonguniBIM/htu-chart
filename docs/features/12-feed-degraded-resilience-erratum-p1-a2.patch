@@ -1,0 +1,131 @@
+Erratum P1-A2 to Feature 12 SPEC/PLAN v4: status fields and the display state
+Finding: DR-NEW-009 (final design review round 3). No other finding is changed.
+Baseline: main@ebd6a1d5a8fedf930a6e337b6b39e124c1800391
+Status: CANDIDATE for scoped design review. Implementation is NOT authorized.
+
+Base documents (SHA-256):
+  12-feed-degraded-resilience-spec-candidate-v4.md  928664c462d13819c47d210411e047c7c3f8a884f6121cfd55d620df701a7447
+  12-feed-degraded-resilience-plan-candidate-v4.md  1e868a3287ec42eba0cb5d0e5f587692e0c235a32b3f48c3809e348e9595a84f
+Result with only this patch applied (SHA-256):
+  12-feed-degraded-resilience-spec-candidate-v4.md  a941eb947eff838818ef2968a84ef3d9f7878f7fe85189688f93cfe327985992
+  12-feed-degraded-resilience-plan-candidate-v4.md  7e6d481cd2e6dd77e027b55509343eb1135779b998a08e42562981818c8c3918
+Apply from the repository root:
+  git -c core.autocrlf=false apply <this file>
+This patch is independent of the other erratum. Both can be applied, in either order.
+
+Dependency: P1-A1 must be merged before P1-A2 enters the main branch.
+
+Changed clauses:
+  SPEC 2    O-6: what is compared and what stays the same
+  SPEC 5.5  Status fields, readers, 60-second display exception, label
+  SPEC 11   INV-19
+  PLAN P1-A2  Scope and Accept
+  PLAN Appendix B  V-1b
+
+Evidence (scratch copy; P1-A1 and P1-A2 are prototypes):
+  RUN   Unchanged ChartPane, agent store and WebSocket client, operational DEGRADED and displayed LIVE.
+        v4 fields: indicator refresh starts on and off the pane after a full WebSocket, a partial WebSocket and a REST status.
+        Additive fields: no refresh in any of the six cases; refresh resumes when the operational state is LIVE.
+  RUN   11 replays, A1 against A1+A2 with additive fields: status without the new fields equal at every step; close events,
+        tags, allow or block decision, permission timeline and REST call count equal. (Sequence number, boot ID and measured durations excluded.)
+  RUN   60-second display exception: ends in all 9 cases tested, including a fault during the retry and another retry.
+  CODE  App.tsx merges status fields one by one, so an old published value would stay without the new rule.
+  TO RUN ON THE CANDIDATE   V-1b: real alert service with a fake Telegram, REST at start, partial status in App.tsx, label and tooltip,
+        status sent when only the published state changes, exception set before the first retry status, full suites.
+
+diff --git a/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md b/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md
+index 7e1b429..9dd2837 100644
+--- a/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md
++++ b/docs/features/12-feed-degraded-resilience-plan-candidate-v4.md
+@@ -78,4 +78,5 @@ Phase 2   P2-B -> P2-A -> P2-C -> P2-E -> P2-D -> P2-F -> soak -> P2-G
+ - Keep unresolved obligations across passes. Compute the verdict at the end of a pass.
+-- Read the published state in the status snapshot, the aggregate shown to users and the WebSocket status message. Add `operational_state` and the hold reason to the response, and show "alerts held" in the feed label.
+-- **Not touched:** `_can_release_contract_to_live`, `is_contract_live_alerts_enabled`, close tagging, the watchdog flush, retries, write ownership, the outbox and the dispatcher. A static test asserts that the published state is read only by the status code (INV-19).
++- Add `published_state`, `published_feed_state` and `alerts_held_reason` to the status, on REST and WebSocket. **`contracts[].state` and `feed_state` keep their operational value.** Only the feed label and its tooltip read the new fields.
++- Bind the 60 s display exception to its retry and generation, and send a status when only the published state changes.
++- **Not touched:** `_can_release_contract_to_live`, `is_contract_live_alerts_enabled`, close tagging, the watchdog flush, retries, write ownership, the outbox and the dispatcher. Also not touched in the browser: indicator refresh, the health store, contract retry and the scanner badge. Static tests on both sides assert that the new fields are written only by the status code and read only by the label (INV-19).
+ 
+@@ -83,3 +84,3 @@ Phase 2   P2-B -> P2-A -> P2-C -> P2-E -> P2-D -> P2-F -> soak -> P2-G
+ - `6B`, `6A` and `MYM` replay to published `LIVE` on pass 1 and stay so across the next `15m` close, apart from the listed remaining causes: up to about 20 s after a `15m` close, up to about 80 s while a derived bar waits, and an open obligation.
+-- **Alert parity.** The same replay on P1-A1 and on P1-A1 + P1-A2 gives an identical list of close events with their tags, an identical allow or block decision for each one, an identical permission timeline and the same number of REST calls. Cases: a `15m` close through +30 s with and without a watchdog pass, restart, single contract, batch path with at least two contracts, and each fault below.
++- **Alert parity.** The same replay on P1-A1 and on P1-A1 + P1-A2 gives an identical list of close events with their tags, an identical allow or block decision for each one, an identical permission timeline and the same number of REST calls. With the new fields removed, the status is identical at every step, apart from its sequence number and measured durations. Cases: a `15m` close through +30 s with and without a watchdog pass, restart, single contract, batch path with at least two contracts, and each fault below.
+ - Each of these keeps the published state `DEGRADED`, alone and together with a quiet minute: invalid or misaligned `1m` bar, truncated reply, `provider_gap`, failed request or sub-range, rejected or discarded tick, uncommitted or replaced repair, `1m` range `CORRUPTED`, gap in another timeframe, overflow, writer drain, unknown cause.
+@@ -87,2 +88,14 @@ Phase 2   P2-B -> P2-A -> P2-C -> P2-E -> P2-D -> P2-F -> soak -> P2-G
+ - The verdict disappears on a new generation, any state write, hub loss, unhealthy storage and restart.
++- **Display exception:** it ends after 60 s, on a fault during the retry, on a state write, on another retry and on a new generation. Each end reaches the browser without an operational change.
++- **Alerts with the real service:** the real alert service, scanner, outbox and dispatcher with a fake Telegram, on P1-A1 and on P1-A1 + P1-A2 with the same input. Equal: allow or block, close tag, outbox rows, and the order, number and text of messages. At least one input produces an alert and one is blocked while the label shows `LIVE`.
++- **Browser, with operational `DEGRADED` and displayed `LIVE`,** using the real components:
++
++| Status arrives by | Check |
++|---|---|
++| REST at start, before the WebSocket | Label shows the operational `DEGRADED`; no indicator refresh on forming ticks |
++| Complete WebSocket status, and a newer REST status after it | Label shows `LIVE (alerts held)`; stores hold `DEGRADED`. Forming ticks on the pane and off the pane start no indicator refresh; closed bars still do |
++| Partial status, with only some fields | No old published value stays on screen; the operational state is unchanged |
++| Older or repeated sequence, new boot ID | Same result as today |
++| Operational `LIVE` afterwards | Refresh on forming ticks resumes |
++
+ - A missing `5m` or `15m` degrades the contract no later than one pass after close +30 s.
+@@ -288,3 +301,3 @@ Four other tests failed once under parallel load and pass alone: `test_bug4_per_
+ | V-1a | Is the `1m` rule feasible without changing alerts? | Scratch spike of the v4 design, 23 replays | **Passed on prototype code** (Z-2 to Z-4) | — |
+-| V-1b | Does the P1-A2 candidate keep every guard and every alert decision? | Replays, alert parity and full suite on the candidate, including the real alert service with a fake Telegram | P1-A2 acceptance | Packet does not land |
++| V-1b | Does the P1-A2 candidate keep every guard and every alert decision? | Replays, alert parity and full suite on the candidate, including the real alert service with a fake Telegram; status by REST at start, complete and partial WebSocket status; indicator refresh on and off the pane with operational `DEGRADED` and displayed `LIVE`; end of the 60 s display exception | P1-A2 acceptance | Packet does not land |
+ | V-2 | Can the scoped store check refuse `COMPLETE` without a bar? | Check exact committed spans under the commit guard, over the suite and the listed write paths | 0 unexplained refusals; boundary cases behave as today | Fix the caller, not the check |
+diff --git a/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md b/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md
+index 78a2c05..6428aec 100644
+--- a/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md
++++ b/docs/features/12-feed-degraded-resilience-spec-candidate-v4.md
+@@ -54,3 +54,3 @@ Approved later on 2026-12-30, after the counter-review:
+ | O-5 | An alert suppressed after 10 min still counts as the zone's touch. |
+-| O-6 | Phase 1 keeps today's alert condition, even when P1-A2 lets a contract show `LIVE`. A close that today is blocked, or tagged `SUPPRESSED` or `RECOVERED_HISTORICAL`, is still treated that way. P1-A1 does not wait for P1-A2 or Phase 2. |
++| O-6 | Phase 1 keeps today's alert condition, even when P1-A2 lets a contract show `LIVE`. A close that today is blocked, or tagged `SUPPRESSED` or `RECOVERED_HISTORICAL`, is still treated that way, and sending works as before. The comparison is P1-A1 against P1-A1 + P1-A2 on the same data. P1-A1 does not wait for P1-A2 or Phase 2. |
+ 
+@@ -262,3 +262,25 @@ One shared function decides eligibility for every retirement, repair and backfil
+ | **Operational state** (`c_state.state`, `_feed_state`) | Alert permission, close tags, watchdog flush, retry, write ownership, scanner readiness | **No** |
+-| **Published state** | `/api/status`, the status message on the WebSocket, the feed label | Yes |
++| **Published state** (`published_state`, `published_feed_state`) | The feed label and its tooltip, nothing else | Yes, new |
++
++**Status fields.** `GET /api/status` and the `feed_status` message on the WebSocket carry the same fields. The new ones are **added**; no existing field changes its meaning.
++
++| Field | Meaning | Status |
++|---|---|---|
++| `feed_state`, `contracts[].state`, `scanner.contracts[].state` | Operational state | **Unchanged** |
++| `live_alerts_enabled`, `contracts[].scanner_ready`, `scanner.contracts[].ready` | Alert permission and readiness, from the operational state | **Unchanged** |
++| `contracts[].published_state` | State to display for this contract | New |
++| `contracts[].alerts_held_reason` | `alerts_held_1m_gap` while the two states differ, otherwise `null` | New |
++| `published_feed_state` | State to display for the whole feed: `feed_state`, or, if that is `DEGRADED` or `RECOVERING` without a global recovery, the worst `published_state` | New |
++
++**Who reads what in the browser**
++
++| Reader | Field |
++|---|---|
++| Feed label and tooltip (`TopToolbar.tsx:38-79`, `:279-283`) | `published_*`, shown with "alerts held" when a reason is set |
++| Indicator refresh on forming ticks, on the pane and off the pane (`ChartPane.tsx:2351-2377`, `:5953-5972`) | Operational state |
++| Health store and WebSocket client (`agentStore.ts`, `wsClient.ts:134-166`) | Operational state; they do not store the new fields |
++| Contract retry after a disconnect (`App.tsx:606-655`) and the scanner badge | Operational state |
++
++- **The new fields are valid only together with the message that brought them.** When a status without them is accepted, the label drops the old values and shows `feed_state`. `App.tsx:610-640` merges field by field, so this needs an explicit rule; otherwise an old `LIVE` stays on screen. The same applies where an earlier status is kept after a resume (`App.tsx:965-1002`).
++- While the browser's WebSocket is not connected, the label shows the operational value, also for a REST status at start.
+ 
+@@ -288,3 +310,11 @@ A minute without a later bar in the reply is excused only while condition 2 allo
+ 
+-**Lifetime.** The verdict is bound to the global and contract generation. **Any** later write to the operational state clears it, even `DEGRADED` over `DEGRADED`. It is ignored when the hub is down, a subscription is pending, storage is unhealthy, or there is an overflow, a pending corrupt commit, a global recovery or an unreleased writer. It is held in memory only: after a restart there is none, so the published state equals the operational one until a full pass has finished. While the watchdog rechecks an excused contract, the published state stays `LIVE` for that pass, at most 60 s.
++**Lifetime.** The verdict is bound to the global and contract generation. **Any** later write to the operational state clears it, even `DEGRADED` over `DEGRADED`. It is ignored when the hub is down, a subscription is pending, storage is unhealthy, or there is an overflow, a pending corrupt commit, a global recovery or an unreleased writer. It is held in memory only: after a restart there is none, so the published state equals the operational one until a full pass has finished.
++
++**Display during a retry (at most 60 s).** When the watchdog retries a contract whose verdict is valid, `published_state` stays `LIVE` while the operational state is `RECOVERING`. This exception is for display only and belongs to that one retry:
++- It is bound to the global generation and to the contract generation that this retry has just received.
++- It is set before the retry sends its first status, so the label does not flicker (`LFS:13957-13969`; the batch path likewise).
++- It ends at the first of these: 60 s; any new blocking item in the classification above; any further write to the operational state; a new generation or another retry; any condition that also invalidates the verdict. When the retry ends, only a new verdict can show `LIVE`.
++- With `per_contract_recovery_enabled` off there is no verdict and no exception: published equals operational.
++
++**A change of the published state alone is also sent.** Expiry after 60 s or a new blocking item does not write the operational state. The next watchdog tick detects it, advances `status_seq` and sends a status; clients ignore a REST status with an unchanged sequence (`wsClient.ts:245-247`).
+ 
+@@ -302,3 +332,3 @@ A minute without a later bar in the reply is excused only while condition 2 allo
+ - Its generation check is today's: a stale pass aborts before it can write the state.
+-- The status shows `operational_state` and the reason `alerts_held_1m_gap`. The feed label shows that alerts are held, so `LIVE` is not mistaken for "alerts on".
++- The label reads, for example, `Feed: LIVE (alerts held)`, and the tooltip names the contracts, so `LIVE` is not mistaken for "alerts on". The scanner badge keeps showing the operational state.
+ - **Consequence:** recovery passes on quiet contracts continue about every 15 s, as today. The published state ends the false `DEGRADED`; Phase 2 ends the work behind it.
+@@ -616,3 +646,3 @@ A crash before the swap leaves the current state untouched, and the merge starts
+ | INV-18 | A calendar version that affects stored data becomes active only after that data has been rebuilt and verified. |
+-| INV-19 | In Phase 1, the published state is never read by a decision about alerts, close tags, writes or recovery. |
++| INV-19 | In Phase 1, the published state is read only to draw the feed label and its tooltip. Existing status fields keep their operational meaning on REST and WebSocket. |
+ | INV-20 | An obsolete alert payload is never sent after the change is recorded, except by a send that had already started. |
